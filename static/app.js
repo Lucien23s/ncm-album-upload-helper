@@ -16,36 +16,34 @@ const NCM_LANGUAGES = [
   "其他",
 ];
 
-// NetEase Cloud Music official Level-1 genres, with "电子" placed first
+// NetEase Cloud Music wiki/add-album official genres (UI shows Chinese only; "电子" placed first)
 const NCM_GENRES = [
   "电子",
-  "流行",
-  "嘻哈说唱",
-  "R&B",
-  "国风",
-  "儿童",
-  "摇滚",
   "民谣",
-  "慢摇DJ",
-  "原声带",
+  "流行",
   "中国传统特色",
-  "古典",
-  "爵士",
-  "二次元",
-  "轻音乐",
-  "世界乐器体裁",
-  "纯演奏音乐",
-  "乡村",
   "新世纪",
-  "朋克",
-  "金属",
-  "蓝调",
+  "轻音乐",
+  "摇滚",
+  "爵士",
+  "原声带",
+  "世界音乐",
   "另类/独立",
+  "嘻哈说唱",
+  "古典",
+  "R&B",
+  "儿童",
   "放克",
+  "蓝调",
+  "金属",
   "雷鬼",
   "拉丁音乐",
-  "世界音乐",
-  "实验",
+  "乡村",
+  "二次元",
+  "国风",
+  "慢摇DJ",
+  "纯演奏音乐",
+  "朋克",
 ];
 
 const VA_NCM_ID = "104700";
@@ -253,7 +251,13 @@ async function doSearch() {
     rym.classList.remove("hidden");
 
     if (data.errors && data.errors.length) {
-      $("searchErrors").textContent = "部分平台提示：" + data.errors.join(" | ");
+      $("searchErrors").innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span>部分平台提示：${escapeHtml(data.errors.join(" | "))}</span>
+          <button type="button" id="btnRetrySearch" class="btn btn-secondary btn-xs">🔄 重新检索</button>
+        </div>
+      `;
+      $("btnRetrySearch").addEventListener("click", doSearch);
       $("searchErrors").classList.remove("hidden");
     }
 
@@ -287,6 +291,14 @@ async function doSearch() {
     probeWebCovers();
   } catch (e) {
     $("searchStatus").textContent = "检索失败：" + e.message;
+    $("searchErrors").innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <span>检索异常：${escapeHtml(e.message)}</span>
+        <button type="button" id="btnRetrySearch" class="btn btn-secondary btn-xs">🔄 重新检索</button>
+      </div>
+    `;
+    $("btnRetrySearch").addEventListener("click", doSearch);
+    $("searchErrors").classList.remove("hidden");
   } finally {
     $("btnSearch").disabled = false;
   }
