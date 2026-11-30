@@ -162,6 +162,69 @@ class NcmUploaderManager:
 
         return None, last_diag
 
+    async def _center_scroll(self, loc) -> None:
+        """Scroll element to center of viewport so NetEase's fixed #g-topbar and .g-btmbar never intercept clicks."""
+        try:
+            await loc.evaluate("el => el.scrollIntoView({ block: 'center', inline: 'nearest' })")
+            await asyncio.sleep(0.15)
+        except Exception:
+            pass
+
+    async def _find_select_selector_by_label(self, frame: Frame, label_text: str, fallback_ids: List[str]) -> Optional[str]:
+        """Resolve the exact Ant Design v4/v3 .ant-select-selector via <label for=...> or form-item ancestor.
+        Tags the matched element with a temporary data attribute so Playwright can click it cleanly.
+        """
+        js_tag_trigger = """
+        ({ labelText, fallbackIds }) => {
+            document.querySelectorAll('[data-ncm-helper-target]').forEach((el) => el.removeAttribute('data-ncm-helper-target'));
+            const mark = (el) => {
+                if (!el) return null;
+                const sel = el.closest('.ant-select') || el;
+                const trigger = sel.querySelector('.ant-select-selector, .ant-select-selection') || sel;
+                trigger.setAttribute('data-ncm-helper-target', '1');
+                return {
+                    tag: trigger.tagName,
+                    cls: trigger.className,
+                    inputId: (sel.querySelector('input') || {}).id || '',
+                };
+            };
+
+            // 1. Exact <label> match -> follow htmlFor (Ant Design v4 always sets <label for="fieldId">)
+            const labels = Array.from(document.querySelectorAll('label'));
+            const lbl = labels.find((l) => {
+                const t = (l.innerText || l.textContent || '').replace(/[*：:\s]/g, '');
+                return t === labelText;
+            }) || labels.find((l) => (l.innerText || '').includes(labelText));
+
+            if (lbl) {
+                const forId = lbl.getAttribute('for');
+                if (forId) {
+                    const target = document.getElementById(forId);
+                    if (target) return mark(target);
+                }
+                const formItem = lbl.closest('.ant-form-item, .ant-row, [class*="form-item"]');
+                if (formItem) {
+                    const sel = formItem.querySelector('.ant-select');
+                    if (sel) return mark(sel);
+                }
+            }
+
+            // 2. Fallback by known element IDs
+            for (const fid of fallbackIds || []) {
+                const el = document.getElementById(fid);
+                if (el) return mark(el);
+            }
+            return null;
+        }
+        """
+        try:
+            info = await frame.evaluate(js_tag_trigger, {"labelText": label_text, "fallbackIds": fallback_ids})
+            if info:
+                return "[data-ncm-helper-target='1']"
+        except Exception:
+            pass
+        return None
+
     async def _fill_text_by_label(self, frame: Frame, label_text: str, value: str) -> bool:
         if not value:
             return True
@@ -180,7 +243,7 @@ class NcmUploaderManager:
             try:
                 loc = frame.locator(sel).first
                 if await loc.count() > 0 and await loc.is_visible():
-                    await loc.scroll_into_view_if_needed()
+                    await self._center_scroll(loc)
                     await loc.click(timeout=3000)
                     await loc.fill(value, timeout=3000)
                     if label_text == "发行时间":
@@ -198,13 +261,12 @@ class NcmUploaderManager:
     ) -> bool:
         if not option_text:
             return True
-        direct_id_map = {
-            "语种": "language",
-            "曲风": "songTags",
-            "类型": "type",
+        fallback_ids_map = {
+            "语种": ["language"],
+            "曲风": ["songTags"],
+            "类型": ["type", "albumType", "subType", "category"],
         }
         try:
-            # Close any stale open dropdown first so we only see the target dropdown
             if not keep_open:
                 try:
                     await frame.page.keyboard.press("Escape")
@@ -212,37 +274,22 @@ class NcmUploaderManager:
                 except Exception:
                     pass
 
-            # Build candidate triggers supporting BOTH Ant Design v3 (.ant-select-selection)
-            # and Ant Design v4 (.ant-select-selector), whether id is on .ant-select itself or inner input.
-            trigger_selectors = []
-            did = direct_id_map.get(label_text)
-            if did:
-                trigger_selectors.extend([
-                    f"xpath=//*[@id='{did}']/ancestor-or-self::div[contains(@class,'ant-select')][1]//*[contains(@class,'ant-select-selector') or contains(@class,'ant-select-selection')][1]",
-                    f"#{did}",
-                ])
-            trigger_selectors.extend([
-                f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select-selector') or contains(@class,'ant-select-selection')][1]",
-                f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select')][1]",
-                f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[@role='combobox'][1]",
-            ])
-
-            trigger = None
-            for sel in trigger_selectors:
-                cand = frame.locator(sel).first
-                if await cand.count() > 0 and await cand.is_visible():
-                    trigger = cand
-                    break
-
-            if trigger is None:
+            tagged_sel = await self._find_select_selector_by_label(
+                frame, label_text, fallback_ids_map.get(label_text, [])
+            )
+            if not tagged_sel:
                 self.state.log(f"  [调试] 未找到「{label_text}」下拉框控件")
                 return False
 
-            await trigger.scroll_into_view_if_needed()
-            await trigger.click(timeout=4000)
-            await asyncio.sleep(0.5)
+            trigger = frame.locator(tagged_sel).first
+            await self._center_scroll(trigger)
+            try:
+                await trigger.click(timeout=3500)
+            except Exception:
+                await trigger.click(force=True, timeout=3500)
+            await asyncio.sleep(0.55)
 
-            # Find matching option ONLY inside visible (non-hidden) Ant Design v3/v4 dropdowns!
+            # Find matching option ONLY inside visible (non-hidden) Ant Design v4/v3 dropdowns
             js_click_option = """
             (targetText) => {
                 const isVis = (el) => {
@@ -254,31 +301,29 @@ class NcmUploaderManager:
                 const dropdowns = Array.from(document.querySelectorAll('.ant-select-dropdown')).filter(
                     (d) => !d.classList.contains('ant-select-dropdown-hidden') && isVis(d)
                 );
-                // Prefer the last visible dropdown (most recently opened)
-                const activeList = dropdowns.length ? [dropdowns[dropdowns.length - 1], ...dropdowns.slice(0, -1)] : [document];
-                for (const dd of activeList) {
-                    const items = Array.from(
-                        dd.querySelectorAll('.ant-select-item-option, .ant-select-dropdown-menu-item, li[role="option"], [role="option"]')
-                    ).filter(isVis);
-                    if (!items.length) continue;
-                    // 1. Exact match
-                    let hit = items.find((el) => (el.innerText || '').trim() === targetText);
-                    // 2. Starts-with match (e.g. "电子" matches "电子 Electronic", "R&B" matches "R&B Rhythm and blues")
-                    if (!hit) {
-                        hit = items.find((el) => (el.innerText || '').trim().startsWith(targetText));
-                    }
-                    // 3. Contains match
-                    if (!hit) {
-                        hit = items.find((el) => (el.innerText || '').trim().includes(targetText));
-                    }
-                    if (hit) {
-                        hit.scrollIntoView({ block: 'nearest' });
-                        hit.click();
-                        return { ok: true, matched: (hit.innerText || '').trim() };
-                    }
-                    return { ok: false, avail: items.slice(0, 8).map((x) => (x.innerText || '').trim()) };
+                if (!dropdowns.length) {
+                    return { ok: false, reason: 'no_visible_dropdown', avail: [] };
                 }
-                return { ok: false, avail: [] };
+                const dd = dropdowns[dropdowns.length - 1];
+                const items = Array.from(
+                    dd.querySelectorAll('.ant-select-item-option, .ant-select-dropdown-menu-item, li[role="option"], [role="option"]')
+                ).filter(isVis);
+                if (!items.length) {
+                    return { ok: false, reason: 'empty_dropdown', text: (dd.innerText || '').trim().slice(0, 80), avail: [] };
+                }
+                let hit = items.find((el) => (el.innerText || '').trim() === targetText);
+                if (!hit) {
+                    hit = items.find((el) => (el.innerText || '').trim().startsWith(targetText));
+                }
+                if (!hit) {
+                    hit = items.find((el) => (el.innerText || '').trim().includes(targetText));
+                }
+                if (hit) {
+                    hit.scrollIntoView({ block: 'nearest' });
+                    hit.click();
+                    return { ok: true, matched: (hit.innerText || '').trim() };
+                }
+                return { ok: false, reason: 'no_match', avail: items.slice(0, 12).map((x) => (x.innerText || '').trim()) };
             }
             """
             res = await frame.evaluate(js_click_option, option_text)
@@ -286,15 +331,23 @@ class NcmUploaderManager:
                 await asyncio.sleep(0.3)
                 return True
 
-            # Fallback: try on parent page if dropdown teleported outside iframe
+            # If single-select dropdown didn't open on first click, try mousedown + click on inner combobox
+            if isinstance(res, dict) and res.get("reason") == "no_visible_dropdown":
+                await trigger.dispatch_event("mousedown")
+                await trigger.click(force=True, timeout=3000)
+                await asyncio.sleep(0.55)
+                res = await frame.evaluate(js_click_option, option_text)
+                if isinstance(res, dict) and res.get("ok"):
+                    await asyncio.sleep(0.3)
+                    return True
+
             if frame.page and frame.page.main_frame != frame:
                 res2 = await frame.page.main_frame.evaluate(js_click_option, option_text)
                 if isinstance(res2, dict) and res2.get("ok"):
                     await asyncio.sleep(0.3)
                     return True
 
-            avail = (res or {}).get("avail") if isinstance(res, dict) else []
-            self.state.log(f"  [调试] 下拉框「{label_text}」未匹配到「{option_text}」(可见选项: {avail[:6]})")
+            self.state.log(f"  [调试] 下拉框「{label_text}」未匹配到「{option_text}」: {res}")
         except Exception as e:
             self.state.log(f"  [调试] 选择「{label_text}」异常: {e}")
         return False
@@ -303,69 +356,42 @@ class NcmUploaderManager:
         if not artists:
             return True
         try:
-            # Find the actual <input> INSIDE #artistIds / #artistRepVos or inside 专辑艺人 form item
-            container_selectors = [
-                "#artistIds",
-                "#artistRepVos",
-                "xpath=//*[contains(normalize-space(text()), '专辑艺人')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select')][1]",
-            ]
-            container = None
-            for sel in container_selectors:
-                c = frame.locator(sel).first
-                if await c.count() > 0 and await c.is_visible():
-                    container = c
-                    break
-
-            input_selectors = [
-                "#artistIds input",
-                "#artistRepVos input",
-                "input#artistIds",
-                "input#artistRepVos",
-                "xpath=//*[contains(normalize-space(text()), '专辑艺人')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//input[not(@type='hidden')]",
-            ]
-
-            async def _get_artist_input():
-                for sel in input_selectors:
-                    loc = frame.locator(sel).first
-                    if await loc.count() > 0:
-                        return loc
-                return None
-
-            inp = await _get_artist_input()
-            if inp is None and container is not None:
-                await container.click(timeout=3000)
-                await asyncio.sleep(0.3)
-                inp = await _get_artist_input()
-
-            if inp is None:
-                self.state.log("  [调试] 未找到专辑艺人输入框")
+            tagged_sel = await self._find_select_selector_by_label(
+                frame, "专辑艺人", ["artistIds", "artistRepVos"]
+            )
+            if not tagged_sel:
+                self.state.log("  [调试] 未找到专辑艺人控件")
                 return False
 
+            selector_box = frame.locator(tagged_sel).first
             any_ok = False
+
             for art in artists:
                 keyword = str(art.ncm_id).strip() if (art.ncm_id and not art.unlinked) else (art.name or "").strip()
                 if not keyword:
                     continue
 
-                if container is not None:
-                    await container.scroll_into_view_if_needed()
-                    await container.click(timeout=3000)
-                else:
-                    await inp.scroll_into_view_if_needed()
-                    await inp.click(timeout=3000)
-                await asyncio.sleep(0.25)
-
-                # Clear any leftover text in the search input and type keyword
+                await self._center_scroll(selector_box)
+                # Click the .ant-select-selector box (NOT the inner <input>, which is covered by placeholder!)
                 try:
-                    await inp.fill("")
+                    await selector_box.click(timeout=3500)
                 except Exception:
-                    await frame.page.keyboard.press("Control+A")
-                    await frame.page.keyboard.press("Backspace")
-                await inp.type(keyword, delay=40)
-                await asyncio.sleep(1.3)
+                    await selector_box.click(force=True, timeout=3500)
+                await asyncio.sleep(0.3)
+
+                # Focus inner input and type via keyboard (works even when Ant Design marks input readonly until focused)
+                inp = selector_box.locator("input").first
+                if await inp.count() > 0:
+                    try:
+                        await inp.focus()
+                    except Exception:
+                        pass
+                await frame.page.keyboard.press("Control+A")
+                await frame.page.keyboard.press("Backspace")
+                await frame.page.keyboard.type(keyword, delay=45)
+                await asyncio.sleep(1.4)
 
                 if art.ncm_id and not art.unlinked:
-                    # Click the matched artist tile in the visible dropdown
                     js_pick_artist = """
                     (targetName) => {
                         const isVis = (el) => {
@@ -379,6 +405,7 @@ class NcmUploaderManager:
                         );
                         const dd = dropdowns[dropdowns.length - 1];
                         if (!dd) return { ok: false, reason: 'no_dropdown' };
+                        // 1. Standard Ant Design options
                         const options = Array.from(
                             dd.querySelectorAll('.ant-select-item-option, .ant-select-dropdown-menu-item, [role="option"]')
                         ).filter(isVis);
@@ -388,12 +415,14 @@ class NcmUploaderManager:
                             hit.click();
                             return { ok: true, matched: (hit.innerText || '').trim().slice(0, 40) };
                         }
-                        // Fallback: artist avatar card inside visible dropdown
-                        const img = Array.from(dd.querySelectorAll('img')).find(isVis);
-                        if (img) {
-                            const tile = img.closest('li, div') || img;
-                            tile.click();
-                            return { ok: true, matched: 'avatar_tile' };
+                        // 2. NetEase custom avatar-card grid inside artist dropdown
+                        const imgs = Array.from(dd.querySelectorAll('img')).filter(isVis);
+                        if (imgs.length) {
+                            const lower = (targetName || '').toLowerCase();
+                            const tiles = imgs.map((img) => img.closest('li, [class*="item"], [class*="card"], div') || img);
+                            const hit = tiles.find((t) => (t.innerText || '').toLowerCase().includes(lower)) || tiles[0];
+                            hit.click();
+                            return { ok: true, matched: (hit.innerText || 'avatar_tile').trim().slice(0, 40) };
                         }
                         return { ok: false, reason: 'no_option', text: (dd.innerText || '').trim().slice(0, 80) };
                     }
@@ -401,12 +430,11 @@ class NcmUploaderManager:
                     res = await frame.evaluate(js_pick_artist, art.ncm_name or art.name)
                     if isinstance(res, dict) and res.get("ok"):
                         any_ok = True
-                        await asyncio.sleep(0.4)
+                        await asyncio.sleep(0.45)
                         continue
                     else:
                         self.state.log(f"  [调试] 专辑艺人「{keyword}」下拉未选中: {res}")
                 else:
-                    # Unlinked plain-text artist: click "点击直接添加" if shown
                     js_direct_add = """
                     () => {
                         const isVis = (el) => {
@@ -425,14 +453,13 @@ class NcmUploaderManager:
                     clicked = await frame.evaluate(js_direct_add)
                     if clicked:
                         any_ok = True
-                        await asyncio.sleep(0.4)
+                        await asyncio.sleep(0.45)
                         continue
 
-                await inp.press("Enter")
+                await frame.page.keyboard.press("Enter")
                 any_ok = True
                 await asyncio.sleep(0.4)
 
-            # Close artist dropdown cleanly
             try:
                 await frame.page.keyboard.press("Escape")
                 await asyncio.sleep(0.2)
@@ -632,6 +659,7 @@ class NcmUploaderManager:
                 direct_audio_input = cand_inp
 
         # Upload sequentially one-by-one to guarantee strict track ordering
+        uploaded_tracks: List[TrackMeta] = []
         for t in tracks:
             if not t.file_path or not Path(t.file_path).exists():
                 self.state.log(f"  [跳过] Disc {disc_idx:02d} #{t.track_number} {t.title}（无本地音频文件）")
@@ -644,10 +672,129 @@ class NcmUploaderManager:
                         await target_btn.click(timeout=5000)
                     fc = await fc_info.value
                     await fc.set_files(t.file_path)
+                uploaded_tracks.append(t)
                 self.state.log(f"  已注入音频: Disc {disc_idx:02d} #{t.track_number:02d} {t.title}")
                 await asyncio.sleep(1.2)
             except Exception as e:
                 self.state.log(f"  [提示] 上传 {t.title} 时需手动确认: {e}")
+
+        if uploaded_tracks:
+            await self._rename_uploaded_disc_tracks(frame, disc_idx, uploaded_tracks)
+
+    async def _rename_uploaded_disc_tracks(
+        self, frame: Frame, disc_idx: int, tracks: List[TrackMeta]
+    ) -> None:
+        """Click '编辑' on each uploaded row in Disc `disc_idx` and replace raw filename with clean track.title."""
+        await asyncio.sleep(1.5)
+        tables = frame.locator("#songs .ant-table-wrapper")
+        if await tables.count() < disc_idx:
+            tables = frame.locator(".ant-table-wrapper")
+        if await tables.count() < disc_idx:
+            self.state.log(f"  [改名调试] 未找到 Disc {disc_idx:02d} 歌曲表格")
+            return
+
+        table = tables.nth(disc_idx - 1)
+        rows = table.locator("tbody tr:not(.ant-table-measure-row):not(.ant-table-placeholder)")
+        row_count = await rows.count()
+        if row_count == 0:
+            self.state.log(f"  [改名调试] Disc {disc_idx:02d} 表格暂无歌曲行")
+            return
+
+        self.state.log(f"  开始批量修正 Disc {disc_idx:02d} 歌曲名（共 {min(row_count, len(tracks))} 首）...")
+        renamed = 0
+        for i, t in enumerate(tracks):
+            if i >= row_count or not (t.title or "").strip():
+                continue
+            target_title = t.title.strip()
+            row = rows.nth(i)
+            try:
+                await self._center_scroll(row)
+                edit_btn = row.locator("a, span, button").filter(has_text=re.compile(r"^\s*编辑\s*$")).first
+                if await edit_btn.count() == 0:
+                    continue
+                try:
+                    await edit_btn.click(timeout=3000)
+                except Exception:
+                    await edit_btn.click(force=True, timeout=3000)
+                await asyncio.sleep(0.45)
+
+                # Case A: An edit modal popped up
+                modal = frame.locator(".ant-modal:visible, [role='dialog']:visible").last
+                if await modal.count() > 0 and await modal.is_visible():
+                    js_fill_modal_title = """
+                    (newTitle) => {
+                        const isVis = (el) => {
+                            if (!el) return false;
+                            const s = window.getComputedStyle(el);
+                            const r = el.getBoundingClientRect();
+                            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                        };
+                        const modals = Array.from(document.querySelectorAll('.ant-modal, [role="dialog"]')).filter(isVis);
+                        const m = modals[modals.length - 1];
+                        if (!m) return { ok: false, reason: 'no_modal' };
+                        let inp = null;
+                        const lbl = Array.from(m.querySelectorAll('label')).find((l) => (l.innerText || '').includes('歌曲名'));
+                        if (lbl && lbl.getAttribute('for')) {
+                            inp = document.getElementById(lbl.getAttribute('for'));
+                        }
+                        if (!inp && lbl) {
+                            const fi = lbl.closest('.ant-form-item, .ant-row');
+                            if (fi) inp = fi.querySelector('input[type="text"], input:not([type])');
+                        }
+                        if (!inp) {
+                            inp = Array.from(m.querySelectorAll('input')).find(
+                                (x) => isVis(x) && (!x.type || x.type === 'text')
+                            );
+                        }
+                        if (!inp) return { ok: false, reason: 'no_input' };
+                        inp.setAttribute('data-ncm-track-title-inp', '1');
+                        return { ok: true };
+                    }
+                    """
+                    res = await frame.evaluate(js_fill_modal_title, target_title)
+                    if isinstance(res, dict) and res.get("ok"):
+                        m_inp = frame.locator("[data-ncm-track-title-inp='1']").first
+                        await m_inp.click(timeout=2000)
+                        await m_inp.fill(target_title, timeout=2500)
+                        await frame.evaluate("() => document.querySelectorAll('[data-ncm-track-title-inp]').forEach(e => e.removeAttribute('data-ncm-track-title-inp'))")
+                        save_btn = modal.locator(".ant-modal-footer .ant-btn-primary, .ant-btn-primary").first
+                        if await save_btn.count() == 0:
+                            save_btn = modal.locator("button").filter(has_text=re.compile(r"^\s*(确\s*定|保\s*存)\s*$")).last
+                        if await save_btn.count() > 0:
+                            await save_btn.click(timeout=3000)
+                            await asyncio.sleep(0.45)
+                            renamed += 1
+                            continue
+                    # Close unexpected modal cleanly
+                    try:
+                        await frame.page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+                    continue
+
+                # Case B: Inline input appeared inside the table row itself
+                inline_inp = row.locator("input[type='text'], input:not([type])").first
+                if await inline_inp.count() > 0 and await inline_inp.is_visible():
+                    await inline_inp.click(timeout=2500)
+                    await inline_inp.fill(target_title, timeout=2500)
+                    save_inline = row.locator("a, span, button").filter(
+                        has_text=re.compile(r"^\s*(保\s*存|确\s*定|完\s*成)\s*$")
+                    ).first
+                    if await save_inline.count() > 0:
+                        await save_inline.click(timeout=2500)
+                    else:
+                        await inline_inp.press("Enter")
+                    await asyncio.sleep(0.35)
+                    renamed += 1
+                    continue
+
+                if i == 0:
+                    self.state.log("  [改名调试] 点击「编辑」后未检测到弹窗或行内输入框")
+            except Exception as e:
+                if i == 0:
+                    self.state.log(f"  [改名调试] 修正第 1 首歌曲名异常: {e}")
+
+        self.state.log(f"  Disc {disc_idx:02d} 歌曲名修正完成：{renamed}/{min(row_count, len(tracks))} 首")
 
     async def start_autofill(self, payload: AlbumUploadPayload) -> dict:
         if self.state.status in ("launching", "filling"):
