@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.1
+// @version      2.0.2
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/MusicBrainz/Spotify) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1747,6 +1747,53 @@
     return [finalScore, issues];
   }
 
+  function rematchLocalFilesToTracks(existingTracks, audioFiles) {
+    const lossless = (audioFiles || []).filter((f) => f.is_lossless);
+    const pool = lossless.length ? lossless : (audioFiles || []);
+    const matchedTracks = (existingTracks || []).map((t) => ({
+      ...t,
+      file_id: null,
+      file_path: null,
+      file_name: null,
+      file_duration_sec: null,
+      _file: null,
+      is_lossless: null,
+      match_confidence: 0,
+      match_issues: ["未匹配到本地音频"],
+    }));
+    if (!pool.length) return { matchedTracks, missing: matchedTracks.length, unmatchedCount: 0 };
+
+    const pairs = [];
+    matchedTracks.forEach((trk, ti) => {
+      pool.forEach((af, fi) => {
+        const [sc, iss] = scoreAudioMatch(trk, af);
+        pairs.push({ sc, iss, ti, fi });
+      });
+    });
+    pairs.sort((a, b) => b.sc - a.sc);
+
+    const usedT = new Set();
+    const usedF = new Set();
+    for (const p of pairs) {
+      if (usedT.has(p.ti) || usedF.has(p.fi) || p.sc < 0.25) continue;
+      const af = pool[p.fi];
+      matchedTracks[p.ti].file_id = af.id;
+      matchedTracks[p.ti].file_path = af.file_path;
+      matchedTracks[p.ti].file_name = af.file_name;
+      matchedTracks[p.ti].file_duration_sec = af.duration_sec;
+      matchedTracks[p.ti]._file = af.file;
+      matchedTracks[p.ti].is_lossless = af.is_lossless;
+      matchedTracks[p.ti].match_confidence = p.sc;
+      matchedTracks[p.ti].match_issues = p.iss;
+      usedT.add(p.ti);
+      usedF.add(p.fi);
+    }
+
+    const missing = matchedTracks.filter((t) => !t._file).length;
+    const unmatchedCount = pool.length - usedF.size;
+    return { matchedTracks, missing, unmatchedCount };
+  }
+
   async function scanLocalFolderFiles(fileList, existingTracks) {
     const files = Array.from(fileList || []);
     const warnings = [];
@@ -2245,15 +2292,40 @@
     document.body.click();
   }
 
+  function guessAudioMime(name) {
+    const ext = getExt(name || "");
+    const map = {
+      ".flac": "audio/flac",
+      ".wav": "audio/wav",
+      ".mp3": "audio/mpeg",
+      ".m4a": "audio/mp4",
+      ".aac": "audio/aac",
+      ".ogg": "audio/ogg",
+      ".opus": "audio/opus",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".png": "image/png",
+    };
+    return map[ext] || "";
+  }
+
   function toPageFile(f) {
     if (!f) return null;
     const pw = getPageWindow();
     const FileCtor = (pw && pw.File) || File;
-    if (f instanceof FileCtor) return f;
-    return new FileCtor([f], f.name || "audio.flac", {
-      type: f.type || "",
-      lastModified: f.lastModified || Date.now(),
-    });
+    const mime = f.type || guessAudioMime(f.name);
+    if (f instanceof FileCtor && (!mime || f.type === mime)) return f;
+    try {
+      return new FileCtor([f], f.name || "audio.flac", {
+        type: mime,
+        lastModified: f.lastModified || Date.now(),
+      });
+    } catch (_) {
+      return new File([f], f.name || "audio.flac", {
+        type: mime,
+        lastModified: f.lastModified || Date.now(),
+      });
+    }
   }
 
   function toLocalFrameFile(f) {
@@ -2524,77 +2596,150 @@
 
   function injectFileToInput(fileInput, file) {
     const pw = getPageWindow();
-    const DtCtor = (pw && pw.DataTransfer) || DataTransfer;
-    const EvCtor = (pw && pw.Event) || Event;
+    const pageFile = toPageFile(file);
     try { fileInput.value = ""; } catch (_) {}
-    const dt = new DtCtor();
-    dt.items.add(toPageFile(file));
+    let dt;
+    try {
+      const DtCtor = (pw && pw.DataTransfer) || DataTransfer;
+      dt = new DtCtor();
+      dt.items.add(pageFile);
+    } catch (_) {
+      dt = new DataTransfer();
+      dt.items.add(pageFile);
+    }
     fileInput.files = dt.files;
+    const EvCtor = (pw && pw.Event) || Event;
+    fileInput.dispatchEvent(new EvCtor("input", { bubbles: true }));
     fileInput.dispatchEvent(new EvCtor("change", { bubbles: true }));
   }
 
-  async function injectAudioViaBatchButton(batchBtn, file) {
-    const pw = getPageWindow();
-    const DtCtor = (pw && pw.DataTransfer) || DataTransfer;
-    const EvCtor = (pw && pw.Event) || Event;
-    const protos = [];
-    if (pw && pw.HTMLInputElement && pw.HTMLInputElement.prototype) {
-      protos.push(pw.HTMLInputElement.prototype);
-    }
-    if (HTMLInputElement.prototype && !protos.includes(HTMLInputElement.prototype)) {
-      protos.push(HTMLInputElement.prototype);
-    }
-    const origClicks = protos.map((p) => p.click);
-    let intercepted = false;
+  function getDiscRowCount(discIdx) {
+    const wrappers = Array.from(document.querySelectorAll("#songs .ant-table-wrapper"));
+    const table = wrappers[discIdx - 1];
+    if (!table) return 0;
+    return table.querySelectorAll("tbody tr:not(.ant-table-measure-row):not(.ant-table-placeholder)").length;
+  }
 
-    const hookedClick = function (...args) {
-      if (!intercepted && this && this.tagName === "INPUT" && this.type === "file") {
-        intercepted = true;
-        const targetInp = this;
-        try { targetInp.value = ""; } catch (_) {}
-        const dt = new DtCtor();
+  async function injectAudioViaBatchButton(batchBtn, file, logFn = () => {}) {
+    const pw = getPageWindow();
+    const wins = [pw];
+    if (window !== pw) wins.push(window);
+
+    const saved = [];
+    let intercepted = false;
+    let interceptHow = "";
+    const beforeInputs = new Set(Array.from(document.querySelectorAll('input[type="file"]')));
+
+    const deliverToInput = (inp, how) => {
+      if (intercepted) return;
+      intercepted = true;
+      interceptHow = how;
+      try { inp.value = ""; } catch (_) {}
+      let dt;
+      try {
+        const DtCtor = (pw && pw.DataTransfer) || DataTransfer;
+        dt = new DtCtor();
         dt.items.add(toPageFile(file));
-        targetInp.files = dt.files;
-        setTimeout(() => {
-          targetInp.dispatchEvent(new EvCtor("change", { bubbles: true }));
-        }, 0);
-        return; // Block native OS file picker dialog
+      } catch (_) {
+        dt = new DataTransfer();
+        dt.items.add(toPageFile(file));
       }
-      const idx = protos.findIndex((p) => p.isPrototypeOf(this));
-      const orig = idx >= 0 ? origClicks[idx] : origClicks[0];
-      return orig.apply(this, args);
+      inp.files = dt.files;
+      setTimeout(() => {
+        const EvCtor = (pw && pw.Event) || Event;
+        inp.dispatchEvent(new EvCtor("input", { bubbles: true }));
+        inp.dispatchEvent(new EvCtor("change", { bubbles: true }));
+      }, 0);
     };
 
     try {
-      protos.forEach((p) => { p.click = hookedClick; });
-      batchBtn.scrollIntoView({ block: "center" });
-      await sleep(80);
-      batchBtn.click();
-      const deadline = Date.now() + 900;
-      while (!intercepted && Date.now() < deadline) {
-        await sleep(50);
+      for (const w of wins) {
+        if (!w) continue;
+        // 1. Hook HTMLElement.prototype.click & HTMLInputElement.prototype.click
+        for (const proto of [w.HTMLElement && w.HTMLElement.prototype, w.HTMLInputElement && w.HTMLInputElement.prototype]) {
+          if (!proto || saved.some((s) => s.obj === proto && s.key === "click")) continue;
+          const hadOwn = Object.prototype.hasOwnProperty.call(proto, "click");
+          const orig = proto.click;
+          saved.push({ obj: proto, key: "click", hadOwn, orig });
+          proto.click = function (...args) {
+            if (!intercepted && this && this.tagName === "INPUT" && this.type === "file") {
+              deliverToInput(this, "proto.click");
+              return;
+            }
+            return orig.apply(this, args);
+          };
+        }
+        // 2. Hook EventTarget.prototype.dispatchEvent for programmatic MouseEvent("click") on input[type="file"]
+        const etProto = w.EventTarget && w.EventTarget.prototype;
+        if (etProto && !saved.some((s) => s.obj === etProto && s.key === "dispatchEvent")) {
+          const hadOwn = Object.prototype.hasOwnProperty.call(etProto, "dispatchEvent");
+          const orig = etProto.dispatchEvent;
+          saved.push({ obj: etProto, key: "dispatchEvent", hadOwn, orig });
+          etProto.dispatchEvent = function (ev, ...rest) {
+            if (!intercepted && ev && ev.type === "click" && this && this.tagName === "INPUT" && this.type === "file") {
+              deliverToInput(this, "dispatchEvent.click");
+              return true;
+            }
+            return orig.call(this, ev, ...rest);
+          };
+        }
+      }
+
+      const clickTargets = [batchBtn];
+      const altTarget = batchBtn.closest(".ant-upload, button, label, [role='button']");
+      if (altTarget && altTarget !== batchBtn) clickTargets.push(altTarget);
+
+      for (const tgt of clickTargets) {
+        tgt.scrollIntoView({ block: "center" });
+        await sleep(60);
+        tgt.click();
+        const deadline = Date.now() + 450;
+        while (!intercepted && Date.now() < deadline) {
+          await sleep(40);
+        }
+        if (intercepted) break;
+      }
+
+      // 3. Check if clicking mounted a new <input type="file"> (e.g. inside a modal or #songs)
+      if (!intercepted) {
+        const afterInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter(
+          (i) => !beforeInputs.has(i)
+        );
+        if (afterInputs.length) {
+          deliverToInput(afterInputs[afterInputs.length - 1], "mounted-input");
+        }
       }
     } finally {
-      protos.forEach((p, i) => { p.click = origClicks[i]; });
+      for (let i = saved.length - 1; i >= 0; i--) {
+        const { obj, key, hadOwn, orig } = saved[i];
+        try {
+          if (hadOwn) obj[key] = orig;
+          else delete obj[key];
+        } catch (_) {
+          obj[key] = orig;
+        }
+      }
     }
-    return intercepted;
+
+    if (intercepted) {
+      return { ok: true, how: interceptHow };
+    }
+    logFn(`  [诊断] 点击「批量上传歌曲」(<${batchBtn.tagName.toLowerCase()}>.${String(batchBtn.className || "").slice(0, 40)}) 未触发 file input 拦截`);
+    return { ok: false, how: "" };
   }
 
   async function uploadDiscTracksNative(discIdx, tracks, logFn) {
-    const getBatchUploadBtns = () =>
-      Array.from(document.querySelectorAll("button, span, a")).filter((el) => {
+    const findButtonsByText = (regex) => {
+      const matches = Array.from(document.querySelectorAll("button, a, label, span, div")).filter((el) => {
         if (!isElVisible(el)) return false;
-        if (!/^\s*批量上传歌曲\s*$/.test((el.innerText || "").trim())) return false;
-        if (el.tagName === "SPAN" && el.closest("button")) return false;
-        return true;
+        const txt = (el.innerText || "").trim();
+        return regex.test(txt);
       });
-    const findAddDiscBtn = () =>
-      Array.from(document.querySelectorAll("button, span, a")).find((el) => {
-        if (!isElVisible(el)) return false;
-        if (!/^\s*添加光盘\s*$/.test((el.innerText || "").trim())) return false;
-        if (el.tagName === "SPAN" && el.closest("button")) return false;
-        return true;
-      });
+      // Keep innermost matching elements (prefer button/label/a over outer wrappers)
+      return matches.filter((el) => !matches.some((other) => other !== el && el.contains(other)));
+    };
+    const getBatchUploadBtns = () => findButtonsByText(/^\s*批量上传歌曲\s*$/);
+    const findAddDiscBtn = () => findButtonsByText(/^\s*添加光盘\s*$/)[0] || null;
 
     // Ensure enough discs exist (including Disc 01 on a fresh page!)
     for (let tries = 0; tries < discIdx + 2; tries++) {
@@ -2618,44 +2763,75 @@
       return;
     }
 
-    // Try finding a direct <input type="file"> linked to this disc first
-    const findDirectAudioInput = () => {
-      const near =
-        batchBtn.closest(".ant-upload, [class*='upload'], [class*='disc']")?.querySelector('input[type="file"]') ||
-        batchBtn.parentElement?.querySelector('input[type="file"]');
-      if (near) return near;
+    // Strictly locate <input type="file"> belonging to this disc (never grab unrelated cover/page inputs!)
+    const findDiscAudioInput = () => {
+      const lbl = batchBtn.closest("label");
+      if (lbl) {
+        if (lbl.htmlFor) {
+          const byFor = document.getElementById(lbl.htmlFor);
+          if (byFor && byFor.type === "file") return byFor;
+        }
+        const inLbl = lbl.querySelector('input[type="file"]');
+        if (inLbl) return inLbl;
+      }
+      const uploadWrap = batchBtn.closest(".ant-upload, [class*='upload'], [class*='Upload']");
+      if (uploadWrap) {
+        const inWrap = uploadWrap.querySelector('input[type="file"]');
+        if (inWrap) return inWrap;
+      }
+      let p = batchBtn.parentElement;
+      for (let depth = 0; depth < 3 && p && p !== document.body; depth++, p = p.parentElement) {
+        const inP = p.querySelector('input[type="file"]');
+        if (inP) return inP;
+      }
       const songInputs = Array.from(document.querySelectorAll('#songs input[type="file"]'));
-      if (songInputs[discIdx - 1]) return songInputs[discIdx - 1];
-      const nonImgInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((inp) => {
-        const acc = String(inp.getAttribute("accept") || "").toLowerCase();
-        return !acc.includes(".jpg") && !acc.includes(".png") && !acc.includes("image");
-      });
-      return nonImgInputs[discIdx - 1] || null;
+      return songInputs[discIdx - 1] || null;
     };
 
-    const directInput = findDirectAudioInput();
+    const allPageFiles = Array.from(document.querySelectorAll('input[type="file"]'));
+    const songFileInputs = Array.from(document.querySelectorAll('#songs input[type="file"]'));
+    let directInput = findDiscAudioInput();
+    logFn(
+      `  [诊断] 按钮=<${batchBtn.tagName.toLowerCase()}>, 直连控件=${directInput ? `有(accept=${directInput.accept || "空"})` : "无"}, #songs内file=${songFileInputs.length}, 全页file=${allPageFiles.length}(${allPageFiles.map((i) => i.accept || "空").join("|")})`
+    );
+
+    let mode = directInput ? "direct" : "intercept";
     const uploadedTracks = [];
 
-    for (const t of tracks) {
+    for (let ti = 0; ti < tracks.length; ti++) {
+      const t = tracks[ti];
       if (!t._file) {
         logFn(`  [跳过] Disc ${String(discIdx).padStart(2, "0")} #${t.track_number} ${t.title}（未绑定本地音频）`);
         continue;
       }
-      if (directInput && directInput.isConnected) {
+
+      const rowsBefore = getDiscRowCount(discIdx);
+      let injected = false;
+
+      if (mode === "direct" && directInput && directInput.isConnected) {
         injectFileToInput(directInput, t._file);
+        injected = true;
+        await sleep(1250);
+        // On first track, verify a row actually appeared; if not, auto-fallback to batch button interception!
+        if (uploadedTracks.length === 0 && getDiscRowCount(discIdx) <= rowsBefore) {
+          logFn("  [提示] 直连控件注入后表格未新增行，自动改用「批量上传歌曲」点击拦截重试...");
+          mode = "intercept";
+          const res = await injectAudioViaBatchButton(batchBtn, t._file, logFn);
+          injected = res.ok;
+          if (injected) await sleep(1250);
+        }
+      } else {
+        const res = await injectAudioViaBatchButton(batchBtn, t._file, logFn);
+        injected = res.ok;
+        if (injected) await sleep(1250);
+      }
+
+      if (injected) {
         uploadedTracks.push(t);
         logFn(`  已注入音频: Disc ${String(discIdx).padStart(2, "0")} #${String(t.track_number).padStart(2, "0")} ${t.title}`);
-        await sleep(1150);
       } else {
-        const ok = await injectAudioViaBatchButton(batchBtn, t._file);
-        if (ok) {
-          uploadedTracks.push(t);
-          logFn(`  已注入音频: Disc ${String(discIdx).padStart(2, "0")} #${String(t.track_number).padStart(2, "0")} ${t.title}`);
-          await sleep(1200);
-        } else {
-          logFn(`  [提示] Disc ${String(discIdx).padStart(2, "0")} #${t.track_number} 未捕获到上传控件，跳过（请手动批量上传）`);
-          break;
-        }
+        logFn(`  [提示] Disc ${String(discIdx).padStart(2, "0")} #${t.track_number} 未能触发上传，跳过剩余曲目（请手动点「批量上传歌曲」）`);
+        break;
       }
     }
 
@@ -2989,13 +3165,37 @@
     .btn-ghost { background: transparent; color: #2563eb; border-color: #bfdbfe; }
     .btn-ghost:hover:not(:disabled) { background: #eff6ff; }
     .btn-sm { padding: 5px 10px; font-size: 12px; }
-    .btn-xs { padding: 3px 8px; font-size: 12px; }
+    .btn-xs { padding: 2px 7px; font-size: 11px; line-height: 1.35; }
     .btn-active { background: #1f2430 !important; color: #fff !important; border-color: #1f2430 !important; }
 
-    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: end; }
-    .field > label { display: flex; align-items: center; min-height: 26px; font-size: 12px; font-weight: 600; color: #475467; margin-bottom: 5px; }
-    .label-row { display: flex; align-items: center; justify-content: space-between; min-height: 26px; margin-bottom: 5px; gap: 8px; }
-    .label-row label { margin-bottom: 0; font-size: 12px; font-weight: 600; color: #475467; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: start; }
+    .field > label { display: flex; align-items: center; height: 26px; font-size: 12px; font-weight: 600; color: #475467; margin-bottom: 5px; }
+    .label-row { display: flex; align-items: center; justify-content: space-between; height: 26px; margin-bottom: 5px; gap: 6px; }
+    .label-row label { margin-bottom: 0; font-size: 12px; font-weight: 600; color: #475467; white-space: nowrap; }
+
+    .title-fmt-wrap { position: relative; display: inline-flex; align-items: center; gap: 4px; }
+    .title-fmt-menu {
+      position: absolute; top: calc(100% + 4px); right: 0; z-index: 45;
+      min-width: 280px; background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
+      box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16); padding: 6px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .title-fmt-opt {
+      text-align: left; padding: 6px 9px; border: none; border-radius: 6px;
+      background: transparent; color: #1f2430; font-size: 12px; cursor: pointer; font-family: inherit;
+    }
+    .title-fmt-opt:hover { background: #fff1f2; color: #b91c1c; }
+    .title-fmt-opt.restore { border-top: 1px solid #e5e8f0; margin-top: 2px; padding-top: 7px; color: #2563eb; font-weight: 600; }
+
+    .cand-cell { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+    .cand-cell-val { flex: 1; min-width: 0; }
+    .field-use-btn {
+      flex-shrink: 0; padding: 1px 6px; font-size: 11px; line-height: 1.4;
+      border-radius: 4px; border: 1px solid #d0d5dd; background: #f8fafc; color: #475467;
+      cursor: pointer; font-weight: 600; font-family: inherit;
+    }
+    .field-use-btn:hover { background: #eff6ff; border-color: #93c5fd; color: #1d4ed8; }
+    .field-use-btn.applied { background: #dcfce7; border-color: #86efac; color: #15803d; }
 
     .status-msg { margin-top: 8px; font-size: 13px; color: #667085; }
     .warn-box { margin-top: 10px; padding: 10px 12px; background: #fff8e6; border: 1px solid #f5c242; border-radius: 8px; font-size: 13px; color: #854d0e; }
@@ -3219,7 +3419,19 @@
               <h3 class="sub-title">最终定稿信息（可自由混搭修改）</h3>
               <div class="form-grid">
                 <div class="field">
-                  <label>* 专辑名</label>
+                  <div class="label-row">
+                    <label>* 专辑名</label>
+                    <div id="albumTitleFmtWrap" class="title-fmt-wrap">
+                      <button id="btnAlbumTitleFmtMenu" type="button" class="btn btn-ghost btn-xs">✨ 规范化 ▾</button>
+                      <div id="albumTitleFmtMenu" class="title-fmt-menu hidden">
+                        <button type="button" class="title-fmt-opt" data-mode="title_all">① 所有单词首字母大写，其他小写（Discogs 规范）</button>
+                        <button type="button" class="title-fmt-opt" data-mode="title_rym">② 部分单词首字母大写，其他小写（RYM 规范）</button>
+                        <button type="button" class="title-fmt-opt" data-mode="lower">③ 全部小写</button>
+                        <button type="button" class="title-fmt-opt" data-mode="upper">④ 全部大写</button>
+                        <button id="btnRestoreOrigAlbumTitle" type="button" class="title-fmt-opt restore hidden">↩ 恢复原始专辑名</button>
+                      </div>
+                    </div>
+                  </div>
                   <textarea id="fTitle" class="auto-wrap-input" rows="1" placeholder="专辑名称"></textarea>
                 </div>
                 <div class="field">
@@ -3310,7 +3522,7 @@
                 <span id="pickedFolderLabel" class="sub-hint" style="margin:0;">直接弹出系统资源管理器选择文件夹，自动识别分碟 / FLAC 标签 / 内嵌封面与无损校验</span>
               </div>
               <div class="title-format-bar">
-                <span class="title-format-label">✨ 使用标准曲目名格式：</span>
+                <span class="title-format-label">✨ 使用标准命名格式：</span>
                 <select id="trackTitleFormatSelect">
                   <option value="title_all">① 所有单词首字母大写，其他小写（Discogs 规范）</option>
                   <option value="title_rym">② 部分单词首字母大写，其他小写（RYM 规范）</option>
@@ -3318,6 +3530,7 @@
                   <option value="upper">④ 全部大写</option>
                 </select>
                 <button id="btnApplyTitleFormat" type="button" class="btn btn-secondary btn-sm">✨ 批量应用到曲目</button>
+                <button id="btnApplyTitleFormatBoth" type="button" class="btn btn-secondary btn-sm">✨ 同时应用到专辑名+曲目</button>
                 <button id="btnRestoreOrigTitles" type="button" class="btn btn-ghost btn-sm hidden">↩ 恢复原始曲目名</button>
               </div>
               <div id="audioWarnings" class="warn-box hidden"></div>
@@ -3528,6 +3741,7 @@
       processedCover: null,
       coverMode: "auto",
       bandcampDesc: "",
+      origAlbumTitle: null,
       artistPickerTarget: null,
       artistSearchPage: 1,
       artistSearchTotalPages: 1,
@@ -3737,6 +3951,81 @@
       }
     }
 
+    function flashUseBtn(btn) {
+      if (!btn) return;
+      const origText = btn.textContent;
+      btn.textContent = "✓";
+      btn.classList.add("applied");
+      setTimeout(() => {
+        btn.textContent = origText;
+        btn.classList.remove("applied");
+      }, 900);
+    }
+
+    function applyTracksFromCandidate(c) {
+      let nextTracks = (c.tracks || []).map((t) => ({
+        ...t,
+        _orig_title: t.title || "",
+        language: null,
+        genres: null,
+        inherit_album_artists: !($("fIsVA").checked || c.is_various_artists),
+        artists: (t.artists || []).map((a) => bindArtistFromCache(a.name)),
+      }));
+      if (state.localFiles && state.localFiles.length) {
+        const rm = rematchLocalFilesToTracks(nextTracks, state.localFiles);
+        nextTracks = rm.matchedTracks;
+      }
+      state.tracks = nextTracks;
+      $("btnRestoreOrigTitles").classList.add("hidden");
+      renderTracks();
+    }
+
+    function applyCandidateField(idx, field, btn) {
+      const c = state.candidates[idx];
+      if (!c) return;
+      const fieldNames = {
+        title: "专辑名",
+        artists: "专辑艺人",
+        release_date: "发行日期",
+        label: "发行公司",
+        release_type: "类型",
+        tracks: "曲目列表",
+        url: "资料来源链接",
+      };
+
+      if (field === "title") {
+        $("fTitle").value = c.title || "";
+        state.origAlbumTitle = c.title || "";
+        $("btnRestoreOrigAlbumTitle").classList.add("hidden");
+        autoResize($("fTitle"));
+      } else if (field === "artists") {
+        if (c.is_various_artists) {
+          applyVariousArtistsState(true);
+        } else {
+          state.albumArtists = (c.artists || []).map((n) => bindArtistFromCache(n));
+          applyVariousArtistsState(false);
+        }
+      } else if (field === "release_date") {
+        const dr = resolveReleaseDate(c, state.candidates);
+        $("fDate").value = dr.final_date || "";
+        if (dr && dr.note) {
+          $("dateResolutionBanner").innerHTML = `<strong>📅 发行日期推算结果：</strong>${escapeHtml(dr.final_date || "未知")} &nbsp;—&nbsp; ${escapeHtml(dr.note)}`;
+          $("dateResolutionBanner").classList.remove("hidden");
+        }
+      } else if (field === "label") {
+        $("fCompany").value = c.normalized_label || c.label || "";
+      } else if (field === "release_type") {
+        $("fType").value = c.release_type || "专辑";
+      } else if (field === "tracks") {
+        applyTracksFromCandidate(c);
+      } else if (field === "url") {
+        if (c.url) $("fSources").value = c.url;
+      }
+
+      flashUseBtn(btn);
+      $("searchStatus").textContent = `已单独选用 ${c.platform} 的「${fieldNames[field] || field}」。`;
+    }
+
     function renderCandidates() {
       const body = $("candidatesBody");
       if (!state.candidates.length) {
@@ -3745,20 +4034,32 @@
       }
       $("candidatesWrap").classList.remove("hidden");
       body.innerHTML = "";
+      const cellWithUse = (valHtml, field, enabled = true) =>
+        `<div class="cand-cell"><div class="cand-cell-val">${valHtml}</div>${
+          enabled ? `<button type="button" class="field-use-btn" data-use="${field}" title="仅选用此字段">用</button>` : ""
+        }</div>`;
+
       state.candidates.forEach((c, idx) => {
         const tr = document.createElement("tr");
         if (idx === state.selectedCandidateIdx) tr.classList.add("selected-row");
+        const trackCount = (c.tracks || []).length;
         tr.innerHTML = `
           <td><strong>${escapeHtml(c.platform)}</strong><div style="font-size:11px;color:#667085">${escapeHtml(c.edition_note || "")}</div></td>
-          <td>${escapeHtml(c.title)}</td>
-          <td>${escapeHtml((c.artists || []).join(", "))}</td>
-          <td>${escapeHtml(c.release_date || "-")}</td>
-          <td>${escapeHtml(c.label || "-")}</td>
-          <td>${escapeHtml(c.release_type)} <span style="font-size:11px;color:#94a3b8">${escapeHtml(c.raw_type || "")}</span></td>
-          <td>${(c.tracks || []).length}</td>
-          <td><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">查看</a></td>
-          <td><button type="button" class="btn btn-secondary btn-xs">选用</button></td>`;
-        tr.querySelector("button").addEventListener("click", () => applyCandidate(idx));
+          <td>${cellWithUse(escapeHtml(c.title || "-"), "title", !!c.title)}</td>
+          <td>${cellWithUse(escapeHtml((c.artists || []).join(", ") || "-"), "artists", !!(c.artists && c.artists.length))}</td>
+          <td>${cellWithUse(escapeHtml(c.release_date || "-"), "release_date", !!c.release_date)}</td>
+          <td>${cellWithUse(escapeHtml(c.label || "-"), "label", !!c.label)}</td>
+          <td>${cellWithUse(`${escapeHtml(c.release_type)} <span style="font-size:11px;color:#94a3b8">${escapeHtml(c.raw_type || "")}</span>`, "release_type", !!c.release_type)}</td>
+          <td>${cellWithUse(`${trackCount}`, "tracks", trackCount > 0)}</td>
+          <td>${cellWithUse(`<a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">查看</a>`, "url", !!c.url)}</td>
+          <td><button type="button" class="btn btn-secondary btn-xs" data-use-all="1">全选用</button></td>`;
+        tr.querySelectorAll("button[data-use]").forEach((btn) => {
+          btn.addEventListener("click", () => applyCandidateField(idx, btn.dataset.use, btn));
+        });
+        tr.querySelector("button[data-use-all]").addEventListener("click", () => {
+          applyCandidate(idx);
+          $("searchStatus").textContent = `已一键全选用 ${c.platform}（${c.title}）的全部字段。`;
+        });
         body.appendChild(tr);
       });
     }
@@ -3770,6 +4071,8 @@
       renderCandidates();
 
       $("fTitle").value = c.title || "";
+      state.origAlbumTitle = c.title || "";
+      $("btnRestoreOrigAlbumTitle").classList.add("hidden");
       autoResize($("fTitle"));
       $("fType").value = c.release_type || "专辑";
       $("fCompany").value = c.normalized_label || c.label || "";
@@ -3781,24 +4084,15 @@
         $("dateResolutionBanner").classList.remove("hidden");
       }
 
-      state.tracks = (c.tracks || []).map((t) => ({
-        ...t,
-        _orig_title: t.title || "",
-        language: null,
-        genres: null,
-        inherit_album_artists: !c.is_various_artists,
-        artists: (t.artists || []).map((a) => bindArtistFromCache(a.name)),
-      }));
-      $("btnRestoreOrigTitles").classList.add("hidden");
-
       if (c.is_various_artists) {
         applyVariousArtistsState(true);
       } else {
         state.albumArtists = (c.artists || []).map((n) => bindArtistFromCache(n));
         applyVariousArtistsState(false);
       }
+      applyTracksFromCandidate(c);
 
-      if (!overrideDate && c.url && !$("fSources").value.trim()) {
+      if (!overrideDate && c.url) {
         $("fSources").value = c.url;
       }
     }
@@ -4417,9 +4711,40 @@
     $("btnParseDirectUrl").addEventListener("click", parseDirectUrl);
     $("directReleaseUrl").addEventListener("keydown", (e) => { if (e.key === "Enter") parseDirectUrl(); });
 
+    function formatAlbumTitleNow(mode) {
+      const cur = $("fTitle").value.replace(/[\r\n]+/g, " ").trim();
+      if (!cur) return;
+      if (state.origAlbumTitle === null) state.origAlbumTitle = cur;
+      $("fTitle").value = formatTrackTitle(state.origAlbumTitle, mode);
+      autoResize($("fTitle"));
+      $("btnRestoreOrigAlbumTitle").classList.remove("hidden");
+    }
+
     $("fTitle").addEventListener("input", () => {
       if ($("fTitle").value.includes("\n")) $("fTitle").value = $("fTitle").value.replace(/[\r\n]+/g, " ");
+      state.origAlbumTitle = $("fTitle").value;
+      $("btnRestoreOrigAlbumTitle").classList.add("hidden");
       autoResize($("fTitle"));
+    });
+    $("btnAlbumTitleFmtMenu").addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("albumTitleFmtMenu").classList.toggle("hidden");
+    });
+    $("albumTitleFmtMenu").querySelectorAll("button[data-mode]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        formatAlbumTitleNow(btn.dataset.mode);
+        $("albumTitleFmtMenu").classList.add("hidden");
+      });
+    });
+    $("btnRestoreOrigAlbumTitle").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (typeof state.origAlbumTitle === "string") {
+        $("fTitle").value = state.origAlbumTitle;
+        autoResize($("fTitle"));
+      }
+      $("btnRestoreOrigAlbumTitle").classList.add("hidden");
+      $("albumTitleFmtMenu").classList.add("hidden");
     });
     $("btnSetNoLabel").addEventListener("click", () => { $("fCompany").value = "No Label"; });
     $("fLanguage").addEventListener("change", () => renderTracks());
@@ -4430,6 +4755,7 @@
     });
     shadow.addEventListener("click", (e) => {
       if (!$("albumGenrePicker").contains(e.target)) $("albumGenreDropdown").classList.add("hidden");
+      if (!$("albumTitleFmtWrap").contains(e.target)) $("albumTitleFmtMenu").classList.add("hidden");
     });
 
     $("fIsVA").addEventListener("change", (e) => applyVariousArtistsState(e.target.checked));
@@ -4484,6 +4810,18 @@
       });
       $("btnRestoreOrigTitles").classList.remove("hidden");
       renderTracks();
+    });
+    $("btnApplyTitleFormatBoth").addEventListener("click", () => {
+      const mode = $("trackTitleFormatSelect").value || "title_all";
+      if ($("fTitle").value.trim()) formatAlbumTitleNow(mode);
+      if (state.tracks.length) {
+        state.tracks.forEach((t) => {
+          if (typeof t._orig_title !== "string") t._orig_title = t.title || "";
+          t.title = formatTrackTitle(t._orig_title, mode);
+        });
+        $("btnRestoreOrigTitles").classList.remove("hidden");
+        renderTracks();
+      }
     });
     $("btnRestoreOrigTitles").addEventListener("click", () => {
       state.tracks.forEach((t) => {
