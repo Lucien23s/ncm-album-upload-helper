@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -265,75 +266,117 @@ class NcmUploaderManager:
         except Exception:
             return False
 
-    async def _confirm_cover_crop_modal(self, frame: Frame, timeout_sec: float = 12.0) -> bool:
-        """Wait for NetEase's '编辑专辑照片' cropper modal to finish loading image, then click 确定."""
-        js_try_confirm = """
+    async def _confirm_cover_crop_modal(self, frame: Frame, timeout_sec: float = 15.0) -> bool:
+        """Wait for NetEase's '编辑专辑照片' cropper modal + Cropper.js image to load, then click 确定 and verify close."""
+        js_check_ready = """
         () => {
-            const modals = Array.from(document.querySelectorAll('.ant-modal'));
-            const visibleModal = modals.find((m) => {
-                const style = window.getComputedStyle(m);
-                const rect = m.getBoundingClientRect();
-                return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
-            });
-            if (!visibleModal) return 'no_modal';
-            const cropper = visibleModal.querySelector('.cropper-container');
-            const cropImg = visibleModal.querySelector('.cropper-canvas img, .cropper-view-box img, img');
-            if (cropper && (!cropImg || !cropImg.complete || !cropImg.naturalWidth)) {
-                return 'loading_img';
+            const isVis = (el) => {
+                if (!el) return false;
+                const s = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0 && r.width > 50 && r.height > 50;
+            };
+            let modal = Array.from(document.querySelectorAll('.ant-modal, [role="dialog"]')).find(isVis);
+            if (!modal) {
+                const titleEl = Array.from(document.querySelectorAll('*')).find(
+                    (el) => el.children.length === 0 && (el.innerText || '').trim() === '编辑专辑照片' && isVis(el)
+                );
+                if (titleEl) modal = titleEl.closest('.ant-modal, [role="dialog"]') || titleEl.parentElement?.parentElement;
             }
-            let btn = visibleModal.querySelector('.ant-modal-footer .ant-btn-primary, .ant-btn-primary');
-            if (!btn) {
-                const btns = Array.from(visibleModal.querySelectorAll('button'));
-                btn = btns.find((b) => /^\\s*确\\s*定\\s*$/.test((b.innerText || '').trim()));
+            if (!modal) return { state: 'no_modal' };
+            const cropper = modal.querySelector('.cropper-container');
+            const cropImg = modal.querySelector('.cropper-canvas img, .cropper-view-box img, img');
+            if (!cropper) return { state: 'waiting_cropper' };
+            if (!cropImg || !cropImg.complete || !cropImg.naturalWidth) return { state: 'loading_img' };
+            const btns = Array.from(modal.querySelectorAll('button')).map((b) => (b.innerText || '').trim());
+            return { state: 'ready', btns };
+        }
+        """
+        js_click_confirm = """
+        () => {
+            const isVis = (el) => {
+                if (!el) return false;
+                const s = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 20 && r.height > 20;
+            };
+            const modal = Array.from(document.querySelectorAll('.ant-modal, [role="dialog"]')).find(isVis);
+            if (!modal) return 'closed';
+            let btn = modal.querySelector('.ant-modal-footer .ant-btn-primary, .ant-btn-primary');
+            if (!btn || !isVis(btn)) {
+                btn = Array.from(modal.querySelectorAll('button, [role="button"]')).find(
+                    (b) => isVis(b) && /^\\s*确\\s*定\\s*$/.test((b.innerText || '').trim())
+                );
             }
             if (!btn || btn.disabled) return 'no_btn';
             btn.click();
             return 'clicked';
         }
         """
-        js_modal_closed = """
-        () => {
-            const modals = Array.from(document.querySelectorAll('.ant-modal'));
-            return !modals.some((m) => {
-                const style = window.getComputedStyle(m);
-                const rect = m.getBoundingClientRect();
-                return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
-            });
-        }
-        """
-        deadline = asyncio.get_event_loop().time() + timeout_sec
-        targets = [frame]
-        if frame.page and frame.page.main_frame not in targets:
-            targets.append(frame.page.main_frame)
 
-        clicked_target = None
+        targets: List[Frame] = [frame]
+        if frame.page:
+            for fr in frame.page.frames:
+                if fr not in targets:
+                    targets.append(fr)
+
+        # Phase 1: Wait for modal + Cropper.js image to fully mount
+        deadline = asyncio.get_event_loop().time() + timeout_sec
+        ready_target: Optional[Frame] = None
+        last_state = "no_modal"
         while asyncio.get_event_loop().time() < deadline:
             for tgt in targets:
                 try:
-                    res = await tgt.evaluate(js_try_confirm)
-                    if res == "clicked":
-                        clicked_target = tgt
+                    info = await tgt.evaluate(js_check_ready)
+                    st = info.get("state") if isinstance(info, dict) else "unknown"
+                    if st != "no_modal":
+                        last_state = st
+                    if st == "ready":
+                        ready_target = tgt
                         break
                 except Exception:
                     continue
-            if clicked_target:
+            if ready_target:
                 break
             await asyncio.sleep(0.35)
 
-        if not clicked_target:
+        if not ready_target:
+            self.state.log(f"  [裁剪弹窗调试] 未等到图片裁切就绪 (last_state={last_state})")
             return False
 
-        # Wait briefly for crop modal to close & cover upload to complete
-        close_deadline = asyncio.get_event_loop().time() + 6.0
-        while asyncio.get_event_loop().time() < close_deadline:
-            try:
-                if await clicked_target.evaluate(js_modal_closed):
-                    break
-            except Exception:
-                break
-            await asyncio.sleep(0.3)
+        # Give Cropper.js a moment to finish laying out the 1:1 selection box
         await asyncio.sleep(0.6)
-        return True
+
+        # Phase 2: Click 确定 (Playwright native click + JS fallback) and retry until modal closes
+        for attempt in range(4):
+            try:
+                modal_loc = ready_target.locator(".ant-modal:visible, [role='dialog']:visible").first
+                confirm_btn = modal_loc.locator(".ant-modal-footer .ant-btn-primary, .ant-btn-primary").first
+                if await confirm_btn.count() == 0 or not await confirm_btn.is_visible():
+                    confirm_btn = modal_loc.locator("button").filter(has_text=re.compile(r"^\s*确\s*定\s*$")).last
+                if await confirm_btn.count() > 0 and await confirm_btn.is_visible():
+                    await confirm_btn.click(timeout=3000)
+                else:
+                    await ready_target.evaluate(js_click_confirm)
+            except Exception:
+                try:
+                    await ready_target.evaluate(js_click_confirm)
+                except Exception:
+                    pass
+
+            # Poll up to 2.0s to see if the modal closed after this click
+            for _ in range(7):
+                await asyncio.sleep(0.3)
+                try:
+                    info = await ready_target.evaluate(js_check_ready)
+                    if isinstance(info, dict) and info.get("state") == "no_modal":
+                        await asyncio.sleep(0.5)
+                        return True
+                except Exception:
+                    return True
+
+        self.state.log("  [裁剪弹窗调试] 已尝试点击「确定」但弹窗仍未关闭，请手动点一下确定")
+        return False
 
     async def _upload_cover(self, frame: Frame, cover_path: Optional[str]) -> bool:
         if not cover_path or not Path(cover_path).exists():
