@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.2
+// @version      2.0.3
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/MusicBrainz/Spotify) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -32,6 +32,28 @@
   if (!location.pathname.startsWith("/wiki/add-album")) {
     return;
   }
+
+  // NetEase's submit API (/weapi/rep/ugc/add/artist/album) requires a valid ?artistId=... in the URL
+  // (otherwise outer artistId is null and the origin rejects submission with HTTP 400).
+  // The URL artistId does NOT need to match the album's artists, so auto-complete bare URLs with a valid ID.
+  try {
+    const qs = new URLSearchParams(location.search || "");
+    if (!qs.get("artistId") && typeof location.replace === "function") {
+      const lastTs = Number((typeof sessionStorage !== "undefined" && sessionStorage.getItem("ncm_helper_aid_ts")) || 0);
+      if (Date.now() - lastTs > 5000) {
+        if (typeof sessionStorage !== "undefined") sessionStorage.setItem("ncm_helper_aid_ts", String(Date.now()));
+        qs.set("artistId", "104700");
+        const nextPath = `/wiki/add-album?${qs.toString()}`;
+        try {
+          if (window.top && window.top !== window && window.top.history) {
+            window.top.history.replaceState(null, "", `/#${nextPath}`);
+          }
+        } catch (_) {}
+        location.replace(`${location.origin}${nextPath}`);
+        return;
+      }
+    }
+  } catch (_) {}
 
   function getUiContext() {
     try {
@@ -2986,6 +3008,18 @@
     return true;
   }
 
+  async function clearAntSelectTagsAsync(selBox) {
+    if (!selBox) return;
+    for (let round = 0; round < 3; round++) {
+      const rmBtns = Array.from(
+        selBox.querySelectorAll(".ant-select-selection-item-remove, .ant-select-selection__choice__remove")
+      );
+      if (!rmBtns.length) break;
+      rmBtns.forEach((b) => b.click());
+      await sleep(180);
+    }
+  }
+
   async function runNativeAutofill(payload, onLog) {
     const log = (msg, pct) => onLog(msg, pct);
     log("开始直接在当前日常 Edge 页面自动填表（零风控，顺序填完基础信息再传歌曲）...", 5);
@@ -3001,6 +3035,9 @@
     log(`专辑类型: ${payload.album_type} (${okType ? "OK" : "需人工核对"})`, 20);
 
     const artTarget = findFormFieldByLabel("专辑艺人", ["artistIds", "artistRepVos"]);
+    if (artTarget && payload.artists && payload.artists.length) {
+      await clearAntSelectTagsAsync(artTarget.closest(".ant-select") || artTarget);
+    }
     const okArt = await fillNcmArtistSelect(artTarget, payload.artists, log);
     log(
       `专辑艺人: ${payload.artists.map((a) => `${a.name}(${a.ncm_id || "未关联"})`).join(", ")} (${okArt ? "OK" : "需人工核对"})`,

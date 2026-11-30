@@ -13,8 +13,8 @@
 
 👉 **[点击一键安装 `ncm-album-upload-helper.user.js`](https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js)**
 
-3. 在你日常浏览器打开网易云音乐新专辑上传页：
-   `https://music.163.com/#/wiki/add-album`
+3. 在你日常浏览器打开网易云音乐新专辑上传页（从任意歌手页点「添加专辑」进入，或直接打开下方链接；若网址缺少 `?artistId=`，脚本会自动补全以避免提交报 400）：
+   `https://music.163.com/#/wiki/add-album?artistId=104700`
 4. 点击页面右下角红色悬浮按钮 **`🎵 专辑上传助手`** 即可打开全功能工作台！
 
 ---
