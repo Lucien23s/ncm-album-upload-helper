@@ -120,7 +120,12 @@ async function api(url, opts = {}) {
   const res = await fetch(url, opts);
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(errText || `HTTP ${res.status}`);
+    let msg = errText || `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed && parsed.detail) msg = parsed.detail;
+    } catch (_) {}
+    throw new Error(msg);
   }
   return res.json();
 }
@@ -239,25 +244,24 @@ function applyVariousArtistsState(isVA) {
   renderTracks();
 }
 
-async function parseBandcampDirectUrl() {
-  const url = $("bandcampDirectUrl").value.trim();
+async function parseDirectReleaseUrl() {
+  const url = $("directReleaseUrl").value.trim();
   if (!url) {
-    alert("请先粘贴 Bandcamp 专辑页链接");
+    alert("请先粘贴 Discogs / Bandcamp / MusicBrainz / Spotify 专辑链接");
     return;
   }
-  $("btnParseBandcampUrl").disabled = true;
-  $("searchStatus").textContent = "正在直接解析 Bandcamp 专辑页...";
+  $("btnParseDirectUrl").disabled = true;
+  $("searchStatus").textContent = "正在解析专辑直链...";
   try {
-    const res = await api(`/api/metadata/bandcamp-url?url=${encodeURIComponent(url)}`);
+    const res = await api(`/api/metadata/parse-url?url=${encodeURIComponent(url)}`);
     if (res.candidate) {
-      // Avoid duplicates by URL
       const existingIdx = state.candidates.findIndex((c) => c.url === res.candidate.url);
       if (existingIdx >= 0) {
         state.candidates[existingIdx] = res.candidate;
       } else {
         state.candidates.push(res.candidate);
       }
-      if (res.candidate.description) {
+      if (res.candidate.platform === "Bandcamp" && res.candidate.description) {
         state.bandcampDesc = res.candidate.description;
         $("btnUseBandcampDesc").classList.remove("hidden");
       }
@@ -267,14 +271,18 @@ async function parseBandcampDirectUrl() {
         probeWebCovers();
       }
       renderCandidates();
-      $("searchStatus").textContent = `已成功解析 Bandcamp 专辑《${res.candidate.title}》并加入候选列表（点击“选用”即可套用）。`;
-      $("bandcampDirectUrl").value = "";
+      // Auto-apply if this is the first candidate in the list
+      if (state.candidates.length === 1) {
+        applyCandidate(0);
+      }
+      $("searchStatus").textContent = `已成功解析 ${res.candidate.platform} 专辑《${res.candidate.title}》并加入候选列表（点击“选用”即可套用）。`;
+      $("directReleaseUrl").value = "";
     }
   } catch (e) {
-    alert("解析 Bandcamp 链接失败：" + e.message);
-    $("searchStatus").textContent = "Bandcamp 直链解析失败。";
+    alert("解析专辑直链失败：" + e.message);
+    $("searchStatus").textContent = "专辑直链解析失败：" + e.message;
   } finally {
-    $("btnParseBandcampUrl").disabled = false;
+    $("btnParseDirectUrl").disabled = false;
   }
 }
 
@@ -1329,6 +1337,7 @@ async function openSettingsModal() {
   $("sDefaultLang").value = NCM_LANGUAGES.includes(s.default_language) ? s.default_language : "纯音乐";
   $("sSpotifyId").value = s.spotify_client_id || "";
   $("sSpotifySecret").value = s.spotify_client_secret || "";
+  $("sProxyUrl").value = s.proxy_url || "";
 
   state.artistCache = await api("/api/artist-cache");
   renderArtistCache();
@@ -1368,6 +1377,7 @@ async function saveSettings() {
     cover_min_size: 600,
     default_genre: $("sDefaultGenre").value || "电子",
     default_language: $("sDefaultLang").value || "纯音乐",
+    proxy_url: $("sProxyUrl").value.trim(),
     playwright_headless: false,
   };
   state.settings = await api("/api/settings", {
@@ -1387,8 +1397,8 @@ async function saveSettings() {
 $("btnSearch").addEventListener("click", doSearch);
 $("searchAlbum").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
 $("searchArtist").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
-$("btnParseBandcampUrl").addEventListener("click", parseBandcampDirectUrl);
-$("bandcampDirectUrl").addEventListener("keydown", (e) => { if (e.key === "Enter") parseBandcampDirectUrl(); });
+$("btnParseDirectUrl").addEventListener("click", parseDirectReleaseUrl);
+$("directReleaseUrl").addEventListener("keydown", (e) => { if (e.key === "Enter") parseDirectReleaseUrl(); });
 
 $("fTitle").addEventListener("input", () => {
   if ($("fTitle").value.includes("\n")) {

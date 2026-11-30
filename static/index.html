@@ -33,8 +33,8 @@
         <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
       </div>
       <div class="direct-url-bar">
-        <input id="bandcampDirectUrl" type="text" placeholder="（可选）若 Bandcamp 搜索受限，可直接粘贴 Bandcamp 专辑页链接补充解析，如 https://xxx.bandcamp.com/album/..." />
-        <button id="btnParseBandcampUrl" type="button" class="btn btn-secondary btn-sm">🔗 解析 Bandcamp 直链</button>
+        <input id="directReleaseUrl" type="text" placeholder="（可选）直接粘贴 Discogs / Bandcamp / MusicBrainz / Spotify 专辑网址解析补充..." />
+        <button id="btnParseDirectUrl" type="button" class="btn btn-secondary btn-sm">🔗 解析专辑直链</button>
       </div>
       <div id="searchStatus" class="status-msg"></div>
       <div id="searchErrors" class="warn-box hidden"></div>
@@ -333,6 +333,10 @@
           <div class="field">
             <label>Spotify Client Secret（可选）</label>
             <input id="sSpotifySecret" type="password" placeholder="可选" />
+          </div>
+          <div class="field" style="grid-column: 1 / -1;">
+            <label>自定义代理地址（可选，留空默认跟随系统代理；若 Bandcamp 连不上可填如 http://127.0.0.1:7890）</label>
+            <input id="sProxyUrl" type="text" placeholder="例如 http://127.0.0.1:7890 或 http://127.0.0.1:7897（留空跟随系统代理）" />
           </div>
         </div>
         <div style="margin-top: 14px; text-align: right;">

@@ -12,6 +12,7 @@ class AppSettings(BaseModel):
     cover_min_size: int = Field(default=600, ge=300, le=3000)
     default_genre: str = "电子"
     default_language: str = "纯音乐"
+    proxy_url: str = ""
     playwright_headless: bool = False
 
 

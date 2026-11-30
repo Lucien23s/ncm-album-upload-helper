@@ -4,6 +4,7 @@ import re
 from typing import List, Optional, Tuple
 import httpx
 
+from app.config import build_http_client
 from app.models import ArtistBinding, PlatformRelease, TrackMeta
 
 USER_AGENT = "NCMAlbumHelper/1.0 (+https://local.ncm-helper)"
@@ -172,6 +173,7 @@ async def search_discogs(
     artist: str = "",
     token: str = "",
     max_results: int = 3,
+    proxy_url: str = "",
 ) -> Tuple[List[PlatformRelease], Optional[str]]:
     headers = {"User-Agent": USER_AGENT}
     if token:
@@ -186,7 +188,7 @@ async def search_discogs(
     seen_release_ids = set()
 
     try:
-        async with httpx.AsyncClient(follow_redirects=True) as client:
+        async with build_http_client(proxy_url=proxy_url) as client:
             resp = await client.get(
                 "https://api.discogs.com/database/search",
                 params=params,
@@ -266,3 +268,55 @@ async def search_discogs(
         return results, f"Discogs 查询异常: {e}"
 
     return results, None
+
+
+async def fetch_discogs_by_url(
+    url: str,
+    token: str = "",
+    proxy_url: str = "",
+) -> Tuple[Optional[PlatformRelease], Optional[str]]:
+    headers = {"User-Agent": USER_AGENT}
+    if token:
+        headers["Authorization"] = f"Discogs token={token.strip()}"
+
+    m_rel = re.search(r"discogs\.com/(?:[a-z]{2}/)?release/(\d+)", url, re.IGNORECASE)
+    m_mas = re.search(r"discogs\.com/(?:[a-z]{2}/)?master/(\d+)", url, re.IGNORECASE)
+    if not m_rel and not m_mas:
+        return None, "无法识别 Discogs 链接，请粘贴包含 /release/数字 或 /master/数字 的地址"
+
+    try:
+        async with build_http_client(proxy_url=proxy_url) as client:
+            if m_rel:
+                rid = int(m_rel.group(1))
+                detail = await _fetch_release_detail(
+                    client, rid, headers, is_first_release=True, edition_note="直链解析"
+                )
+                if detail:
+                    return detail, None
+                return None, f"无法获取 Discogs Release {rid}（请检查 Discogs Token 或网络）"
+
+            mid = int(m_mas.group(1))
+            v_resp = await client.get(
+                f"https://api.discogs.com/masters/{mid}/versions",
+                params={"sort": "released", "sort_order": "asc", "per_page": 10},
+                headers=headers,
+                timeout=15.0,
+            )
+            if v_resp.status_code != 200:
+                return None, f"无法获取 Discogs Master {mid} 版本列表 (HTTP {v_resp.status_code})"
+            versions = v_resp.json().get("versions") or []
+            valid_versions = [
+                v for v in versions if re.match(r"^\d{4}", str(v.get("released") or ""))
+            ]
+            ordered = valid_versions if valid_versions else versions
+            if not ordered:
+                return None, f"Discogs Master {mid} 下未找到任何版本"
+            first_rid = int(ordered[0]["id"])
+            detail = await _fetch_release_detail(
+                client, first_rid, headers, is_first_release=True, edition_note="首版 (Master直链解析)"
+            )
+            if detail:
+                return detail, None
+            return None, f"无法获取 Discogs 首版 Release {first_rid}"
+    except Exception as e:
+        return None, f"解析 Discogs 链接异常: {e}"

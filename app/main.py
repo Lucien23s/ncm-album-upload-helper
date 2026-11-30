@@ -42,8 +42,11 @@ from app.services.cover_processor import (
     probe_remote_image,
     process_cover_to_square,
 )
-from app.services.metadata_aggregator import aggregate_metadata, normalize_label
-from app.services.metadata_bandcamp import fetch_bandcamp_by_url
+from app.services.metadata_aggregator import (
+    aggregate_metadata,
+    normalize_label,
+    parse_release_by_url,
+)
 from app.services.ncm_artist import search_ncm_artists
 from app.services.ncm_uploader import uploader_manager
 
@@ -192,22 +195,13 @@ async def api_process_cover(req: CoverProcessRequest):
         raise HTTPException(status_code=400, detail=f"处理封面失败: {e}")
 
 
+@app.get("/api/metadata/parse-url")
 @app.get("/api/metadata/bandcamp-url")
-async def api_parse_bandcamp_url(url: str = Query(..., min_length=5)):
-    rel, err = await fetch_bandcamp_by_url(url)
+async def api_parse_release_url(url: str = Query(..., min_length=5)):
+    settings = load_settings()
+    rel, cover, err = await parse_release_by_url(url, settings)
     if err or not rel:
-        raise HTTPException(status_code=400, detail=err or "解析 Bandcamp 链接失败")
-    rel.normalized_label = normalize_label(rel.label)
-    cover = None
-    if rel.cover_url:
-        cid = hashlib.md5(rel.cover_url.encode("utf-8")).hexdigest()[:10]
-        cover = CoverCandidate(
-            id=f"web_{cid}",
-            source="Bandcamp",
-            url=rel.cover_url,
-            preview_url=f"/api/cover/proxy?url={quote_plus(rel.cover_url)}",
-            label=f"Bandcamp ({rel.title})",
-        )
+        raise HTTPException(status_code=400, detail=err or "解析直链失败")
     return {"candidate": rel, "cover": cover}
 
 

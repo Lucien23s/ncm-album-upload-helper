@@ -108,7 +108,11 @@ class NcmUploaderManager:
     async def _fill_text_by_label(self, frame: Frame, label_text: str, value: str) -> bool:
         if not value:
             return True
-        selectors = [
+        direct_id_map = {
+            "专辑名": ["#albumName", "input[name='albumName']"],
+            "资料来源": ["#source", "textarea#source", "textarea[placeholder*='多个内容']"],
+        }
+        selectors = list(direct_id_map.get(label_text, [])) + [
             f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//input[not(@type='hidden') and not(@type='file')]",
             f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//textarea",
             f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/following::input[1]",
@@ -154,9 +158,11 @@ class NcmUploaderManager:
         if not artists:
             return True
         try:
-            inp = frame.locator(
-                "xpath=//*[contains(normalize-space(text()), '专辑艺人')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//input"
-            ).first
+            inp = frame.locator("#artistIds, #artistRepVos").first
+            if await inp.count() == 0:
+                inp = frame.locator(
+                    "xpath=//*[contains(normalize-space(text()), '专辑艺人')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//input"
+                ).first
             if await inp.count() == 0:
                 return False
 
@@ -189,11 +195,17 @@ class NcmUploaderManager:
         if not cover_path or not Path(cover_path).exists():
             return False
         try:
-            file_inp = frame.locator("input[type='file'][accept*='image']").first
-            if await file_inp.count() > 0:
-                await file_inp.set_input_files(cover_path)
-                await asyncio.sleep(1.0)
-                return True
+            for sel in (
+                "[class*='imgContainer___'] input[type='file'][accept*='.jpg']",
+                "[class*='imgContainer___'] input[type='file'][accept*='.png']",
+                "input[type='file'][accept*='.jpg,.png']",
+                "input[type='file'][accept*='image']",
+            ):
+                file_inp = frame.locator(sel).first
+                if await file_inp.count() > 0:
+                    await file_inp.set_input_files(cover_path)
+                    await asyncio.sleep(1.0)
+                    return True
             # Fallback via file chooser on "添加图片" button
             btn = frame.get_by_text("添加图片").first
             if await btn.count() > 0:

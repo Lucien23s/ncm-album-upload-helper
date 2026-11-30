@@ -13,10 +13,10 @@ from app.models import (
     MetadataSearchResponse,
     PlatformRelease,
 )
-from app.services.metadata_bandcamp import search_bandcamp
-from app.services.metadata_discogs import search_discogs
-from app.services.metadata_musicbrainz import search_musicbrainz
-from app.services.metadata_spotify import search_spotify
+from app.services.metadata_bandcamp import fetch_bandcamp_by_url, search_bandcamp
+from app.services.metadata_discogs import fetch_discogs_by_url, search_discogs
+from app.services.metadata_musicbrainz import fetch_musicbrainz_by_url, search_musicbrainz
+from app.services.metadata_spotify import fetch_spotify_by_url, search_spotify
 
 # Priority order for source links: Discogs > Bandcamp > Spotify > Others
 SOURCE_PRIORITY = {"Discogs": 0, "Bandcamp": 1, "Spotify": 2, "MusicBrainz": 3}
@@ -152,16 +152,18 @@ async def aggregate_metadata(
     query = f"{artist} {album}".strip()
     rym_url = f"https://rateyourmusic.com/search?searchterm={quote_plus(query)}&searchtype=l"
 
+    proxy = settings.proxy_url or ""
     tasks = [
-        search_discogs(album, artist, token=settings.discogs_token, max_results=3),
-        search_bandcamp(album, artist, max_results=2),
-        search_musicbrainz(album, artist, max_results=2),
+        search_discogs(album, artist, token=settings.discogs_token, max_results=3, proxy_url=proxy),
+        search_bandcamp(album, artist, max_results=2, proxy_url=proxy),
+        search_musicbrainz(album, artist, max_results=2, proxy_url=proxy),
         search_spotify(
             album,
             artist,
             client_id=settings.spotify_client_id,
             client_secret=settings.spotify_client_secret,
             max_results=2,
+            proxy_url=proxy,
         ),
     ]
     raw_results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -223,3 +225,52 @@ async def aggregate_metadata(
         covers=covers,
         errors=errors,
     )
+
+
+async def parse_release_by_url(
+    url: str, settings: AppSettings
+) -> Tuple[Optional[PlatformRelease], Optional[CoverCandidate], Optional[str]]:
+    raw = (url or "").strip()
+    if not raw:
+        return None, None, "请输入专辑链接"
+    low = raw.lower()
+    proxy = settings.proxy_url or ""
+
+    rel: Optional[PlatformRelease] = None
+    err: Optional[str] = None
+
+    if "bandcamp.com" in low:
+        rel, err = await fetch_bandcamp_by_url(raw, proxy_url=proxy)
+    elif "discogs.com" in low:
+        rel, err = await fetch_discogs_by_url(raw, token=settings.discogs_token, proxy_url=proxy)
+    elif "musicbrainz.org" in low:
+        rel, err = await fetch_musicbrainz_by_url(raw, proxy_url=proxy)
+    elif "spotify.com" in low:
+        rel, err = await fetch_spotify_by_url(
+            raw,
+            client_id=settings.spotify_client_id,
+            client_secret=settings.spotify_client_secret,
+            proxy_url=proxy,
+        )
+    else:
+        return (
+            None,
+            None,
+            "暂不支持该站点链接，目前支持 Discogs、Bandcamp、MusicBrainz、Spotify 专辑链接",
+        )
+
+    if err or not rel:
+        return None, None, err or "未能从该链接解析到专辑信息"
+
+    rel.normalized_label = normalize_label(rel.label)
+    cover = None
+    if rel.cover_url:
+        cid = hashlib.md5(rel.cover_url.encode("utf-8")).hexdigest()[:10]
+        cover = CoverCandidate(
+            id=f"web_{cid}",
+            source=rel.platform,
+            url=rel.cover_url,
+            preview_url=f"/api/cover/proxy?url={quote_plus(rel.cover_url)}",
+            label=f"{rel.platform} ({rel.title})",
+        )
+    return rel, cover, None

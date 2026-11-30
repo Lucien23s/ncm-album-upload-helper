@@ -8,7 +8,7 @@ from urllib.parse import quote_plus
 import httpx
 from PIL import Image
 
-from app.config import TEMP_COVERS_DIR, ensure_dirs
+from app.config import TEMP_COVERS_DIR, build_http_client, ensure_dirs, load_settings
 from app.models import CoverProcessResponse
 
 HTTP_HEADERS = {
@@ -20,7 +20,8 @@ HTTP_HEADERS = {
 
 
 async def fetch_remote_image_bytes(url: str) -> bytes:
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    proxy_url = load_settings().proxy_url
+    async with build_http_client(proxy_url=proxy_url) as client:
         resp = await client.get(url, headers=HTTP_HEADERS, timeout=20.0)
         resp.raise_for_status()
         return resp.content
