@@ -289,7 +289,34 @@ class NcmUploaderManager:
                 await trigger.click(force=True, timeout=3500)
             await asyncio.sleep(0.55)
 
-            # Find matching option ONLY inside visible (non-hidden) Ant Design v4/v3 dropdowns
+            # Find matching option ONLY inside visible (non-hidden) Ant Design Select OR TreeSelect dropdowns!
+            # Note: NetEase's "语种" field is an Ant Design TreeSelect (.ant-select-tree) where "华语"
+            # may be expanded by default with 20+ dialect children, pushing "纯音乐" below the scroll fold.
+            js_collapse_tree_if_needed = """
+            (targetText) => {
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                };
+                const dropdowns = Array.from(document.querySelectorAll('.ant-select-dropdown')).filter(
+                    (d) => !d.classList.contains('ant-select-dropdown-hidden') && isVis(d)
+                );
+                if (!dropdowns.length) return false;
+                const dd = dropdowns[dropdowns.length - 1];
+                // Only collapse expanded parent nodes (like 华语) when target is NOT a Chinese dialect
+                const chineseDialects = ['国语', '粤语', '闽南语', '客家话', '重庆话', '四川话', '天津话', '沪语', '吴语'];
+                if (chineseDialects.includes(targetText)) return false;
+                const openSwitchers = Array.from(dd.querySelectorAll('.ant-select-tree-switcher_open')).filter(isVis);
+                if (openSwitchers.length) {
+                    openSwitchers.forEach((sw) => sw.click());
+                    return true;
+                }
+                return false;
+            }
+            """
+
             js_click_option = """
             (targetText) => {
                 const isVis = (el) => {
@@ -306,7 +333,9 @@ class NcmUploaderManager:
                 }
                 const dd = dropdowns[dropdowns.length - 1];
                 const items = Array.from(
-                    dd.querySelectorAll('.ant-select-item-option, .ant-select-dropdown-menu-item, li[role="option"], [role="option"]')
+                    dd.querySelectorAll(
+                        '.ant-select-tree-node-content-wrapper, .ant-select-item-option, .ant-select-dropdown-menu-item, li[role="option"], [role="option"]'
+                    )
                 ).filter(isVis);
                 if (!items.length) {
                     return { ok: false, reason: 'empty_dropdown', text: (dd.innerText || '').trim().slice(0, 80), avail: [] };
@@ -323,27 +352,52 @@ class NcmUploaderManager:
                     hit.click();
                     return { ok: true, matched: (hit.innerText || '').trim() };
                 }
+                // If virtualized list/tree didn't render target yet, scroll down one step and report scroll state
+                const scroller = dd.querySelector('.ant-select-tree-list-holder, .rc-virtual-list-holder, .ant-select-dropdown-menu');
+                if (scroller && scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 4) {
+                    scroller.scrollTop += Math.max(160, Math.floor(scroller.clientHeight * 0.75));
+                    return { ok: false, reason: 'scrolled_more', avail: items.slice(0, 8).map((x) => (x.innerText || '').trim()) };
+                }
                 return { ok: false, reason: 'no_match', avail: items.slice(0, 12).map((x) => (x.innerText || '').trim()) };
             }
             """
-            res = await frame.evaluate(js_click_option, option_text)
-            if isinstance(res, dict) and res.get("ok"):
+
+            async def _try_select_in_frame(tgt_frame: Frame) -> dict:
+                # Collapse expanded TreeSelect branches (e.g. 华语) first so sibling languages surface
+                try:
+                    if await tgt_frame.evaluate(js_collapse_tree_if_needed, option_text):
+                        await asyncio.sleep(0.35)
+                except Exception:
+                    pass
+                last_res = {"ok": False, "reason": "init"}
+                for _ in range(10):
+                    last_res = await tgt_frame.evaluate(js_click_option, option_text)
+                    if isinstance(last_res, dict) and last_res.get("ok"):
+                        return last_res
+                    if isinstance(last_res, dict) and last_res.get("reason") == "scrolled_more":
+                        await asyncio.sleep(0.2)
+                        continue
+                    break
+                return last_res if isinstance(last_res, dict) else {"ok": False}
+
+            res = await _try_select_in_frame(frame)
+            if res.get("ok"):
                 await asyncio.sleep(0.3)
                 return True
 
-            # If single-select dropdown didn't open on first click, try mousedown + click on inner combobox
-            if isinstance(res, dict) and res.get("reason") == "no_visible_dropdown":
+            # If dropdown didn't open on first click, try mousedown + click on trigger
+            if res.get("reason") == "no_visible_dropdown":
                 await trigger.dispatch_event("mousedown")
                 await trigger.click(force=True, timeout=3000)
                 await asyncio.sleep(0.55)
-                res = await frame.evaluate(js_click_option, option_text)
-                if isinstance(res, dict) and res.get("ok"):
+                res = await _try_select_in_frame(frame)
+                if res.get("ok"):
                     await asyncio.sleep(0.3)
                     return True
 
             if frame.page and frame.page.main_frame != frame:
-                res2 = await frame.page.main_frame.evaluate(js_click_option, option_text)
-                if isinstance(res2, dict) and res2.get("ok"):
+                res2 = await _try_select_in_frame(frame.page.main_frame)
+                if res2.get("ok"):
                     await asyncio.sleep(0.3)
                     return True
 

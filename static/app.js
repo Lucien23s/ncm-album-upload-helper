@@ -84,6 +84,198 @@ function autoResizeTextarea(el) {
   el.style.height = `${Math.max(el.scrollHeight, 34)}px`;
 }
 
+// ---------- Standard Track Title Capitalization (4 Modes incl. RYM Rules) ----------
+const RYM_MINOR_WORDS = new Set([
+  // 2.1 Articles
+  "a", "an", "the",
+  // 2.2 Coordinating conjunctions
+  "and", "but", "or", "nor", "for", "yet", "so",
+  // 2.3 Short prepositions (<= 3 letters) & 2.4 infinitive 'to'
+  "as", "at", "by", "in", "of", "on", "to",
+  // 2.3.1-2.3.2 & 3.4 Special lowercase forms
+  "vs", "vs.", "v.", "versus", "etc", "etc.", "o'", "'n'", "n'", "'n",
+]);
+
+const RYM_ALWAYS_LOWER_EVEN_AT_END = new Set(["etc", "etc."]);
+
+const RYM_KNOWN_ACRONYMS = new Set([
+  "DJ", "EP", "LP", "UK", "USA", "NYC", "VIP", "BPM", "OST",
+  "IDM", "EDM", "DIY", "AKA", "TV", "FM", "CD", "VHS", "VR",
+  "WAV", "FLAC", "MP3", "MIDI", "BBQ", "UFO", "FBI", "CIA", "NASA",
+]);
+
+const ROMAN_NUMERAL_RE = /^(?:I{2,3}|IV|VI{1,3}|IX|XI{1,3}|XII|XIV|XV|XVI|XVII|XVIII|XIX|XX)$/i;
+const DOTTED_ACRONYM_RE = /^(?:[A-Za-z]\.){2,}[A-Za-z]?$/;
+const FILE_EXT_RE = /^(.+)\.(wav|flac|mp3|aiff|ogg|m4a|zip|exe|txt|jpg|png|gif|mov|mp4|pdf)$/i;
+
+function capFirstLetter(word) {
+  const lower = word.toLowerCase();
+  return lower.replace(/[a-zA-Z\u00C0-\u024F]/, (ch) => ch.toUpperCase());
+}
+
+function formatWordTitleAll(word) {
+  if (!word) return word;
+  // Split hyphenated compounds so each part gets capitalized (e.g. Hi-Tech, Drive-In)
+  return word
+    .split("-")
+    .map((part) => capFirstLetter(part))
+    .join("-");
+}
+
+function formatRymSegment(seg, sourceIsUniformCase) {
+  // Split into whitespace & non-whitespace tokens so spacing is preserved exactly
+  const rawTokens = seg.split(/(\s+)/);
+  // Identify indices of word-bearing tokens (ignoring pure whitespace/punctuation)
+  const wordIndices = [];
+  rawTokens.forEach((tok, i) => {
+    if (/[a-zA-Z0-9\u00C0-\u024F]/.test(tok)) {
+      wordIndices.push(i);
+    }
+  });
+  if (!wordIndices.length) return seg;
+
+  const firstIdx = wordIndices[0];
+  const lastIdx = wordIndices[wordIndices.length - 1];
+
+  const transformSinglePart = (part, forceCap, origPart) => {
+    if (!part) return part;
+    // Strip leading/trailing non-word punctuation (e.g. quotes, commas) while keeping inner apostrophes/dots
+    const m = part.match(/^([^a-zA-Z0-9\u00C0-\u024F']*)(.*?)([^a-zA-Z0-9\u00C0-\u024F'.]*)$/);
+    if (!m) return part;
+    const [, lead, core, trail] = m;
+    if (!core) return part;
+
+    const lowerCore = core.toLowerCase();
+    const upperCore = core.toUpperCase();
+
+    // 3.9 File names with extensions (e.g. Whatever.wav -> keep extension lowercase)
+    const extMatch = core.match(FILE_EXT_RE);
+    if (extMatch) {
+      const base = extMatch[1];
+      const ext = extMatch[2].toLowerCase();
+      return lead + (forceCap ? capFirstLetter(base) : base.toLowerCase()) + "." + ext + trail;
+    }
+
+    // 2.3.2 etc. stays lowercase even at end of title
+    if (RYM_ALWAYS_LOWER_EVEN_AT_END.has(lowerCore)) {
+      return lead + lowerCore + trail;
+    }
+
+    // 3.3 Dotted acronyms (R.E.M., U.S.A., R.O.C.K., N.W.A)
+    if (DOTTED_ACRONYM_RE.test(core)) {
+      return lead + upperCore + trail;
+    }
+
+    // 3.7 Roman numerals (II, III, IV, VI, VII, VIII, IX, XI, XII...)
+    if (ROMAN_NUMERAL_RE.test(core)) {
+      return lead + upperCore + trail;
+    }
+
+    // 3.6 CamelCase or intentional mixed case in non-uniform source (e.g. SpaceGhostPurrp, iTunes)
+    if (!sourceIsUniformCase && /[a-z][A-Z]/.test(origPart || core)) {
+      return lead + (origPart || core) + trail;
+    }
+
+    // 3.3 Known all-caps acronyms (or short uppercase acronyms preserved from mixed-case source)
+    if (RYM_KNOWN_ACRONYMS.has(upperCore)) {
+      return lead + upperCore + trail;
+    }
+    if (!sourceIsUniformCase && /^[A-Z]{2,4}$/.test(origPart || core) && !RYM_MINOR_WORDS.has(lowerCore)) {
+      return lead + upperCore + trail;
+    }
+
+    // 2.1-2.4 & 3.4 Minor words (lowercase unless first/last word of segment)
+    if (!forceCap && RYM_MINOR_WORDS.has(lowerCore)) {
+      return lead + lowerCore + trail;
+    }
+
+    // 3.4 Leading apostrophe contractions like 'n' when forced or 'til
+    if (core.startsWith("'") && core.length > 1) {
+      return lead + "'" + capFirstLetter(core.slice(1)) + trail;
+    }
+
+    return lead + capFirstLetter(core) + trail;
+  };
+
+  for (const idx of wordIndices) {
+    const tok = rawTokens[idx];
+    const isSegFirst = idx === firstIdx;
+    const isSegLast = idx === lastIdx;
+
+    if (tok.includes("-")) {
+      // 3.2 Hyphenated compounds: capitalize each part unless minor (first/last of segment always capped)
+      const parts = tok.split("-");
+      rawTokens[idx] = parts
+        .map((p, pIdx) => {
+          const forceCap = (isSegFirst && pIdx === 0) || (isSegLast && pIdx === parts.length - 1);
+          return transformSinglePart(p, forceCap, p);
+        })
+        .join("-");
+    } else {
+      rawTokens[idx] = transformSinglePart(tok, isSegFirst || isSegLast, tok);
+    }
+  }
+
+  return rawTokens.join("");
+}
+
+function formatTrackTitle(rawTitle, mode) {
+  const text = String(rawTitle || "");
+  if (!text.trim()) return text;
+
+  if (mode === "lower") {
+    return text.toLowerCase();
+  }
+  if (mode === "upper") {
+    return text.toUpperCase();
+  }
+  if (mode === "title_all") {
+    return text
+      .split(/(\s+|[:?!()[\]"—–/])/)
+      .map((part) => (/[a-zA-Z\u00C0-\u024F]/.test(part) ? formatWordTitleAll(part) : part))
+      .join("");
+  }
+  if (mode === "title_rym") {
+    // Check if source title is uniformly all-caps or all-lowercase (no reliable case hints)
+    const letters = text.replace(/[^a-zA-Z]/g, "");
+    const sourceIsUniformCase =
+      !letters || letters === letters.toUpperCase() || letters === letters.toLowerCase();
+
+    // 3.1 Major punctuation divisions: : ? ! — – ( ) [ ] " / and " - "
+    const parts = text.split(/([:?!()[\]"—–/]|\s+-\s+)/);
+    return parts
+      .map((part, i) => (i % 2 === 1 ? part : formatRymSegment(part, sourceIsUniformCase)))
+      .join("");
+  }
+  return text;
+}
+
+function applyTrackTitleFormat() {
+  if (!state.tracks.length) {
+    alert("当前曲目列表为空");
+    return;
+  }
+  const mode = $("trackTitleFormatSelect").value || "title_all";
+  state.tracks.forEach((t) => {
+    if (typeof t._orig_title !== "string") {
+      t._orig_title = t.title || "";
+    }
+    t.title = formatTrackTitle(t._orig_title, mode);
+  });
+  $("btnRestoreOrigTitles").classList.remove("hidden");
+  renderTracks();
+}
+
+function restoreOrigTrackTitles() {
+  state.tracks.forEach((t) => {
+    if (typeof t._orig_title === "string") {
+      t.title = t._orig_title;
+    }
+  });
+  $("btnRestoreOrigTitles").classList.add("hidden");
+  renderTracks();
+}
+
 function escapeHtml(str) {
   return String(str || "")
     .replace(/&/g, "&amp;")
@@ -196,6 +388,11 @@ async function init() {
   const defGenre = state.settings.default_genre || "电子";
   state.albumGenres = NCM_GENRES.includes(defGenre) ? [defGenre] : ["电子"];
   renderAlbumGenrePicker();
+
+  const defFmt = state.settings.default_title_format || "title_all";
+  if ($("trackTitleFormatSelect")) {
+    $("trackTitleFormatSelect").value = defFmt;
+  }
 }
 
 function bindArtistFromCache(name) {
@@ -408,11 +605,13 @@ function applyCandidate(idx, overrideDate = null) {
 
   state.tracks = (c.tracks || []).map((t) => ({
     ...t,
+    _orig_title: t.title || "",
     language: null,
     genres: null,
     inherit_album_artists: !c.is_various_artists,
     artists: (t.artists || []).map((a) => bindArtistFromCache(a.name)),
   }));
+  $("btnRestoreOrigTitles").classList.add("hidden");
 
   if (c.is_various_artists) {
     applyVariousArtistsState(true);
@@ -1339,6 +1538,7 @@ async function openSettingsModal() {
   $("sThreshold").value = s.cover_stretch_threshold || 1.15;
   $("sDefaultGenre").value = NCM_GENRES.includes(s.default_genre) ? s.default_genre : "电子";
   $("sDefaultLang").value = NCM_LANGUAGES.includes(s.default_language) ? s.default_language : "纯音乐";
+  $("sDefaultTitleFormat").value = s.default_title_format || "title_all";
   $("sSpotifyId").value = s.spotify_client_id || "";
   $("sSpotifySecret").value = s.spotify_client_secret || "";
   $("sProxyUrl").value = s.proxy_url || "";
@@ -1381,6 +1581,7 @@ async function saveSettings() {
     cover_min_size: 600,
     default_genre: $("sDefaultGenre").value || "电子",
     default_language: $("sDefaultLang").value || "纯音乐",
+    default_title_format: $("sDefaultTitleFormat").value || "title_all",
     proxy_url: $("sProxyUrl").value.trim(),
     playwright_headless: false,
   };
@@ -1392,6 +1593,7 @@ async function saveSettings() {
   state.albumGenres = [state.settings.default_genre];
   renderAlbumGenrePicker();
   $("fLanguage").value = state.settings.default_language;
+  $("trackTitleFormatSelect").value = state.settings.default_title_format || "title_all";
   renderTracks();
   $("settingsModal").classList.add("hidden");
   alert("设置已保存！");
@@ -1455,6 +1657,8 @@ $("btnUseBandcampDesc").addEventListener("click", () => {
 
 $("btnPickFolder").addEventListener("click", pickAudioFolder);
 $("btnScanAudio").addEventListener("click", scanAudio);
+$("btnApplyTitleFormat").addEventListener("click", applyTrackTitleFormat);
+$("btnRestoreOrigTitles").addEventListener("click", restoreOrigTrackTitles);
 $("btnAddTrack").addEventListener("click", () => {
   state.tracks.push({
     disc: 1,

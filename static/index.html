@@ -170,6 +170,17 @@
         <button id="btnPickFolder" type="button" class="btn btn-secondary">📁 选择文件夹</button>
         <button id="btnScanAudio" type="button" class="btn btn-primary">📂 扫描并智能匹配</button>
       </div>
+      <div class="title-format-bar">
+        <span class="title-format-label">✨ 使用标准曲目名格式：</span>
+        <select id="trackTitleFormatSelect">
+          <option value="title_all">① 所有单词首字母大写，其他小写</option>
+          <option value="title_rym">② 部分单词首字母大写，其他小写（RYM 规范）</option>
+          <option value="lower">③ 全部小写</option>
+          <option value="upper">④ 全部大写</option>
+        </select>
+        <button id="btnApplyTitleFormat" type="button" class="btn btn-secondary btn-sm">✨ 批量应用到曲目</button>
+        <button id="btnRestoreOrigTitles" type="button" class="btn btn-ghost btn-sm hidden">↩ 恢复原始曲目名</button>
+      </div>
       <div id="audioWarnings" class="warn-box hidden"></div>
 
       <div class="table-wrap" style="margin-top: 12px;">
@@ -328,6 +339,15 @@
           <div class="field">
             <label>默认语种</label>
             <select id="sDefaultLang"></select>
+          </div>
+          <div class="field">
+            <label>默认标准曲目名格式</label>
+            <select id="sDefaultTitleFormat">
+              <option value="title_all">① 所有单词首字母大写，其他小写</option>
+              <option value="title_rym">② 部分单词首字母大写，其他小写（RYM 规范）</option>
+              <option value="lower">③ 全部小写</option>
+              <option value="upper">④ 全部大写</option>
+            </select>
           </div>
           <div class="field">
             <label>Spotify Client ID（可选）</label>
