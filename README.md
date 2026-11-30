@@ -36,8 +36,8 @@
 - **① 多平台首版查资料 + 通用直链解析**
   - 并发检索 **Discogs（首版优先）**、**Bandcamp（官方移动 API，完美兼容自定义域名且精准过滤无关艺人）**、**Apple Music（零密钥、高清封面+完整曲目+多区服回退）**、**MusicBrainz（全局节流 + `Retry-After` 智能重试 5 次 + 关联链接发现）**、**Spotify**，并提供各平台实时状态胶囊与**单平台一键重试**，以及 Bandcamp / Apple Music / RateYourMusic 人工核对入口。
   - 支持直接粘贴 Discogs (`/release` & `/master`)、Bandcamp (`/album` & `/track`)、Apple Music (`music.apple.com/.../album/...`)、MusicBrainz (`/release` & `/release-group`)、Spotify (`/album`) 链接解析补充。
-  - **智能发行日期推算**：锁定首版年份，当首版已包含月份时直接采用（缺日补 `01`）；仅当首版只有年份时，才从同年份的 `Bandcamp > Apple Music > Spotify > MusicBrainz` 补全月/日（忽略不同年份再版，并自动避开 Apple Music / Spotify 常见的 `YYYY-01-01` 默认占位日期），仍缺失项默认补 `01`。
-  - **资料来源自动优选**：按 `Discogs > Bandcamp > Apple Music > Spotify > 其他` 优选排序；每个候选源的每个字段均支持独立 `用` 按钮或整行 `全选用`；无厂牌自动规范化为 `No Label`（并提供一键设为 `No Label`）。
+  - **智能发行日期推算**：锁定首版年份，当首版已包含月份时直接采用（缺日补 `01`）；仅当首版只有年份时，才按设置中的资料源优先级（默认 `Bandcamp > Spotify > Apple Music > MusicBrainz`）补全同年份月/日（忽略不同年份再版，并自动避开 Spotify / Apple Music 常见的 `YYYY-01-01` 默认占位日期），仍缺失项默认补 `01`。
+  - **可自定义资料源优先级**：默认按 `Discogs > Bandcamp > Spotify > Apple Music > MusicBrainz` 排序（决定默认首版、日期补全顺序与资料来源链接优选），支持在 `⚙️ 设置与记忆库` 中随时上下调整并一键恢复默认；每个候选源的每个字段均支持独立 `用` 按钮或整行 `全选用`；无厂牌自动规范化为 `No Label`（并提供一键设为 `No Label`）。
 - **② 本地音频文件夹直选、无损校验与曲目规范化**
   - 纯浏览器端直接调用系统文件夹选择器，**内置纯 JS FLAC / WAV 二进制头解析器**（自动读取时长、曲目/艺人标签、分碟号与内嵌封面）及无损格式（`.flac` / `.wav`）校验。
   - 悬停查看整体匹配度与每首单曲未达 100% 的原因明细。

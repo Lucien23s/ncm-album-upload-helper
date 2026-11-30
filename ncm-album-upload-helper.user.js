@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.5
+// @version      2.0.6
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Apple Music/MusicBrainz/Spotify) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -123,11 +123,28 @@
     "朋克",
   ];
 
+  const DEFAULT_SOURCE_PRIORITY = ["Discogs", "Bandcamp", "Spotify", "Apple Music", "MusicBrainz"];
+
+  function normalizeSourcePriority(raw) {
+    const valid = new Set(DEFAULT_SOURCE_PRIORITY);
+    const out = [];
+    if (Array.isArray(raw)) {
+      for (const p of raw) {
+        if (valid.has(p) && !out.includes(p)) out.push(p);
+      }
+    }
+    for (const p of DEFAULT_SOURCE_PRIORITY) {
+      if (!out.includes(p)) out.push(p);
+    }
+    return out;
+  }
+
   const DEFAULT_SETTINGS = {
     discogs_token: "",
     spotify_client_id: "",
     spotify_client_secret: "",
     apple_music_country: "US",
+    source_priority: [...DEFAULT_SOURCE_PRIORITY],
     cover_stretch_threshold: 1.15,
     cover_min_size: 600,
     default_genre: "电子",
@@ -164,11 +181,14 @@
   }
 
   function loadSettings() {
-    return { ...DEFAULT_SETTINGS, ...(storeGet(STORAGE_SETTINGS_KEY, {}) || {}) };
+    const raw = { ...DEFAULT_SETTINGS, ...(storeGet(STORAGE_SETTINGS_KEY, {}) || {}) };
+    raw.source_priority = normalizeSourcePriority(raw.source_priority);
+    return raw;
   }
 
   function saveSettingsStore(s) {
     const merged = { ...DEFAULT_SETTINGS, ...s };
+    merged.source_priority = normalizeSourcePriority(merged.source_priority);
     storeSet(STORAGE_SETTINGS_KEY, merged);
     return merged;
   }
@@ -292,8 +312,24 @@
   // =========================================================================
   // 3. Metadata Normalization, Date Resolution, Relevance & Source Priority
   // =========================================================================
-  const SOURCE_PRIORITY = { Discogs: 0, Bandcamp: 1, "Apple Music": 2, Spotify: 3, MusicBrainz: 4 };
-  const DATE_FILL_PRIORITY = ["Bandcamp", "Apple Music", "Spotify", "MusicBrainz"];
+  function getSourcePriorityMap(priorityList) {
+    const ordered = normalizeSourcePriority(priorityList);
+    const map = {};
+    ordered.forEach((p, idx) => {
+      map[p] = idx;
+    });
+    return map;
+  }
+
+  function sortCandidatesByPriority(candidates, priorityList) {
+    const pMap = getSourcePriorityMap(priorityList);
+    return candidates.sort((a, b) => {
+      const pa = pMap[a.platform] ?? 99;
+      const pb = pMap[b.platform] ?? 99;
+      if (pa !== pb) return pa - pb;
+      return (a.is_first_release ? 0 : 1) - (b.is_first_release ? 0 : 1);
+    });
+  }
 
   function normSearchText(s) {
     return String(s || "")
@@ -383,7 +419,8 @@
     return [null, null, null];
   }
 
-  function resolveReleaseDate(primary, allCandidates) {
+  function resolveReleaseDate(primary, allCandidates, priorityList) {
+    const fillOrder = normalizeSourcePriority(priorityList);
     let base = primary;
     let [y, mo, d] = parseDateParts(base.release_date);
     if (!y) {
@@ -426,10 +463,10 @@
     }
 
     // Only when primary release has ONLY a year (YYYY), try completing month/day from same-year platforms.
-    // Two-tier lookup: prefer non-placeholder dates over Apple Music / Spotify "YYYY-01-01" defaults!
+    // Follows user-configured priority order while preferring non-placeholder dates over Spotify / Apple Music "YYYY-01-01" defaults!
     const notes = [`首版年份 ${y} 取自 ${base.platform} (${base.release_date})`];
     let fallbackJan1 = null;
-    for (const plat of DATE_FILL_PRIORITY) {
+    for (const plat of fillOrder) {
       if (plat === base.platform) continue;
       for (const cand of allCandidates) {
         if (cand.platform !== plat) continue;
@@ -482,12 +519,13 @@
     };
   }
 
-  function chooseRecommendedSources(candidates) {
+  function chooseRecommendedSources(candidates, priorityList) {
+    const order = normalizeSourcePriority(priorityList);
     const byPlat = {};
     for (const c of candidates) {
       if (!byPlat[c.platform] && c.url) byPlat[c.platform] = c.url;
     }
-    for (const top of ["Discogs", "Bandcamp", "Apple Music", "Spotify"]) {
+    for (const top of order) {
       if (byPlat[top]) return [byPlat[top]];
     }
     return Object.values(byPlat).filter(Boolean);
@@ -1898,13 +1936,15 @@
       }
     }
 
-    const platformRuns = [
-      { platform: "Discogs", res: discogsRes },
-      { platform: "Bandcamp", res: bcRes },
-      { platform: "Apple Music", res: amRes },
-      { platform: "MusicBrainz", res: mbRes },
-      { platform: "Spotify", res: [finalSpItems, finalSpErr], unconfigured: !hasSpotifyKey && !spLinkedViaMb },
-    ];
+    const priorityOrder = normalizeSourcePriority(settings.source_priority);
+    const runByPlatform = {
+      Discogs: { platform: "Discogs", res: discogsRes },
+      Bandcamp: { platform: "Bandcamp", res: bcRes },
+      Spotify: { platform: "Spotify", res: [finalSpItems, finalSpErr], unconfigured: !hasSpotifyKey && !spLinkedViaMb },
+      "Apple Music": { platform: "Apple Music", res: amRes },
+      MusicBrainz: { platform: "MusicBrainz", res: mbRes },
+    };
+    const platformRuns = priorityOrder.map((p) => runByPlatform[p]).filter(Boolean);
 
     const candidates = [];
     const errors = [];
@@ -1946,15 +1986,10 @@
       }
     }
 
-    candidates.sort((a, b) => {
-      const pa = SOURCE_PRIORITY[a.platform] ?? 99;
-      const pb = SOURCE_PRIORITY[b.platform] ?? 99;
-      if (pa !== pb) return pa - pb;
-      return (a.is_first_release ? 0 : 1) - (b.is_first_release ? 0 : 1);
-    });
+    sortCandidatesByPriority(candidates, priorityOrder);
 
-    const dateRes = candidates.length ? resolveReleaseDate(candidates[0], candidates) : null;
-    const recSources = chooseRecommendedSources(candidates);
+    const dateRes = candidates.length ? resolveReleaseDate(candidates[0], candidates, priorityOrder) : null;
+    const recSources = chooseRecommendedSources(candidates, priorityOrder);
     const covers = [];
     const seenCov = new Set();
     candidates.forEach((c, i) => {
@@ -4078,6 +4113,19 @@
     .unlinked-warn-list { max-height: 260px; overflow-y: auto; border: 1px solid #fed7aa; background: #fff7ed; border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #9a3412; display: flex; flex-direction: column; gap: 6px; }
     .cache-list { display: flex; flex-direction: column; gap: 6px; max-height: 200px; overflow-y: auto; }
     .cache-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: #f8fafc; border-radius: 6px; font-size: 12px; }
+    .priority-list { display: flex; flex-direction: column; gap: 6px; }
+    .priority-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 7px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; font-size: 13px;
+    }
+    .priority-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .priority-rank {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 24px; height: 22px; border-radius: 6px; background: #e60026; color: #fff;
+      font-size: 11px; font-weight: 700; flex-shrink: 0;
+    }
+    .priority-desc { font-size: 12px; color: #64748b; }
+    .priority-btns { display: inline-flex; gap: 4px; flex-shrink: 0; }
     .hidden { display: none !important; }
   `;
 
@@ -4217,7 +4265,7 @@
               </div>
 
               <div class="field" style="margin-top:12px;">
-                <label>* 资料来源（每行一条，已按 Discogs &gt; Bandcamp &gt; Apple Music &gt; Spotify &gt; 其他 自动优选）</label>
+                <label id="fSourcesLabel">* 资料来源（每行一条，已按 Discogs &gt; Bandcamp &gt; Spotify &gt; Apple Music &gt; MusicBrainz 自动优选）</label>
                 <textarea id="fSources" rows="2" placeholder="https://www.discogs.com/release/..."></textarea>
               </div>
 
@@ -4427,6 +4475,12 @@
             <div class="field"><label>Spotify Client ID（可选，填后支持关键词搜索；不填也可直链解析）</label><input id="sSpotifyId" type="text" placeholder="可选" /></div>
             <div class="field"><label>Spotify Client Secret（可选）</label><input id="sSpotifySecret" type="password" placeholder="可选" /></div>
           </div>
+          <div class="divider"></div>
+          <div class="label-row" style="margin-bottom:8px;">
+            <h4 class="sub-title" style="margin:0;">资料源优先级与可信度排序（越靠前越优先用于首版、日期补全与来源链接）</h4>
+            <button id="btnResetPriority" type="button" class="btn btn-ghost btn-xs">↺ 恢复默认</button>
+          </div>
+          <div id="sourcePriorityList" class="priority-list"></div>
           <div style="margin-top:14px;text-align:right;">
             <button id="btnSaveSettings" type="button" class="btn btn-primary">💾 保存设置</button>
           </div>
@@ -4495,6 +4549,7 @@
       pendingAutofillPayload: null,
       trackGenreTargetIdx: null,
       trackGenreTemp: [],
+      settingsPriorityDraft: [...DEFAULT_SOURCE_PRIORITY],
       autofillLogs: [],
     };
 
@@ -4692,12 +4747,7 @@
             }
           }
 
-          state.candidates.sort((a, b) => {
-            const pa = SOURCE_PRIORITY[a.platform] ?? 99;
-            const pb = SOURCE_PRIORITY[b.platform] ?? 99;
-            if (pa !== pb) return pa - pb;
-            return (a.is_first_release ? 0 : 1) - (b.is_first_release ? 0 : 1);
-          });
+          sortCandidatesByPriority(state.candidates, state.settings.source_priority);
 
           if (prevSel) {
             const nextIdx = state.candidates.findIndex((c) => c.url === prevSel.url && c.platform === prevSel.platform);
@@ -4728,7 +4778,7 @@
           renderCandidates();
           const curCand = state.candidates[state.selectedCandidateIdx] || state.candidates[0];
           if (curCand) {
-            const dr = resolveReleaseDate(curCand, state.candidates);
+            const dr = resolveReleaseDate(curCand, state.candidates, state.settings.source_priority);
             if (dr && dr.final_date) {
               $("fDate").value = dr.final_date;
               $("dateResolutionBanner").innerHTML = `<strong>📅 发行日期推算结果：</strong>${escapeHtml(dr.final_date)} &nbsp;—&nbsp; ${escapeHtml(dr.note)}`;
@@ -4898,7 +4948,7 @@
           applyVariousArtistsState(false);
         }
       } else if (field === "release_date") {
-        const dr = resolveReleaseDate(c, state.candidates);
+        const dr = resolveReleaseDate(c, state.candidates, state.settings.source_priority);
         $("fDate").value = dr.final_date || "";
         if (dr && dr.note) {
           $("dateResolutionBanner").innerHTML = `<strong>📅 发行日期推算结果：</strong>${escapeHtml(dr.final_date || "未知")} &nbsp;—&nbsp; ${escapeHtml(dr.note)}`;
@@ -4968,7 +5018,7 @@
       autoResize($("fTitle"));
       $("fType").value = c.release_type || "专辑";
       $("fCompany").value = c.normalized_label || c.label || "";
-      const dr = resolveReleaseDate(c, state.candidates);
+      const dr = resolveReleaseDate(c, state.candidates, state.settings.source_priority);
       const finalDate = overrideDate || dr.final_date || "";
       $("fDate").value = finalDate;
       if (dr && dr.note) {
@@ -5561,6 +5611,54 @@
       });
     }
 
+    const PLATFORM_HINTS = {
+      Discogs: "实体首版 / 厂牌 / 曲目规范",
+      Bandcamp: "独立发行数字首版 / 完整专辑介绍",
+      Spotify: "流媒体标准曲目与发行日期",
+      "Apple Music": "零密钥 / 1500px 高清封面 / 曲目全",
+      MusicBrainz: "社区精确发行日期 / 关联链接",
+    };
+
+    function updateSourcesLabel() {
+      const lbl = $("fSourcesLabel");
+      if (!lbl) return;
+      const order = normalizeSourcePriority(state.settings.source_priority);
+      lbl.textContent = `* 资料来源（每行一条，已按 ${order.join(" > ")} 自动优选，可在⚙️设置调整）`;
+    }
+
+    function renderSourcePriorityList() {
+      const wrap = $("sourcePriorityList");
+      if (!wrap) return;
+      const list = state.settingsPriorityDraft;
+      wrap.innerHTML = "";
+      list.forEach((plat, idx) => {
+        const row = document.createElement("div");
+        row.className = "priority-row";
+        row.innerHTML = `
+          <div class="priority-left">
+            <span class="priority-rank">#${idx + 1}</span>
+            <strong>${escapeHtml(plat)}</strong>
+            <span class="priority-desc">${escapeHtml(PLATFORM_HINTS[plat] || "")}</span>
+          </div>
+          <div class="priority-btns">
+            <button type="button" class="btn btn-secondary btn-xs" data-dir="-1" ${idx === 0 ? "disabled" : ""} title="上移一级">↑</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-dir="1" ${idx === list.length - 1 ? "disabled" : ""} title="下移一级">↓</button>
+          </div>`;
+        row.querySelectorAll("button[data-dir]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const delta = parseInt(btn.dataset.dir, 10);
+            const target = idx + delta;
+            if (target < 0 || target >= list.length) return;
+            const tmp = list[idx];
+            list[idx] = list[target];
+            list[target] = tmp;
+            renderSourcePriorityList();
+          });
+        });
+        wrap.appendChild(row);
+      });
+    }
+
     function openSettingsModal() {
       const s = state.settings;
       $("sDiscogsToken").value = s.discogs_token || "";
@@ -5571,6 +5669,8 @@
       $("sAppleCountry").value = s.apple_music_country || "US";
       $("sSpotifyId").value = s.spotify_client_id || "";
       $("sSpotifySecret").value = s.spotify_client_secret || "";
+      state.settingsPriorityDraft = [...normalizeSourcePriority(s.source_priority)];
+      renderSourcePriorityList();
       renderArtistCacheList();
       $("settingsModal").classList.remove("hidden");
     }
@@ -5583,6 +5683,7 @@
     $("fLanguage").value = NCM_LANGUAGES.includes(state.settings.default_language) ? state.settings.default_language : "纯音乐";
     state.albumGenres = NCM_GENRES.includes(state.settings.default_genre) ? [state.settings.default_genre] : ["电子"];
     $("trackTitleFormatSelect").value = state.settings.default_title_format || "title_all";
+    updateSourcesLabel();
     renderAlbumGenrePicker();
     renderAlbumArtists();
 
@@ -5745,12 +5846,17 @@
 
     $("btnStartAutofill").addEventListener("click", startAutofill);
     $("btnOpenSettings").addEventListener("click", openSettingsModal);
+    $("btnResetPriority").addEventListener("click", () => {
+      state.settingsPriorityDraft = [...DEFAULT_SOURCE_PRIORITY];
+      renderSourcePriorityList();
+    });
     $("btnSaveSettings").addEventListener("click", () => {
       state.settings = saveSettingsStore({
         discogs_token: $("sDiscogsToken").value.trim(),
         spotify_client_id: $("sSpotifyId").value.trim(),
         spotify_client_secret: $("sSpotifySecret").value.trim(),
         apple_music_country: $("sAppleCountry").value || "US",
+        source_priority: [...state.settingsPriorityDraft],
         cover_stretch_threshold: parseFloat($("sThreshold").value) || 1.15,
         cover_min_size: 600,
         default_genre: $("sDefaultGenre").value || "电子",
@@ -5761,6 +5867,21 @@
       renderAlbumGenrePicker();
       $("fLanguage").value = state.settings.default_language;
       $("trackTitleFormatSelect").value = state.settings.default_title_format;
+      updateSourcesLabel();
+      if (state.candidates.length) {
+        const prevSel = state.candidates[state.selectedCandidateIdx] || null;
+        sortCandidatesByPriority(state.candidates, state.settings.source_priority);
+        if (prevSel) {
+          const nextIdx = state.candidates.findIndex((c) => c.url === prevSel.url && c.platform === prevSel.platform);
+          state.selectedCandidateIdx = nextIdx >= 0 ? nextIdx : 0;
+        }
+        renderCandidates();
+      }
+      if (state.platformStatuses.length) {
+        const pMap = getSourcePriorityMap(state.settings.source_priority);
+        state.platformStatuses.sort((a, b) => (pMap[a.platform] ?? 99) - (pMap[b.platform] ?? 99));
+        renderPlatformStatuses();
+      }
       renderTracks();
       $("settingsModal").classList.add("hidden");
       alert("设置已保存！");
