@@ -1,0 +1,16 @@
+# Personal secrets, tokens, browser cookies & local cache (NEVER commit!)
+data/
+*.env
+
+# Python virtual environment & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

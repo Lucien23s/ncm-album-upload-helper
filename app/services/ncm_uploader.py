@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from playwright.async_api import async_playwright, BrowserContext, Frame, Page, Playwright
+
+from app.config import BROWSER_PROFILE_DIR, ensure_dirs
+from app.models import AlbumUploadPayload, ArtistBinding, TrackMeta
+
+ADD_ALBUM_URL = "https://music.163.com/#/wiki/add-album"
+
+
+@dataclass
+class UploadJobState:
+    status: str = "idle"  # idle / launching / waiting_login / filling / ready_for_review / error
+    progress: int = 0
+    logs: List[str] = field(default_factory=list)
+    error: Optional[str] = None
+
+    def log(self, msg: str, progress: Optional[int] = None) -> None:
+        self.logs.append(msg)
+        if progress is not None:
+            self.progress = progress
+
+
+class NcmUploaderManager:
+    def __init__(self) -> None:
+        self._pw: Optional[Playwright] = None
+        self._context: Optional[BrowserContext] = None
+        self._page: Optional[Page] = None
+        self.state = UploadJobState()
+        self._lock = asyncio.Lock()
+
+    async def _ensure_browser(self) -> Page:
+        ensure_dirs()
+        if self._context is not None:
+            try:
+                pages = self._context.pages
+                if pages and not pages[0].is_closed():
+                    self._page = pages[0]
+                    return self._page
+            except Exception:
+                self._context = None
+
+        if self._pw is None:
+            self._pw = await async_playwright().start()
+
+        # Prefer system Chrome or Edge so users don't need to download Chromium separately
+        launch_errors = []
+        for channel in ("chrome", "msedge", None):
+            try:
+                kwargs = {
+                    "user_data_dir": str(BROWSER_PROFILE_DIR),
+                    "headless": False,
+                    "viewport": {"width": 1280, "height": 900},
+                    "args": ["--disable-blink-features=AutomationControlled"],
+                }
+                if channel:
+                    kwargs["channel"] = channel
+                self._context = await self._pw.chromium.launch_persistent_context(**kwargs)
+                break
+            except Exception as e:
+                launch_errors.append(f"{channel or 'chromium'}: {e}")
+
+        if self._context is None:
+            raise RuntimeError(
+                "无法启动浏览器，请安装 Chrome/Edge 或执行 `playwright install chromium`。详情: "
+                + "; ".join(launch_errors)
+            )
+
+        self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
+        return self._page
+
+    async def open_login_page(self) -> dict:
+        async with self._lock:
+            self.state = UploadJobState(status="waiting_login", progress=0)
+            self.state.log("正在打开独立浏览器窗口，请登录网易云音乐账号...")
+            page = await self._ensure_browser()
+            await page.goto(ADD_ALBUM_URL, wait_until="domcontentloaded", timeout=30000)
+            self.state.log("窗口已打开。完成登录后登录态会自动保存在本地，后续无需重复登录。")
+            return self.get_status()
+
+    def get_status(self) -> dict:
+        return {
+            "status": self.state.status,
+            "progress": self.state.progress,
+            "logs": self.state.logs[-80:],
+            "error": self.state.error,
+        }
+
+    async def _get_work_frame(self, page: Page) -> Frame:
+        # NetEase Music wiki pages usually live inside iframe#g_iframe
+        await asyncio.sleep(1.5)
+        for frame in page.frames:
+            if frame.name == "contentFrame" or "wiki/add-album" in (frame.url or ""):
+                return frame
+        iframe_el = await page.query_selector("iframe#g_iframe")
+        if iframe_el:
+            cf = await iframe_el.content_frame()
+            if cf:
+                return cf
+        return page.main_frame
+
+    async def _fill_text_by_label(self, frame: Frame, label_text: str, value: str) -> bool:
+        if not value:
+            return True
+        selectors = [
+            f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//input[not(@type='hidden') and not(@type='file')]",
+            f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//textarea",
+            f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/following::input[1]",
+            f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/following::textarea[1]",
+        ]
+        for sel in selectors:
+            try:
+                loc = frame.locator(sel).first
+                if await loc.count() > 0 and await loc.is_visible():
+                    await loc.click(timeout=3000)
+                    await loc.fill(value, timeout=3000)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def _select_dropdown_by_label(self, frame: Frame, label_text: str, option_text: str) -> bool:
+        if not option_text:
+            return True
+        try:
+            trigger = frame.locator(
+                f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select-selector') or @role='combobox']"
+            ).first
+            if await trigger.count() == 0:
+                return False
+            await trigger.click(timeout=4000)
+            await asyncio.sleep(0.4)
+            opt = frame.locator(
+                f"xpath=//*[contains(@class,'ant-select-item-option') and normalize-space(.)='{option_text}']"
+            ).first
+            if await opt.count() == 0:
+                opt = frame.locator(
+                    f"xpath=//*[contains(@class,'ant-select-item-option') and contains(normalize-space(.), '{option_text}')]"
+                ).first
+            if await opt.count() > 0:
+                await opt.click(timeout=4000)
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _fill_artist_field(self, frame: Frame, artists: List[ArtistBinding]) -> bool:
+        if not artists:
+            return True
+        try:
+            inp = frame.locator(
+                "xpath=//*[contains(normalize-space(text()), '专辑艺人')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//input"
+            ).first
+            if await inp.count() == 0:
+                return False
+
+            for art in artists:
+                keyword = art.ncm_id if (art.ncm_id and not art.unlinked) else art.name
+                if not keyword:
+                    continue
+                await inp.click(timeout=3000)
+                await inp.fill("")
+                await inp.type(keyword, delay=30)
+                await asyncio.sleep(0.9)
+
+                if art.ncm_id and not art.unlinked:
+                    # Prefer clicking the first matched artist card in dropdown
+                    card = frame.locator(
+                        "xpath=//*[contains(@class,'artist') or contains(@class,'dropdown') or contains(@class,'popover')]//img/ancestor::*[self::div or self::li][1]"
+                    ).first
+                    if await card.count() > 0 and await card.is_visible():
+                        await card.click(timeout=3000)
+                        await asyncio.sleep(0.3)
+                        continue
+                # Fallback / unlinked plain text: press Enter
+                await inp.press("Enter")
+                await asyncio.sleep(0.3)
+            return True
+        except Exception:
+            return False
+
+    async def _upload_cover(self, frame: Frame, cover_path: Optional[str]) -> bool:
+        if not cover_path or not Path(cover_path).exists():
+            return False
+        try:
+            file_inp = frame.locator("input[type='file'][accept*='image']").first
+            if await file_inp.count() > 0:
+                await file_inp.set_input_files(cover_path)
+                await asyncio.sleep(1.0)
+                return True
+            # Fallback via file chooser on "添加图片" button
+            btn = frame.get_by_text("添加图片").first
+            if await btn.count() > 0:
+                async with frame.page.expect_file_chooser(timeout=5000) as fc_info:
+                    await btn.click()
+                fc = await fc_info.value
+                await fc.set_files(cover_path)
+                await asyncio.sleep(1.0)
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _upload_disc_tracks(
+        self, frame: Frame, disc_idx: int, tracks: List[TrackMeta]
+    ) -> None:
+        # Ensure enough discs exist on page
+        if disc_idx > 1:
+            add_disc_btn = frame.get_by_text("添加光盘").first
+            if await add_disc_btn.count() > 0:
+                await add_disc_btn.click()
+                await asyncio.sleep(0.6)
+
+        # Find the "批量上传歌曲" button corresponding to this disc (0-based index)
+        batch_btns = frame.get_by_text("批量上传歌曲")
+        btn_count = await batch_btns.count()
+        target_btn = batch_btns.nth(min(disc_idx - 1, max(0, btn_count - 1)))
+
+        # Upload sequentially one-by-one via file chooser to guarantee strict track ordering
+        for t in tracks:
+            if not t.file_path or not Path(t.file_path).exists():
+                self.state.log(f"  [跳过] Disc {disc_idx:02d} #{t.track_number} {t.title}（无本地音频文件）")
+                continue
+            try:
+                async with frame.page.expect_file_chooser(timeout=8000) as fc_info:
+                    await target_btn.click()
+                fc = await fc_info.value
+                await fc.set_files(t.file_path)
+                self.state.log(f"  已注入音频: Disc {disc_idx:02d} #{t.track_number:02d} {t.title}")
+                await asyncio.sleep(1.2)
+            except Exception as e:
+                self.state.log(f"  [提示] 上传 {t.title} 时需手动确认: {e}")
+
+    async def start_autofill(self, payload: AlbumUploadPayload) -> dict:
+        if self.state.status in ("launching", "filling"):
+            return self.get_status()
+        asyncio.create_task(self._run_autofill(payload))
+        await asyncio.sleep(0.1)
+        return self.get_status()
+
+    async def _run_autofill(self, payload: AlbumUploadPayload) -> None:
+        async with self._lock:
+            self.state = UploadJobState(status="launching", progress=5)
+            self.state.log("正在启动独立后台浏览器窗口（不占用鼠标键盘）...", 5)
+            try:
+                page = await self._ensure_browser()
+                self.state.log(f"正在打开网易云新专辑页面: {ADD_ALBUM_URL}", 12)
+                await page.goto(ADD_ALBUM_URL, wait_until="domcontentloaded", timeout=30000)
+                frame = await self._get_work_frame(page)
+
+                # Check if redirected/prompted to login
+                page_text = await frame.evaluate("() => document.body ? document.body.innerText : ''")
+                if "新专辑" not in page_text and "专辑名" not in page_text:
+                    self.state.status = "waiting_login"
+                    self.state.log(
+                        "检测到尚未登录网易云音乐，请在弹出的浏览器窗口中登录，登录完成后再点击一次“开始自动填表”。",
+                        15,
+                    )
+                    return
+
+                self.state.status = "filling"
+                self.state.log("开始按顺序填写专辑基础信息（先填艺人/语种/曲风，再传歌曲）...", 20)
+
+                # 1. Basic fields BEFORE audio upload
+                ok_title = await self._fill_text_by_label(frame, "专辑名", payload.title)
+                self.state.log(f"专辑名: {payload.title} ({'OK' if ok_title else '需人工核对'})", 25)
+
+                if payload.subtitle:
+                    await self._fill_text_by_label(frame, "副标题", payload.subtitle)
+                if payload.translated_title:
+                    await self._fill_text_by_label(frame, "翻译名", payload.translated_title)
+
+                ok_type = await self._select_dropdown_by_label(frame, "类型", payload.album_type)
+                self.state.log(f"专辑类型: {payload.album_type} ({'OK' if ok_type else '需人工核对'})", 32)
+
+                ok_art = await self._fill_artist_field(frame, payload.artists)
+                art_desc = ", ".join(
+                    f"{a.name}({a.ncm_id or '纯文本'})" for a in payload.artists
+                )
+                self.state.log(f"专辑艺人: {art_desc} ({'OK' if ok_art else '需人工核对'})", 40)
+
+                if payload.company:
+                    ok_co = await self._fill_text_by_label(frame, "发行公司", payload.company)
+                    self.state.log(f"发行公司: {payload.company} ({'OK' if ok_co else '需人工核对'})", 46)
+
+                if payload.release_date:
+                    ok_dt = await self._fill_text_by_label(frame, "发行时间", payload.release_date)
+                    self.state.log(f"发行时间: {payload.release_date} ({'OK' if ok_dt else '需人工核对'})", 52)
+
+                if payload.language:
+                    ok_lang = await self._select_dropdown_by_label(frame, "语种", payload.language)
+                    self.state.log(f"语种: {payload.language} ({'OK' if ok_lang else '需人工核对'})", 58)
+
+                for g in payload.genres[:3]:
+                    await self._select_dropdown_by_label(frame, "曲风", g)
+                self.state.log(f"曲风: {', '.join(payload.genres[:3])}", 62)
+
+                if payload.description:
+                    await self._fill_text_by_label(frame, "专辑介绍", payload.description)
+
+                # 2. Cover upload
+                if payload.cover_path:
+                    ok_cov = await self._upload_cover(frame, payload.cover_path)
+                    self.state.log(f"封面上传: {'OK' if ok_cov else '需手动选择处理好的封面文件'}", 70)
+
+                # 3. Tracks by disc
+                if payload.tracks:
+                    discs: Dict[int, List[TrackMeta]] = defaultdict(list)
+                    for t in sorted(payload.tracks, key=lambda x: (x.disc, x.track_number)):
+                        discs[t.disc].append(t)
+                    total_discs = len(discs)
+                    for idx, disc_num in enumerate(sorted(discs.keys()), start=1):
+                        self.state.log(f"正在处理 Disc {disc_num:02d}（共 {len(discs[disc_num])} 首）...", 70 + int(20 * idx / max(1, total_discs)))
+                        await self._upload_disc_tracks(frame, disc_num, discs[disc_num])
+
+                # 4. Sources & remark
+                if payload.sources:
+                    src_text = "\n".join(s.strip() for s in payload.sources if s.strip())
+                    ok_src = await self._fill_text_by_label(frame, "资料来源", src_text)
+                    self.state.log(f"资料来源已填入 ({'OK' if ok_src else '需人工核对'})", 95)
+
+                if payload.remark:
+                    await self._fill_text_by_label(frame, "补充备注", payload.remark)
+
+                self.state.status = "ready_for_review"
+                self.state.log(
+                    "自动填表完成！已停在【提交审核】之前，请切换到网易云浏览器窗口核对曲目名/单曲艺人/封面无误后手动提交。",
+                    100,
+                )
+            except Exception as e:
+                self.state.status = "error"
+                self.state.error = str(e)
+                self.state.log(f"自动填表遇到异常: {e}")
+
+
+uploader_manager = NcmUploaderManager()

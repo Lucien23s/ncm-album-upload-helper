@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+from typing import List, Optional, Tuple
+import httpx
+
+from app.models import ArtistBinding, PlatformRelease, TrackMeta
+
+MB_HEADERS = {
+    "User-Agent": "NCMAlbumHelper/1.0 (https://local.ncm-helper)",
+    "Accept": "application/json",
+}
+
+
+def _map_mb_type(primary: str, secondary: List[str], is_va: bool) -> Tuple[str, str]:
+    sec_lower = {s.lower() for s in (secondary or [])}
+    p_lower = (primary or "").lower()
+    raw = " / ".join([primary] + list(secondary or [])) if primary else ""
+
+    if "demo" in sec_lower:
+        return "Demo", raw or "Demo"
+    if "compilation" in sec_lower:
+        return ("合集" if is_va else "精选集"), raw or "Compilation"
+    if p_lower == "ep":
+        return "EP", raw or "EP"
+    if p_lower == "single":
+        return "单曲", raw or "Single"
+    return "专辑", raw or "Album"
+
+
+async def search_musicbrainz(
+    album: str,
+    artist: str = "",
+    max_results: int = 2,
+) -> Tuple[List[PlatformRelease], Optional[str]]:
+    query_parts = [f'release:"{album}"']
+    if artist:
+        query_parts.append(f'artist:"{artist}"')
+    query = " AND ".join(query_parts)
+
+    results: List[PlatformRelease] = []
+    try:
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            resp = await client.get(
+                "https://musicbrainz.org/ws/2/release/",
+                params={"query": query, "fmt": "json", "limit": 6},
+                headers=MB_HEADERS,
+                timeout=15.0,
+            )
+            if resp.status_code != 200:
+                return [], f"MusicBrainz 搜索失败 (HTTP {resp.status_code})"
+
+            releases = resp.json().get("releases") or []
+            # Sort by earliest non-empty date to favor first release
+            releases.sort(key=lambda r: r.get("date") or "9999-99-99")
+
+            for rel in releases[:max_results]:
+                mbid = rel.get("id")
+                if not mbid:
+                    continue
+                d_resp = await client.get(
+                    f"https://musicbrainz.org/ws/2/release/{mbid}",
+                    params={
+                        "inc": "recordings+artist-credits+labels+release-groups",
+                        "fmt": "json",
+                    },
+                    headers=MB_HEADERS,
+                    timeout=15.0,
+                )
+                if d_resp.status_code != 200:
+                    continue
+                detail = d_resp.json()
+
+                ac = detail.get("artist-credit") or []
+                artists = [
+                    (a.get("name") or (a.get("artist") or {}).get("name") or "").strip()
+                    for a in ac
+                    if isinstance(a, dict)
+                ]
+                artists = [a for a in artists if a]
+                is_va = any(a.lower() in ("various", "various artists") for a in artists)
+                if is_va:
+                    artists = ["Various Artists"]
+
+                rg = detail.get("release-group") or {}
+                rel_type, raw_type = _map_mb_type(
+                    rg.get("primary-type") or "",
+                    rg.get("secondary-types") or [],
+                    is_va,
+                )
+
+                label_info = detail.get("label-info") or []
+                label_name = ""
+                if label_info and isinstance(label_info[0], dict):
+                    lbl = label_info[0].get("label") or {}
+                    label_name = (lbl.get("name") or "").strip()
+
+                tracks: List[TrackMeta] = []
+                for disc_idx, medium in enumerate(detail.get("media") or [], start=1):
+                    for t_idx, trk in enumerate(medium.get("tracks") or [], start=1):
+                        rec = trk.get("recording") or {}
+                        dur_ms = trk.get("length") or rec.get("length")
+                        dur_sec = int(round(dur_ms / 1000)) if dur_ms else None
+                        t_ac = trk.get("artist-credit") or rec.get("artist-credit") or []
+                        t_artists = [
+                            ArtistBinding(
+                                name=(
+                                    a.get("name") or (a.get("artist") or {}).get("name") or ""
+                                ).strip()
+                            )
+                            for a in t_ac
+                            if isinstance(a, dict)
+                            and (a.get("name") or (a.get("artist") or {}).get("name"))
+                        ]
+                        tracks.append(
+                            TrackMeta(
+                                disc=disc_idx,
+                                track_number=int(trk.get("position") or t_idx),
+                                title=(trk.get("title") or rec.get("title") or "").strip(),
+                                duration_sec=dur_sec,
+                                artists=t_artists,
+                            )
+                        )
+
+                # Check Cover Art Archive quickly (HEAD)
+                cover_url = None
+                caa_url = f"https://coverartarchive.org/release/{mbid}/front"
+                try:
+                    c_resp = await client.head(caa_url, headers=MB_HEADERS, timeout=6.0)
+                    if c_resp.status_code in (200, 302, 307):
+                        cover_url = str(c_resp.url)
+                except Exception:
+                    pass
+
+                country = detail.get("country") or ""
+                rel_date = (detail.get("date") or "").strip()
+                note = " · ".join([p for p in [country, rel_date] if p])
+
+                results.append(
+                    PlatformRelease(
+                        platform="MusicBrainz",
+                        platform_id=mbid,
+                        url=f"https://musicbrainz.org/release/{mbid}",
+                        title=(detail.get("title") or "").strip(),
+                        artists=artists,
+                        release_date=rel_date,
+                        label=label_name,
+                        release_type=rel_type,
+                        raw_type=raw_type,
+                        is_various_artists=is_va,
+                        edition_note=note,
+                        tracks=tracks,
+                        cover_url=cover_url,
+                    )
+                )
+    except Exception as e:
+        return results, f"MusicBrainz 查询异常: {e}"
+
+    return results, None
