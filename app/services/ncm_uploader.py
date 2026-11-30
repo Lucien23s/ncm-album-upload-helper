@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from playwright.async_api import async_playwright, BrowserContext, Frame, Page, Playwright
 
@@ -12,6 +13,25 @@ from app.config import BROWSER_PROFILE_DIR, ensure_dirs
 from app.models import AlbumUploadPayload, ArtistBinding, TrackMeta
 
 ADD_ALBUM_URL = "https://music.163.com/#/wiki/add-album"
+
+
+def _detect_preferred_channels() -> Tuple[Optional[str], ...]:
+    """Read Windows default browser from Registry so Edge users get Edge and Chrome users get Chrome."""
+    if sys.platform == "win32":
+        try:
+            import winreg
+            key_path = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as k:
+                prog_id, _ = winreg.QueryValueEx(k, "ProgId")
+                pid = str(prog_id or "").lower()
+                if "chrome" in pid and "edge" not in pid:
+                    return ("chrome", "msedge", None)
+                if "edge" in pid:
+                    return ("msedge", "chrome", None)
+        except Exception:
+            pass
+        return ("msedge", "chrome", None)
+    return ("chrome", "msedge", None)
 
 
 @dataclass
@@ -49,9 +69,10 @@ class NcmUploaderManager:
         if self._pw is None:
             self._pw = await async_playwright().start()
 
-        # Prefer system Chrome or Edge so users don't need to download Chromium separately
+        # Prefer the user's Windows default browser (Edge or Chrome)
         launch_errors = []
-        for channel in ("chrome", "msedge", None):
+        used_channel = None
+        for channel in _detect_preferred_channels():
             try:
                 kwargs = {
                     "user_data_dir": str(BROWSER_PROFILE_DIR),
@@ -62,26 +83,31 @@ class NcmUploaderManager:
                 if channel:
                     kwargs["channel"] = channel
                 self._context = await self._pw.chromium.launch_persistent_context(**kwargs)
+                used_channel = channel or "chromium"
                 break
             except Exception as e:
                 launch_errors.append(f"{channel or 'chromium'}: {e}")
 
         if self._context is None:
             raise RuntimeError(
-                "无法启动浏览器，请安装 Chrome/Edge 或执行 `playwright install chromium`。详情: "
+                "无法启动浏览器，请安装 Edge/Chrome 或执行 `playwright install chromium`。详情: "
                 + "; ".join(launch_errors)
             )
 
+        browser_label = {"msedge": "Microsoft Edge", "chrome": "Google Chrome"}.get(
+            used_channel, "Chromium"
+        )
+        self.state.log(f"已启动独立 {browser_label} 窗口（与日常浏览器隔离，不抢键鼠）")
         self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
         return self._page
 
     async def open_login_page(self) -> dict:
         async with self._lock:
             self.state = UploadJobState(status="waiting_login", progress=0)
-            self.state.log("正在打开独立浏览器窗口，请登录网易云音乐账号...")
+            self.state.log("正在打开网易云专辑上传页面（首次使用请登录，登录态会自动保存）...")
             page = await self._ensure_browser()
             await page.goto(ADD_ALBUM_URL, wait_until="domcontentloaded", timeout=30000)
-            self.state.log("窗口已打开。完成登录后登录态会自动保存在本地，后续无需重复登录。")
+            self.state.log("页面已打开。若尚未登录，请在该窗口内完成登录；登录态会自动保存在本地。")
             return self.get_status()
 
     def get_status(self) -> dict:
@@ -92,18 +118,48 @@ class NcmUploaderManager:
             "error": self.state.error,
         }
 
-    async def _get_work_frame(self, page: Page) -> Frame:
-        # NetEase Music wiki pages usually live inside iframe#g_iframe
-        await asyncio.sleep(1.5)
-        for frame in page.frames:
-            if frame.name == "contentFrame" or "wiki/add-album" in (frame.url or ""):
-                return frame
-        iframe_el = await page.query_selector("iframe#g_iframe")
-        if iframe_el:
-            cf = await iframe_el.content_frame()
-            if cf:
-                return cf
-        return page.main_frame
+    async def _find_upload_form_frame(self, page: Page, wait_sec: float = 12.0) -> Tuple[Optional[Frame], str]:
+        """Wait for NetEase's SPA / iframe#g_iframe to finish rendering the add-album form."""
+        deadline = asyncio.get_event_loop().time() + wait_sec
+        last_diag = ""
+
+        while asyncio.get_event_loop().time() < deadline:
+            # Check all open pages in case user switched/opened a tab
+            candidate_pages = [page]
+            if self._context:
+                for p in self._context.pages:
+                    if not p.is_closed() and p not in candidate_pages:
+                        candidate_pages.append(p)
+
+            for p in candidate_pages:
+                frames_to_check: List[Frame] = list(p.frames)
+                try:
+                    iframe_el = await p.query_selector("iframe#g_iframe")
+                    if iframe_el:
+                        cf = await iframe_el.content_frame()
+                        if cf and cf not in frames_to_check:
+                            frames_to_check.insert(0, cf)
+                except Exception:
+                    pass
+
+                for fr in frames_to_check:
+                    try:
+                        # Direct DOM element check (most reliable, works regardless of text layout)
+                        if await fr.locator("#albumName, input[name='albumName'], #songs, #source").count() > 0:
+                            return fr, "ok"
+                        txt = await fr.evaluate("() => document.body ? document.body.innerText : ''")
+                        if txt:
+                            if ("专辑名" in txt and "发行公司" in txt) or ("专辑图片" in txt and "歌曲列表" in txt):
+                                return fr, "ok"
+                            if "wiki/add-album" in (fr.url or "") or fr.name == "contentFrame":
+                                snippet = txt.strip().replace("\n", " ")[:80]
+                                last_diag = f"url={fr.url}, text={snippet}"
+                    except Exception:
+                        continue
+
+            await asyncio.sleep(0.5)
+
+        return None, last_diag
 
     async def _fill_text_by_label(self, frame: Frame, label_text: str, value: str) -> bool:
         if not value:
@@ -262,16 +318,20 @@ class NcmUploaderManager:
             self.state.log("正在启动独立后台浏览器窗口（不占用鼠标键盘）...", 5)
             try:
                 page = await self._ensure_browser()
-                self.state.log(f"正在打开网易云新专辑页面: {ADD_ALBUM_URL}", 12)
-                await page.goto(ADD_ALBUM_URL, wait_until="domcontentloaded", timeout=30000)
-                frame = await self._get_work_frame(page)
+                # Check if the upload form is ALREADY open and ready on the current page
+                frame, diag = await self._find_upload_form_frame(page, wait_sec=2.0)
+                if frame is None:
+                    self.state.log(f"正在打开网易云新专辑页面: {ADD_ALBUM_URL}", 12)
+                    await page.goto(ADD_ALBUM_URL, wait_until="domcontentloaded", timeout=30000)
+                    self.state.log("等待网易云上传表单加载完成...", 15)
+                    frame, diag = await self._find_upload_form_frame(page, wait_sec=14.0)
 
-                # Check if redirected/prompted to login
-                page_text = await frame.evaluate("() => document.body ? document.body.innerText : ''")
-                if "新专辑" not in page_text and "专辑名" not in page_text:
+                if frame is None:
                     self.state.status = "waiting_login"
                     self.state.log(
-                        "检测到尚未登录网易云音乐，请在弹出的浏览器窗口中登录，登录完成后再点击一次“开始自动填表”。",
+                        "未检测到专辑上传表单（可能尚未登录网易云音乐，或页面尚未加载完毕）。"
+                        "请在弹出的浏览器窗口中确认已登录并看到「新专辑」表单，然后再点击一次“开始后台自动填表”。"
+                        + (f" [调试信息: {diag}]" if diag else ""),
                         15,
                     )
                     return
@@ -309,9 +369,9 @@ class NcmUploaderManager:
                     ok_lang = await self._select_dropdown_by_label(frame, "语种", payload.language)
                     self.state.log(f"语种: {payload.language} ({'OK' if ok_lang else '需人工核对'})", 58)
 
-                for g in payload.genres[:3]:
+                for g in payload.genres:
                     await self._select_dropdown_by_label(frame, "曲风", g)
-                self.state.log(f"曲风: {', '.join(payload.genres[:3])}", 62)
+                self.state.log(f"曲风: {', '.join(payload.genres)}", 62)
 
                 if payload.description:
                     await self._fill_text_by_label(frame, "专辑介绍", payload.description)

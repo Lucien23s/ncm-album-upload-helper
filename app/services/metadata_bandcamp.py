@@ -363,9 +363,15 @@ async def search_bandcamp(
         return results, f"Bandcamp 查询异常: {e}"
 
     if not results and all_diags:
+        diag_str = "; ".join(all_diags[:2])
+        if "Client Challenge" in diag_str:
+            return [], (
+                "Bandcamp 对当前网络节点返回了反爬校验页 (Client Challenge)，后端无法自动抓取；"
+                "如需 Bandcamp 资料请在浏览器中手动打开查看并复制链接到「资料来源」"
+            )
         return [], (
-            f"Bandcamp 检索失败（{'; '.join(all_diags[:2])}），"
-            "可点击上方「解析专辑直链」粘贴专辑网址直接抓，或在右上角「设置」中填写代理地址后重试"
+            f"Bandcamp 检索失败（{diag_str}），"
+            "可点击上方「解析专辑直链」粘贴专辑网址直接抓，或在右上角「设置」中检查代理地址后重试"
         )
     return results, None
 
