@@ -128,7 +128,7 @@ function renderAlbumGenrePicker() {
   const dd = $("albumGenreDropdown");
 
   if (!state.albumGenres.length) {
-    disp.innerHTML = `<span class="genre-placeholder">点击选择曲风（最多 3 个）...</span>`;
+    disp.innerHTML = `<span class="genre-placeholder">点击选择曲风（可多选）...</span>`;
   } else {
     disp.innerHTML = state.albumGenres
       .map(
@@ -149,8 +149,7 @@ function renderAlbumGenrePicker() {
 
   dd.innerHTML = NCM_GENRES.map((g) => {
     const sel = state.albumGenres.includes(g);
-    const dis = !sel && state.albumGenres.length >= 3;
-    return `<button type="button" class="genre-opt ${sel ? "selected" : ""} ${dis ? "disabled" : ""}" data-g="${escapeHtml(g)}">${escapeHtml(g)}</button>`;
+    return `<button type="button" class="genre-opt ${sel ? "selected" : ""}" data-g="${escapeHtml(g)}">${escapeHtml(g)}</button>`;
   }).join("");
 
   dd.querySelectorAll("button[data-g]").forEach((btn) => {
@@ -159,7 +158,7 @@ function renderAlbumGenrePicker() {
       const g = btn.dataset.g;
       if (state.albumGenres.includes(g)) {
         state.albumGenres = state.albumGenres.filter((x) => x !== g);
-      } else if (state.albumGenres.length < 3) {
+      } else {
         state.albumGenres.push(g);
       }
       renderAlbumGenrePicker();
@@ -329,7 +328,7 @@ function applyCandidate(idx, overrideDate = null) {
 
   $("fTitle").value = c.title || "";
   $("fType").value = c.release_type || "专辑";
-  $("fCompany").value = c.label || "";
+  $("fCompany").value = c.normalized_label || c.label || "";
   $("fDate").value = overrideDate || c.release_date || "";
 
   state.tracks = (c.tracks || []).map((t) => ({
@@ -739,7 +738,7 @@ function openTrackGenreModal(trackIndex) {
   if (!t) return;
   state.trackGenreTargetIdx = trackIndex;
   state.trackGenreTemp = t.genres ? [...t.genres] : [...state.albumGenres];
-  $("trackGenreModalTitle").textContent = `单曲曲风：${t.title || `第 ${trackIndex + 1} 首`}（最多 3 个）`;
+  $("trackGenreModalTitle").textContent = `单曲曲风：${t.title || `第 ${trackIndex + 1} 首`}（可多选）`;
   renderTrackGenreGrid();
   $("trackGenreModal").classList.remove("hidden");
 }
@@ -748,15 +747,14 @@ function renderTrackGenreGrid() {
   const grid = $("trackGenreGrid");
   grid.innerHTML = NCM_GENRES.map((g) => {
     const sel = state.trackGenreTemp.includes(g);
-    const dis = !sel && state.trackGenreTemp.length >= 3;
-    return `<button type="button" class="genre-opt ${sel ? "selected" : ""} ${dis ? "disabled" : ""}" data-g="${escapeHtml(g)}">${escapeHtml(g)}</button>`;
+    return `<button type="button" class="genre-opt ${sel ? "selected" : ""}" data-g="${escapeHtml(g)}">${escapeHtml(g)}</button>`;
   }).join("");
   grid.querySelectorAll("button[data-g]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const g = btn.dataset.g;
       if (state.trackGenreTemp.includes(g)) {
         state.trackGenreTemp = state.trackGenreTemp.filter((x) => x !== g);
-      } else if (state.trackGenreTemp.length < 3) {
+      } else {
         state.trackGenreTemp.push(g);
       }
       renderTrackGenreGrid();

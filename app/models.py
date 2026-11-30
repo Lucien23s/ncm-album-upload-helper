@@ -61,7 +61,8 @@ class PlatformRelease(BaseModel):
     title: str
     artists: List[str] = Field(default_factory=list)
     release_date: str = ""  # raw date YYYY / YYYY-MM / YYYY-MM-DD
-    label: str = ""  # 发行公司
+    label: str = ""  # 发行公司（平台原始值，用于候选表展示）
+    normalized_label: str = ""  # 规范化发行公司（如无厂牌统一为 No Label）
     release_type: str = "专辑"  # 专辑 / EP / 单曲 / 精选集 / 合集 / Demo
     raw_type: str = ""
     is_various_artists: bool = False

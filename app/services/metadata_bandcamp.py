@@ -174,8 +174,9 @@ def _safe_json(resp: httpx.Response) -> Optional[dict]:
 
 async def _find_bandcamp_album_urls(
     client: httpx.AsyncClient, q: str, max_results: int
-) -> List[str]:
+) -> Tuple[List[str], List[str]]:
     album_urls: List[str] = []
+    diag: List[str] = []
 
     # Primary: Bandcamp public elastic autocomplete API (POST)
     try:
@@ -203,9 +204,11 @@ async def _find_bandcamp_album_urls(
                 if "/album/" in href and href not in album_urls:
                     album_urls.append(href)
                 if len(album_urls) >= max_results:
-                    return album_urls
-    except Exception:
-        pass
+                    return album_urls, diag
+        else:
+            diag.append(f"elastic HTTP {r1.status_code} (非JSON)")
+    except Exception as e:
+        diag.append(f"elastic 异常: {type(e).__name__}")
 
     # Fallback: Bandcamp fuzzysearch autocomplete API (GET)
     try:
@@ -224,11 +227,13 @@ async def _find_bandcamp_album_urls(
                 if "/album/" in href and href not in album_urls:
                     album_urls.append(href)
                 if len(album_urls) >= max_results:
-                    return album_urls
-    except Exception:
-        pass
+                    return album_urls, diag
+        else:
+            diag.append(f"fuzzy HTTP {r2.status_code} (非JSON)")
+    except Exception as e:
+        diag.append(f"fuzzy 异常: {type(e).__name__}")
 
-    return album_urls
+    return album_urls, diag
 
 
 async def search_bandcamp(
@@ -241,6 +246,7 @@ async def search_bandcamp(
         queries.append(album.strip())
 
     results: List[PlatformRelease] = []
+    all_diags: List[str] = []
 
     try:
         async with httpx.AsyncClient(follow_redirects=True) as client:
@@ -248,7 +254,8 @@ async def search_bandcamp(
             for q in queries:
                 if not q:
                     continue
-                album_urls = await _find_bandcamp_album_urls(client, q, max_results)
+                album_urls, diag = await _find_bandcamp_album_urls(client, q, max_results)
+                all_diags.extend(diag)
                 if album_urls:
                     break
 
@@ -259,4 +266,6 @@ async def search_bandcamp(
     except Exception as e:
         return results, f"Bandcamp 查询异常: {e}"
 
+    if not results and all_diags:
+        return [], f"Bandcamp 检索失败（{'; '.join(all_diags[:2])}，请检查代理或网络）"
     return results, None

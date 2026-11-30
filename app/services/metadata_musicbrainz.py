@@ -22,6 +22,16 @@ async def _mb_get(
             return resp
         if attempt < max_retries:
             await asyncio.sleep(1.2 * (attempt + 1))
+
+    # If shared proxy IP hit MusicBrainz 503/429 rate limit, try direct connection once
+    if resp is not None and resp.status_code in (429, 503):
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, trust_env=False) as direct:
+                d_resp = await direct.get(url, params=params, headers=MB_HEADERS, timeout=12.0)
+                if d_resp.status_code == 200:
+                    return d_resp
+        except Exception:
+            pass
     return resp
 
 

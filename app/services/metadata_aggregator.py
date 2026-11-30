@@ -178,9 +178,9 @@ async def aggregate_metadata(
         if err:
             errors.append(err)
 
-    # Normalize label for no-label variants (Discogs "Not On Label (...)", MB "[no label]", RYM "n/a")
+    # Keep raw label for display in comparison table; store normalized label (e.g. "No Label") for form fill
     for c in candidates:
-        c.label = normalize_label(c.label)
+        c.normalized_label = normalize_label(c.label)
 
     # Sort candidates by platform priority, keeping Discogs first release at index 0
     candidates.sort(

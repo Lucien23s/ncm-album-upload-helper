@@ -32,7 +32,7 @@ async def _fetch_artist_detail_works(client: httpx.AsyncClient, artist_id: str) 
         return []
 
 
-async def search_ncm_artists(query: str, limit: int = 10) -> List[NcmArtistCandidate]:
+async def search_ncm_artists(query: str, limit: int = 30) -> List[NcmArtistCandidate]:
     q = (query or "").strip()
     if not q:
         return []
@@ -72,27 +72,59 @@ async def search_ncm_artists(query: str, limit: int = 10) -> List[NcmArtistCandi
             except Exception:
                 pass
 
-        # Search by keyword (try cloudsearch/pc then fallback to search/get)
+        # Search by keyword: fetch 2 pages (top 100) concurrently so exact matches
+        # that aren't in NCM's top-10 popularity ranking are still surfaced!
         try:
-            artists = []
-            for endpoint in (
-                "https://music.163.com/api/cloudsearch/pc",
-                "https://music.163.com/api/search/get",
-            ):
-                resp = await client.post(
-                    endpoint,
-                    data={"s": q, "type": "100", "offset": "0", "limit": str(limit)},
-                    headers=NCM_HEADERS,
-                    timeout=12.0,
-                )
-                if resp.status_code == 200:
-                    artists = (resp.json().get("result") or {}).get("artists") or []
-                    if artists:
-                        break
-            for art in artists[:limit]:
+            async def _fetch_page(offset: int) -> list:
+                for endpoint in (
+                    "https://music.163.com/api/cloudsearch/pc",
+                    "https://music.163.com/api/search/get",
+                ):
+                    try:
+                        resp = await client.post(
+                            endpoint,
+                            data={"s": q, "type": "100", "offset": str(offset), "limit": "50"},
+                            headers=NCM_HEADERS,
+                            timeout=12.0,
+                        )
+                        if resp.status_code == 200:
+                            arts = (resp.json().get("result") or {}).get("artists") or []
+                            if arts:
+                                return arts
+                    except Exception:
+                        continue
+                return []
+
+            pages = await asyncio.gather(_fetch_page(0), _fetch_page(50))
+            raw_artists = []
+            seen_ids = set()
+            for page_list in pages:
+                for art in page_list:
+                    aid = str(art.get("id") or "")
+                    if not aid or aid in seen_ids:
+                        continue
+                    seen_ids.add(aid)
+                    raw_artists.append(art)
+
+            q_lower = q.lower()
+
+            def _rank_key(item_with_idx):
+                orig_idx, art = item_with_idx
+                name = (art.get("name") or "").strip().lower()
+                aliases = [str(a).strip().lower() for a in (art.get("alias") or [])]
+                albums = int(art.get("albumSize") or 0)
+                if name == q_lower:
+                    return (0, -albums, orig_idx)
+                if q_lower in aliases:
+                    return (1, -albums, orig_idx)
+                if name.startswith(q_lower):
+                    return (2, orig_idx, -albums)
+                return (3, orig_idx, -albums)
+
+            ranked = [art for _, art in sorted(enumerate(raw_artists), key=_rank_key)]
+
+            for art in ranked[:limit]:
                 aid = str(art.get("id") or "")
-                if not aid:
-                    continue
                 candidates.append(
                     NcmArtistCandidate(
                         id=aid,
@@ -106,13 +138,13 @@ async def search_ncm_artists(query: str, limit: int = 10) -> List[NcmArtistCandi
                     )
                 )
 
-            # Enrich top 6 candidates with sample works concurrently
+            # Enrich top 8 candidates with sample works concurrently
             if candidates:
                 top_tasks = [
-                    _fetch_artist_detail_works(client, c.id) for c in candidates[:6]
+                    _fetch_artist_detail_works(client, c.id) for c in candidates[:8]
                 ]
                 works_list = await asyncio.gather(*top_tasks, return_exceptions=True)
-                for c, w in zip(candidates[:6], works_list):
+                for c, w in zip(candidates[:8], works_list):
                     if isinstance(w, list):
                         c.sample_works = w
         except Exception:
