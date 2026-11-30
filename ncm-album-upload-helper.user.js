@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.0
+// @version      2.0.1
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/MusicBrainz/Spotify) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -10,21 +10,15 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @connect      api.discogs.com
-// @connect      i.discogs.com
-// @connect      img.discogs.com
+// @grant        unsafeWindow
+// @connect      discogs.com
 // @connect      bandcamp.com
-// @connect      *.bandcamp.com
 // @connect      bcbits.com
-// @connect      *.bcbits.com
 // @connect      musicbrainz.org
 // @connect      coverartarchive.org
 // @connect      archive.org
-// @connect      *.archive.org
-// @connect      accounts.spotify.com
-// @connect      api.spotify.com
-// @connect      open.spotify.com
-// @connect      i.scdn.co
+// @connect      spotify.com
+// @connect      scdn.co
 // @connect      music.163.com
 // @updateURL    https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js
 // @downloadURL  https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js
@@ -232,7 +226,7 @@
         headers: opts.headers || {},
         data: opts.data,
         responseType: opts.responseType || "text",
-        anonymous: opts.anonymous !== undefined ? opts.anonymous : true,
+        anonymous: opts.anonymous !== undefined ? opts.anonymous : false,
         timeout: opts.timeout || 18000,
         onload(resp) {
           resolve({
@@ -334,7 +328,18 @@
       };
     }
 
-    const notes = [`年份 ${y} 取自 ${base.platform} (${base.release_date})`];
+    // Rule: if primary release already has a month (YYYY-MM), do NOT query other platforms — just default day to 01
+    if (mo && !d) {
+      return {
+        final_date: `${y}-${mo}-01`,
+        base_source: base.platform,
+        base_raw_date: base.release_date,
+        note: `首版 ${base.platform} (${base.release_date}) 已含年份与月份，缺省日按 01 补全`,
+      };
+    }
+
+    // Only when primary release has ONLY a year (YYYY), try completing month/day from same-year platforms
+    const notes = [`首版年份 ${y} 取自 ${base.platform} (${base.release_date})`];
     for (const plat of DATE_FILL_PRIORITY) {
       if (plat === base.platform) continue;
       for (const cand of allCandidates) {
@@ -350,13 +355,9 @@
             notes.push(`月份补全自 ${plat} (${cand.release_date})`);
           }
           break;
-        } else if (mo && !d && cmo === mo && cd) {
-          d = cd;
-          notes.push(`日期补全自 ${plat} (${cand.release_date})`);
-          break;
         }
       }
-      if (mo && d) break;
+      if (mo) break;
     }
 
     const defaulted = [];
@@ -369,7 +370,7 @@
       defaulted.push("日");
     }
     if (defaulted.length) {
-      notes.push(`同年份全平台无${defaulted.join("/")}，默认补 01`);
+      notes.push(`同年份未获取到${defaulted.join("/")}，默认补 01`);
     }
 
     return {
@@ -614,10 +615,10 @@
 
   // --- 4.2 Bandcamp (runs natively through Edge via GM_xmlhttpRequest!) ---
   const BC_SEARCH_VARIANTS = [
+    { host: "bandcamp.com", contentType: "application/json" },
     { host: "daily.bandcamp.com", contentType: "application/json" },
     { host: "bandcamp.bandcamp.com", contentType: "application/json" },
     { host: "daily.bandcamp.com", contentType: "text/plain;charset=UTF-8" },
-    { host: "bandcamp.com", contentType: "application/json" },
   ];
   let bcWorkingVariantIdx = null;
 
@@ -783,8 +784,18 @@
   }
 
   async function searchBandcamp(album, artist, maxResults = 2) {
-    const queries = [`${artist} ${album}`.trim()];
-    if (artist && album) queries.push(album.trim());
+    const queries = [];
+    const addQ = (s) => {
+      const clean = String(s || "").trim();
+      if (clean && !queries.includes(clean)) queries.push(clean);
+    };
+    addQ(`${artist} ${album}`);
+    if (artist && album) addQ(album);
+    const shortAlb = String(album || "").split(/\s+[-–—]\s+|\s*\(/)[0].trim();
+    if (shortAlb && shortAlb.length >= 3 && shortAlb !== album.trim()) {
+      addQ(artist ? `${artist} ${shortAlb}` : shortAlb);
+      addQ(shortAlb);
+    }
 
     const results = [];
     const diags = [];
@@ -799,6 +810,7 @@
 
     try {
       const albumUrls = [];
+      const trackUrls = [];
       for (const q of queries) {
         if (!q) continue;
         const body = JSON.stringify({
@@ -807,7 +819,6 @@
           full_page: false,
           fan_id: null,
         });
-        let gotValidJson = false;
         for (const idx of indices) {
           const { host, contentType } = BC_SEARCH_VARIANTS[idx];
           try {
@@ -815,25 +826,28 @@
               `https://${host}/api/bcsearch_public_api/1/autocomplete_elastic`,
               {
                 method: "POST",
-                headers: { "Content-Type": contentType },
+                headers: {
+                  "Content-Type": contentType,
+                  Accept: "application/json, text/plain, */*",
+                },
                 data: body,
                 timeout: 12000,
               }
             );
             const data = safeJsonParse(resp.text);
-            if (data) {
-              gotValidJson = true;
+            if (data && data.__api_special__ !== "exception") {
               bcWorkingVariantIdx = idx;
               const items = ((data.auto || {}).results) || data.results || [];
               for (const item of items) {
-                if (item.type !== "a") continue;
                 let rawU = item.item_url_path || item.url || "";
                 if (rawU.startsWith("/") && item.item_url_root) {
                   rawU = item.item_url_root.replace(/\/$/, "") + rawU;
                 }
                 const href = cleanBandcampUrl(rawU);
-                if (href.includes("/album/") && !albumUrls.includes(href)) {
+                if (item.type === "a" && href.includes("/album/") && !albumUrls.includes(href)) {
                   albumUrls.push(href);
+                } else if (item.type === "t" && href.includes("/track/") && !trackUrls.includes(href)) {
+                  trackUrls.push(href);
                 }
                 if (albumUrls.length >= maxResults) break;
               }
@@ -846,17 +860,21 @@
             diags.push(`${host}: ${e.message}`);
           }
         }
-        if (albumUrls.length || gotValidJson) break;
+        if (albumUrls.length) break;
       }
 
-      for (const u of albumUrls.slice(0, maxResults)) {
+      const targetUrls = albumUrls.length ? albumUrls : trackUrls;
+      for (const u of targetUrls.slice(0, maxResults)) {
         const [parsed, err] = await parseBandcampAlbumPage(u);
         if (parsed) results.push(parsed);
         else if (err) diags.push(err);
       }
 
       if (!results.length && diags.length) {
-        return [[], `Bandcamp 提示：${diags.slice(0, 2).join("; ")}`];
+        return [
+          [],
+          `Bandcamp 提示：${diags.slice(0, 2).join("; ")}（可点右上角「去 Bandcamp 核对」在浏览器打开一次后重试，或直接粘贴专辑网址解析）`,
+        ];
       }
       return [results, null];
     } catch (e) {
@@ -1287,6 +1305,7 @@
     try {
       const resp = await gmRequest(fullUrl, {
         method: opts.method || "GET",
+        anonymous: true,
         headers: {
           Referer: "https://music.163.com/",
           Cookie: "appver=2.0.2",
@@ -2154,6 +2173,13 @@
     return true;
   }
 
+  function getPageWindow() {
+    try {
+      if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
+    } catch (_) {}
+    return window;
+  }
+
   function findFormFieldByLabel(labelText, fallbackIds = [], rootScope = document) {
     if (rootScope === document) {
       for (const fid of fallbackIds) {
@@ -2166,21 +2192,39 @@
         if (el) return el;
       }
     }
-    const labels = Array.from(rootScope.querySelectorAll("label"));
+
+    const norm = (el) => (el.innerText || el.textContent || "").replace(/[*：:\s]/g, "");
+    const labelCandidates = Array.from(
+      rootScope.querySelectorAll("label, .ant-form-item-label, [class*='label'], [class*='Label']")
+    );
     const lbl =
-      labels.find((l) => (l.innerText || l.textContent || "").replace(/[*：:\s]/g, "") === labelText) ||
-      labels.find((l) => (l.innerText || "").includes(labelText));
+      labelCandidates.find((l) => norm(l) === labelText) ||
+      labelCandidates.find((l) => norm(l).includes(labelText));
     if (lbl) {
-      const forId = lbl.getAttribute("for");
+      const innerLabel = lbl.tagName === "LABEL" ? lbl : lbl.querySelector("label");
+      const forId = innerLabel && innerLabel.getAttribute("for");
       if (forId) {
         const el = document.getElementById(forId);
         if (el && (rootScope === document || rootScope.contains(el))) return el;
       }
-      const fi = lbl.closest(".ant-form-item, .ant-row, [class*='form-item']");
+      const fi = lbl.closest(".ant-form-item, .ant-row, [class*='form-item'], [class*='formItem']");
       if (fi) {
-        return fi.querySelector(".ant-select, input:not([type='hidden']):not([type='file']), textarea");
+        const ctrl = fi.querySelector(".ant-select, input:not([type='hidden']):not([type='file']), textarea");
+        if (ctrl) return ctrl;
       }
     }
+
+    // XPath fallback (mirrors verified Playwright ancestor/following field lookup)
+    try {
+      const xpaths = [
+        `.//*[contains(normalize-space(.), '${labelText}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select') or self::input[not(@type='hidden') and not(@type='file')] or self::textarea]`,
+        `.//*[normalize-space(text())='${labelText}' or normalize-space(text())='* ${labelText}']/following::*[self::input[not(@type='hidden') and not(@type='file')] or self::textarea][1]`,
+      ];
+      for (const xp of xpaths) {
+        const res = document.evaluate(xp, rootScope, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+        if (res && res.singleNodeValue) return res.singleNodeValue;
+      }
+    } catch (_) {}
     return null;
   }
 
@@ -2201,13 +2245,25 @@
     document.body.click();
   }
 
-  function toLocalFrameFile(f) {
+  function toPageFile(f) {
     if (!f) return null;
-    if (f instanceof File) return f;
-    return new File([f], f.name || "audio.flac", {
+    const pw = getPageWindow();
+    const FileCtor = (pw && pw.File) || File;
+    if (f instanceof FileCtor) return f;
+    return new FileCtor([f], f.name || "audio.flac", {
       type: f.type || "",
       lastModified: f.lastModified || Date.now(),
     });
+  }
+
+  function toLocalFrameFile(f) {
+    return toPageFile(f);
+  }
+
+  function normalizeCompleteDateStr(raw) {
+    const [y, mo, d] = parseDateParts(raw);
+    if (!y) return String(raw || "").trim();
+    return `${y}-${mo || "01"}-${d || "01"}`;
   }
 
   async function fillNcmTextField(labelText, value, fallbackIds = [], rootScope = document) {
@@ -2225,8 +2281,9 @@
     return true;
   }
 
-  async function fillNcmDateField(dateStr) {
-    if (!dateStr) return true;
+  async function fillNcmDateField(rawDateStr) {
+    if (!rawDateStr) return true;
+    const dateStr = normalizeCompleteDateStr(rawDateStr);
     const target = findFormFieldByLabel("发行时间", ["publishTime"]);
     const inp = target && target.tagName === "INPUT" ? target : target?.querySelector("input");
     if (!inp) return false;
@@ -2465,17 +2522,84 @@
     return true;
   }
 
+  function injectFileToInput(fileInput, file) {
+    const pw = getPageWindow();
+    const DtCtor = (pw && pw.DataTransfer) || DataTransfer;
+    const EvCtor = (pw && pw.Event) || Event;
+    try { fileInput.value = ""; } catch (_) {}
+    const dt = new DtCtor();
+    dt.items.add(toPageFile(file));
+    fileInput.files = dt.files;
+    fileInput.dispatchEvent(new EvCtor("change", { bubbles: true }));
+  }
+
+  async function injectAudioViaBatchButton(batchBtn, file) {
+    const pw = getPageWindow();
+    const DtCtor = (pw && pw.DataTransfer) || DataTransfer;
+    const EvCtor = (pw && pw.Event) || Event;
+    const protos = [];
+    if (pw && pw.HTMLInputElement && pw.HTMLInputElement.prototype) {
+      protos.push(pw.HTMLInputElement.prototype);
+    }
+    if (HTMLInputElement.prototype && !protos.includes(HTMLInputElement.prototype)) {
+      protos.push(HTMLInputElement.prototype);
+    }
+    const origClicks = protos.map((p) => p.click);
+    let intercepted = false;
+
+    const hookedClick = function (...args) {
+      if (!intercepted && this && this.tagName === "INPUT" && this.type === "file") {
+        intercepted = true;
+        const targetInp = this;
+        try { targetInp.value = ""; } catch (_) {}
+        const dt = new DtCtor();
+        dt.items.add(toPageFile(file));
+        targetInp.files = dt.files;
+        setTimeout(() => {
+          targetInp.dispatchEvent(new EvCtor("change", { bubbles: true }));
+        }, 0);
+        return; // Block native OS file picker dialog
+      }
+      const idx = protos.findIndex((p) => p.isPrototypeOf(this));
+      const orig = idx >= 0 ? origClicks[idx] : origClicks[0];
+      return orig.apply(this, args);
+    };
+
+    try {
+      protos.forEach((p) => { p.click = hookedClick; });
+      batchBtn.scrollIntoView({ block: "center" });
+      await sleep(80);
+      batchBtn.click();
+      const deadline = Date.now() + 900;
+      while (!intercepted && Date.now() < deadline) {
+        await sleep(50);
+      }
+    } finally {
+      protos.forEach((p, i) => { p.click = origClicks[i]; });
+    }
+    return intercepted;
+  }
+
   async function uploadDiscTracksNative(discIdx, tracks, logFn) {
-    const getDiscBlocks = () => Array.from(document.querySelectorAll('#songs [class*="disc___"]'));
+    const getBatchUploadBtns = () =>
+      Array.from(document.querySelectorAll("button, span, a")).filter((el) => {
+        if (!isElVisible(el)) return false;
+        if (!/^\s*批量上传歌曲\s*$/.test((el.innerText || "").trim())) return false;
+        if (el.tagName === "SPAN" && el.closest("button")) return false;
+        return true;
+      });
     const findAddDiscBtn = () =>
-      Array.from(document.querySelectorAll("button, span, a")).find(
-        (el) => isElVisible(el) && /^\s*添加光盘\s*$/.test((el.innerText || "").trim())
-      );
+      Array.from(document.querySelectorAll("button, span, a")).find((el) => {
+        if (!isElVisible(el)) return false;
+        if (!/^\s*添加光盘\s*$/.test((el.innerText || "").trim())) return false;
+        if (el.tagName === "SPAN" && el.closest("button")) return false;
+        return true;
+      });
 
     // Ensure enough discs exist (including Disc 01 on a fresh page!)
     for (let tries = 0; tries < discIdx + 2; tries++) {
-      const blocks = getDiscBlocks();
-      if (blocks.length >= discIdx) break;
+      const curBtns = getBatchUploadBtns();
+      if (curBtns.length >= discIdx) break;
       const addBtn = findAddDiscBtn();
       if (!addBtn) {
         logFn(`  [提示] 未找到「添加光盘」按钮，跳过 Disc ${discIdx}`);
@@ -2483,37 +2607,56 @@
       }
       addBtn.scrollIntoView({ block: "center" });
       addBtn.click();
-      logFn(`  已点击「添加光盘」创建 Disc ${String(blocks.length + 1).padStart(2, "0")}`);
-      await sleep(850);
+      logFn(`  已点击「添加光盘」创建 Disc ${String(curBtns.length + 1).padStart(2, "0")}`);
+      await sleep(950);
     }
 
-    const blocks = getDiscBlocks();
-    const discBlock = blocks[discIdx - 1];
-    if (!discBlock) {
-      logFn(`  [提示] 未找到 Disc ${discIdx} 容器`);
+    const batchBtns = getBatchUploadBtns();
+    const batchBtn = batchBtns[discIdx - 1];
+    if (!batchBtn) {
+      logFn(`  [提示] 点击「添加光盘」后仍未找到 Disc ${String(discIdx).padStart(2, "0")} 的「批量上传歌曲」按钮`);
       return;
     }
 
-    const fileInput = discBlock.querySelector('input[type="file"]');
-    if (!fileInput) {
-      logFn(`  [提示] Disc ${discIdx} 未找到音频上传控件`);
-      return;
-    }
+    // Try finding a direct <input type="file"> linked to this disc first
+    const findDirectAudioInput = () => {
+      const near =
+        batchBtn.closest(".ant-upload, [class*='upload'], [class*='disc']")?.querySelector('input[type="file"]') ||
+        batchBtn.parentElement?.querySelector('input[type="file"]');
+      if (near) return near;
+      const songInputs = Array.from(document.querySelectorAll('#songs input[type="file"]'));
+      if (songInputs[discIdx - 1]) return songInputs[discIdx - 1];
+      const nonImgInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((inp) => {
+        const acc = String(inp.getAttribute("accept") || "").toLowerCase();
+        return !acc.includes(".jpg") && !acc.includes(".png") && !acc.includes("image");
+      });
+      return nonImgInputs[discIdx - 1] || null;
+    };
 
+    const directInput = findDirectAudioInput();
     const uploadedTracks = [];
+
     for (const t of tracks) {
       if (!t._file) {
         logFn(`  [跳过] Disc ${String(discIdx).padStart(2, "0")} #${t.track_number} ${t.title}（未绑定本地音频）`);
         continue;
       }
-      try { fileInput.value = ""; } catch (_) {}
-      const dt = new DataTransfer();
-      dt.items.add(toLocalFrameFile(t._file));
-      fileInput.files = dt.files;
-      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
-      uploadedTracks.push(t);
-      logFn(`  已注入音频: Disc ${String(discIdx).padStart(2, "0")} #${String(t.track_number).padStart(2, "0")} ${t.title}`);
-      await sleep(1100);
+      if (directInput && directInput.isConnected) {
+        injectFileToInput(directInput, t._file);
+        uploadedTracks.push(t);
+        logFn(`  已注入音频: Disc ${String(discIdx).padStart(2, "0")} #${String(t.track_number).padStart(2, "0")} ${t.title}`);
+        await sleep(1150);
+      } else {
+        const ok = await injectAudioViaBatchButton(batchBtn, t._file);
+        if (ok) {
+          uploadedTracks.push(t);
+          logFn(`  已注入音频: Disc ${String(discIdx).padStart(2, "0")} #${String(t.track_number).padStart(2, "0")} ${t.title}`);
+          await sleep(1200);
+        } else {
+          logFn(`  [提示] Disc ${String(discIdx).padStart(2, "0")} #${t.track_number} 未捕获到上传控件，跳过（请手动批量上传）`);
+          break;
+        }
+      }
     }
 
     if (uploadedTracks.length) {
@@ -2675,8 +2818,8 @@
     const okTitle = await fillNcmTextField("专辑名", payload.title, ["albumName"]);
     log(`专辑名: ${payload.title} (${okTitle ? "OK" : "需人工核对"})`, 12);
 
-    if (payload.subtitle) await fillNcmTextField("副标题", payload.subtitle);
-    if (payload.translated_title) await fillNcmTextField("翻译名", payload.translated_title);
+    if (payload.subtitle) await fillNcmTextField("副标题", payload.subtitle, ["subTitle", "subtitle"]);
+    if (payload.translated_title) await fillNcmTextField("翻译名", payload.translated_title, ["transName", "translatedName"]);
 
     const okType = await selectNcmDropdown("类型", payload.album_type, ["type", "albumType", "subType"], log);
     log(`专辑类型: ${payload.album_type} (${okType ? "OK" : "需人工核对"})`, 20);
@@ -2689,13 +2832,14 @@
     );
 
     if (payload.company) {
-      const okCo = await fillNcmTextField("发行公司", payload.company);
+      const okCo = await fillNcmTextField("发行公司", payload.company, ["company", "publishCompany", "recordCompany"]);
       log(`发行公司: ${payload.company} (${okCo ? "OK" : "需人工核对"})`, 36);
     }
 
     if (payload.release_date) {
-      const okDt = await fillNcmDateField(payload.release_date);
-      log(`发行时间: ${payload.release_date} (${okDt ? "OK" : "需人工核对"})`, 44);
+      const normalizedDate = normalizeCompleteDateStr(payload.release_date);
+      const okDt = await fillNcmDateField(normalizedDate);
+      log(`发行时间: ${normalizedDate} (${okDt ? "OK" : "需人工核对"})`, 44);
     }
 
     if (payload.language) {
@@ -2710,7 +2854,7 @@
     log(`曲风: ${(payload.genres || []).join(", ")}`, 58);
 
     if (payload.description) {
-      await fillNcmTextField("专辑介绍", payload.description);
+      await fillNcmTextField("专辑介绍", payload.description, ["description", "albumDesc", "briefDesc"]);
     }
 
     // 2. Cover upload + auto-confirm crop modal
@@ -2747,7 +2891,7 @@
       log(`资料来源已填入 (${okSrc ? "OK" : "需人工核对"})`, 95);
     }
     if (payload.remark) {
-      await fillNcmTextField("补充备注", payload.remark);
+      await fillNcmTextField("补充备注", payload.remark, ["remark", "comment", "note"]);
     }
 
     const okAgree = await checkAgreementCheckboxNative();
@@ -3629,7 +3773,13 @@
       autoResize($("fTitle"));
       $("fType").value = c.release_type || "专辑";
       $("fCompany").value = c.normalized_label || c.label || "";
-      $("fDate").value = overrideDate || c.release_date || "";
+      const dr = resolveReleaseDate(c, state.candidates);
+      const finalDate = overrideDate || dr.final_date || "";
+      $("fDate").value = finalDate;
+      if (dr && dr.note) {
+        $("dateResolutionBanner").innerHTML = `<strong>📅 发行日期推算结果：</strong>${escapeHtml(finalDate || "未知")} &nbsp;—&nbsp; ${escapeHtml(dr.note)}`;
+        $("dateResolutionBanner").classList.remove("hidden");
+      }
 
       state.tracks = (c.tracks || []).map((t) => ({
         ...t,

@@ -35,7 +35,7 @@
 - **① 多平台首版查资料 + 通用直链解析**
   - 并发检索 **Discogs（首版优先）**、**Bandcamp**、**MusicBrainz**、**Spotify**，并提供一键跳转到 Bandcamp / RateYourMusic 人工核对入口。
   - 支持直接粘贴 Discogs (`/release` & `/master`)、Bandcamp (`/album` & `/track`)、MusicBrainz (`/release` & `/release-group`)、Spotify (`/album`) 链接解析补充。
-  - **智能发行日期推算**：锁定首版年份，优先从同年份的 `Bandcamp > Spotify > MusicBrainz` 补全缺失月/日（自动忽略不同年份再版），剩余缺失项默认补 `01`。
+  - **智能发行日期推算**：锁定首版年份，当首版已包含月份时直接采用（缺日补 `01`）；仅当首版只有年份时，才从同年份的 `Bandcamp > Spotify > MusicBrainz` 补全月/日（忽略不同年份再版），仍缺失项默认补 `01`。
   - **资料来源自动优选**：按 `Discogs > Bandcamp > Spotify > 其他` 优选排序；无厂牌自动规范化为 `No Label`（并提供一键设为 `No Label`）。
 - **② 本地音频文件夹直选、无损校验与曲目规范化**
   - 纯浏览器端直接调用系统文件夹选择器，**内置纯 JS FLAC / WAV 二进制头解析器**（自动读取时长、曲目/艺人标签、分碟号与内嵌封面）及无损格式（`.flac` / `.wav`）校验。
