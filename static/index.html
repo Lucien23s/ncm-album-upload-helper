@@ -24,7 +24,10 @@
     <section class="card">
       <div class="card-header">
         <h2>① 多平台查资料 & 候选对比</h2>
-        <a id="rymLink" class="btn btn-ghost hidden" target="_blank" rel="noopener">🔗 去 RateYourMusic 核对分类</a>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <a id="bcSearchLink" class="btn btn-ghost hidden" target="_blank" rel="noopener">🔗 去 Bandcamp 核对</a>
+          <a id="rymLink" class="btn btn-ghost hidden" target="_blank" rel="noopener">🔗 去 RateYourMusic 核对分类</a>
+        </div>
       </div>
 
       <div class="search-bar">
@@ -335,8 +338,8 @@
             <input id="sSpotifySecret" type="password" placeholder="可选" />
           </div>
           <div class="field" style="grid-column: 1 / -1;">
-            <label>自定义代理地址（可选，留空默认跟随系统代理；若 Bandcamp 连不上可填如 http://127.0.0.1:7890）</label>
-            <input id="sProxyUrl" type="text" placeholder="例如 http://127.0.0.1:7890 或 http://127.0.0.1:7897（留空跟随系统代理）" />
+            <label>自定义代理地址（可选，留空默认跟随系统代理；支持填完整地址如 http://127.0.0.1:7890 或直接填端口号如 7890）</label>
+            <input id="sProxyUrl" type="text" placeholder="例如 http://127.0.0.1:7890 或 7890（留空跟随系统代理）" />
           </div>
         </div>
         <div style="margin-top: 14px; text-align: right;">

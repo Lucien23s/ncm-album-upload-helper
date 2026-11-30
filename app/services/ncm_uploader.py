@@ -166,6 +166,7 @@ class NcmUploaderManager:
             return True
         direct_id_map = {
             "专辑名": ["#albumName", "input[name='albumName']"],
+            "发行时间": ["#publishTime", "input[id='publishTime']"],
             "资料来源": ["#source", "textarea#source", "textarea[placeholder*='多个内容']"],
         }
         selectors = list(direct_id_map.get(label_text, [])) + [
@@ -180,6 +181,9 @@ class NcmUploaderManager:
                 if await loc.count() > 0 and await loc.is_visible():
                     await loc.click(timeout=3000)
                     await loc.fill(value, timeout=3000)
+                    if label_text == "发行时间":
+                        await loc.press("Enter")
+                        await asyncio.sleep(0.3)
                     return True
             except Exception:
                 continue
@@ -188,14 +192,27 @@ class NcmUploaderManager:
     async def _select_dropdown_by_label(self, frame: Frame, label_text: str, option_text: str) -> bool:
         if not option_text:
             return True
+        direct_select_map = {
+            "语种": "#language",
+            "曲风": "#songTags",
+        }
         try:
-            trigger = frame.locator(
-                f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select-selector') or @role='combobox']"
-            ).first
+            trigger = None
+            direct_id = direct_select_map.get(label_text)
+            if direct_id:
+                cand = frame.locator(
+                    f"xpath=//*[@id='{direct_id.lstrip('#')}']/ancestor::div[contains(@class,'ant-select')][1]//div[contains(@class,'ant-select-selector')]"
+                ).first
+                if await cand.count() > 0:
+                    trigger = cand
+            if trigger is None:
+                trigger = frame.locator(
+                    f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select-selector') or @role='combobox']"
+                ).first
             if await trigger.count() == 0:
                 return False
             await trigger.click(timeout=4000)
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.45)
             opt = frame.locator(
                 f"xpath=//*[contains(@class,'ant-select-item-option') and normalize-space(.)='{option_text}']"
             ).first
@@ -205,6 +222,7 @@ class NcmUploaderManager:
                 ).first
             if await opt.count() > 0:
                 await opt.click(timeout=4000)
+                await asyncio.sleep(0.25)
                 return True
         except Exception:
             pass
@@ -247,9 +265,80 @@ class NcmUploaderManager:
         except Exception:
             return False
 
+    async def _confirm_cover_crop_modal(self, frame: Frame, timeout_sec: float = 12.0) -> bool:
+        """Wait for NetEase's '编辑专辑照片' cropper modal to finish loading image, then click 确定."""
+        js_try_confirm = """
+        () => {
+            const modals = Array.from(document.querySelectorAll('.ant-modal'));
+            const visibleModal = modals.find((m) => {
+                const style = window.getComputedStyle(m);
+                const rect = m.getBoundingClientRect();
+                return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+            });
+            if (!visibleModal) return 'no_modal';
+            const cropper = visibleModal.querySelector('.cropper-container');
+            const cropImg = visibleModal.querySelector('.cropper-canvas img, .cropper-view-box img, img');
+            if (cropper && (!cropImg || !cropImg.complete || !cropImg.naturalWidth)) {
+                return 'loading_img';
+            }
+            let btn = visibleModal.querySelector('.ant-modal-footer .ant-btn-primary, .ant-btn-primary');
+            if (!btn) {
+                const btns = Array.from(visibleModal.querySelectorAll('button'));
+                btn = btns.find((b) => /^\\s*确\\s*定\\s*$/.test((b.innerText || '').trim()));
+            }
+            if (!btn || btn.disabled) return 'no_btn';
+            btn.click();
+            return 'clicked';
+        }
+        """
+        js_modal_closed = """
+        () => {
+            const modals = Array.from(document.querySelectorAll('.ant-modal'));
+            return !modals.some((m) => {
+                const style = window.getComputedStyle(m);
+                const rect = m.getBoundingClientRect();
+                return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+            });
+        }
+        """
+        deadline = asyncio.get_event_loop().time() + timeout_sec
+        targets = [frame]
+        if frame.page and frame.page.main_frame not in targets:
+            targets.append(frame.page.main_frame)
+
+        clicked_target = None
+        while asyncio.get_event_loop().time() < deadline:
+            for tgt in targets:
+                try:
+                    res = await tgt.evaluate(js_try_confirm)
+                    if res == "clicked":
+                        clicked_target = tgt
+                        break
+                except Exception:
+                    continue
+            if clicked_target:
+                break
+            await asyncio.sleep(0.35)
+
+        if not clicked_target:
+            return False
+
+        # Wait briefly for crop modal to close & cover upload to complete
+        close_deadline = asyncio.get_event_loop().time() + 6.0
+        while asyncio.get_event_loop().time() < close_deadline:
+            try:
+                if await clicked_target.evaluate(js_modal_closed):
+                    break
+            except Exception:
+                break
+            await asyncio.sleep(0.3)
+        await asyncio.sleep(0.6)
+        return True
+
     async def _upload_cover(self, frame: Frame, cover_path: Optional[str]) -> bool:
         if not cover_path or not Path(cover_path).exists():
             return False
+        uploaded = False
         try:
             for sel in (
                 "[class*='imgContainer___'] input[type='file'][accept*='.jpg']",
@@ -260,20 +349,31 @@ class NcmUploaderManager:
                 file_inp = frame.locator(sel).first
                 if await file_inp.count() > 0:
                     await file_inp.set_input_files(cover_path)
-                    await asyncio.sleep(1.0)
-                    return True
-            # Fallback via file chooser on "添加图片" button
-            btn = frame.get_by_text("添加图片").first
-            if await btn.count() > 0:
-                async with frame.page.expect_file_chooser(timeout=5000) as fc_info:
-                    await btn.click()
-                fc = await fc_info.value
-                await fc.set_files(cover_path)
-                await asyncio.sleep(1.0)
-                return True
+                    uploaded = True
+                    break
+            if not uploaded:
+                # Fallback via file chooser on "添加图片" button
+                btn = frame.get_by_text("添加图片").first
+                if await btn.count() > 0:
+                    async with frame.page.expect_file_chooser(timeout=5000) as fc_info:
+                        await btn.click()
+                    fc = await fc_info.value
+                    await fc.set_files(cover_path)
+                    uploaded = True
         except Exception:
-            pass
-        return False
+            return False
+
+        if not uploaded:
+            return False
+
+        # Automatically click "确定" in the '编辑专辑照片' 1:1 crop modal
+        await asyncio.sleep(0.6)
+        confirmed = await self._confirm_cover_crop_modal(frame)
+        if confirmed:
+            self.state.log("已自动确认「编辑专辑照片」1:1 裁剪弹窗")
+        else:
+            self.state.log("封面已注入（未检测到裁剪弹窗或需手动点一下确定）")
+        return True
 
     async def _upload_disc_tracks(
         self, frame: Frame, disc_idx: int, tracks: List[TrackMeta]
@@ -371,6 +471,10 @@ class NcmUploaderManager:
 
                 for g in payload.genres:
                     await self._select_dropdown_by_label(frame, "曲风", g)
+                try:
+                    await frame.page.keyboard.press("Escape")
+                except Exception:
+                    pass
                 self.state.log(f"曲风: {', '.join(payload.genres)}", 62)
 
                 if payload.description:

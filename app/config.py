@@ -27,9 +27,20 @@ CONFIG_FILE = DATA_DIR / "config.json"
 ARTIST_CACHE_FILE = DATA_DIR / "artist_cache.json"
 
 
+def normalize_proxy_url(proxy_url: str) -> str:
+    clean = (proxy_url or "").strip()
+    if not clean:
+        return ""
+    if clean.isdigit():
+        return f"http://127.0.0.1:{clean}"
+    if "://" not in clean:
+        return f"http://{clean}"
+    return clean
+
+
 def build_http_client(proxy_url: str = "", **kwargs) -> httpx.AsyncClient:
     kwargs.setdefault("follow_redirects", True)
-    clean_proxy = (proxy_url or "").strip()
+    clean_proxy = normalize_proxy_url(proxy_url)
     if clean_proxy:
         sig = inspect.signature(httpx.AsyncClient.__init__).parameters
         if "proxy" in sig:

@@ -308,6 +308,10 @@ async function doSearch() {
     rym.href = data.rym_search_url;
     rym.classList.remove("hidden");
 
+    const bcLink = $("bcSearchLink");
+    bcLink.href = `https://bandcamp.com/search?q=${encodeURIComponent(data.query || `${artist} ${album}`.trim())}&item_type=a`;
+    bcLink.classList.remove("hidden");
+
     if (data.errors && data.errors.length) {
       $("searchErrors").innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
