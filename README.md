@@ -23,8 +23,9 @@
 
 打开工作台后，点击右上角 **`⚙️ 设置与记忆库`**：
 - **Discogs Personal Access Token**（强烈建议填写）：在 [Discogs 开发者设置](https://www.discogs.com/settings/developers) 生成 Token 后粘贴保存，即可精准检索 Discogs 首版（自动解析 Master 最早发行版本）。
+- **Apple Music 默认区服**：默认 `US`（零密钥开箱即用，空结果自动回退 `US / GB / JP`）。
 - **默认曲风 / 默认语种 / 默认曲目名格式**：按个人习惯保存（默认：`电子`、`纯音乐`、`① Discogs 规范`）。
-- **Spotify Client ID / Secret**（可选）：不填也可通过直链解析基础信息；填写后可抓取完整曲目与厂牌。
+- **Spotify Client ID / Secret**（可选）：不填也可通过直链（及 MusicBrainz 关联链接）零密钥解析完整曲目与封面；填写后额外支持 Spotify 关键词自动检索与厂牌字段。
 
 > 所有设置与「艺人别名 → 网易云 ID」记忆库均保存在油猴本地存储中，不会上传到任何第三方服务器。
 
@@ -33,10 +34,10 @@
 ## 核心功能一览
 
 - **① 多平台首版查资料 + 通用直链解析**
-  - 并发检索 **Discogs（首版优先）**、**Bandcamp**、**MusicBrainz**、**Spotify**，并提供一键跳转到 Bandcamp / RateYourMusic 人工核对入口。
-  - 支持直接粘贴 Discogs (`/release` & `/master`)、Bandcamp (`/album` & `/track`)、MusicBrainz (`/release` & `/release-group`)、Spotify (`/album`) 链接解析补充。
-  - **智能发行日期推算**：锁定首版年份，当首版已包含月份时直接采用（缺日补 `01`）；仅当首版只有年份时，才从同年份的 `Bandcamp > Spotify > MusicBrainz` 补全月/日（忽略不同年份再版），仍缺失项默认补 `01`。
-  - **资料来源自动优选**：按 `Discogs > Bandcamp > Spotify > 其他` 优选排序；无厂牌自动规范化为 `No Label`（并提供一键设为 `No Label`）。
+  - 并发检索 **Discogs（首版优先）**、**Bandcamp（官方移动 API，完美兼容自定义域名且精准过滤无关艺人）**、**Apple Music（零密钥、高清封面+完整曲目+多区服回退）**、**MusicBrainz（全局节流 + `Retry-After` 智能重试 5 次 + 关联链接发现）**、**Spotify**，并提供各平台实时状态胶囊与**单平台一键重试**，以及 Bandcamp / Apple Music / RateYourMusic 人工核对入口。
+  - 支持直接粘贴 Discogs (`/release` & `/master`)、Bandcamp (`/album` & `/track`)、Apple Music (`music.apple.com/.../album/...`)、MusicBrainz (`/release` & `/release-group`)、Spotify (`/album`) 链接解析补充。
+  - **智能发行日期推算**：锁定首版年份，当首版已包含月份时直接采用（缺日补 `01`）；仅当首版只有年份时，才从同年份的 `Bandcamp > Apple Music > Spotify > MusicBrainz` 补全月/日（忽略不同年份再版，并自动避开 Apple Music / Spotify 常见的 `YYYY-01-01` 默认占位日期），仍缺失项默认补 `01`。
+  - **资料来源自动优选**：按 `Discogs > Bandcamp > Apple Music > Spotify > 其他` 优选排序；每个候选源的每个字段均支持独立 `用` 按钮或整行 `全选用`；无厂牌自动规范化为 `No Label`（并提供一键设为 `No Label`）。
 - **② 本地音频文件夹直选、无损校验与曲目规范化**
   - 纯浏览器端直接调用系统文件夹选择器，**内置纯 JS FLAC / WAV 二进制头解析器**（自动读取时长、曲目/艺人标签、分碟号与内嵌封面）及无损格式（`.flac` / `.wav`）校验。
   - 悬停查看整体匹配度与每首单曲未达 100% 的原因明细。
