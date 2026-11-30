@@ -247,10 +247,31 @@ class NcmUploaderManager:
                     await loc.click(timeout=3000)
                     await loc.fill(value, timeout=3000)
                     if label_text == "发行时间":
-                        await loc.press("Enter")
-                        await asyncio.sleep(0.25)
-                        await frame.page.keyboard.press("Escape")
-                        await asyncio.sleep(0.2)
+                        await asyncio.sleep(0.35)
+                        # In Ant Design v4 DatePicker, click the matching calendar cell <td title="YYYY-MM-DD">
+                        # so React Form commits the real Date/Moment object cleanly (NEVER press Escape, which cancels it!).
+                        js_pick_date = """
+                        (dateStr) => {
+                            const isVis = (el) => {
+                                if (!el) return false;
+                                const s = window.getComputedStyle(el);
+                                const r = el.getBoundingClientRect();
+                                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                            };
+                            const dd = Array.from(document.querySelectorAll('.ant-picker-dropdown')).find(isVis);
+                            if (!dd) return false;
+                            const cell = dd.querySelector(`td[title="${dateStr}"] .ant-picker-cell-inner`) || dd.querySelector(`td[title="${dateStr}"]`);
+                            if (cell) {
+                                cell.click();
+                                return true;
+                            }
+                            return false;
+                        }
+                        """
+                        picked = await frame.evaluate(js_pick_date, value.strip())
+                        if not picked:
+                            await loc.press("Enter")
+                        await asyncio.sleep(0.3)
                     return True
             except Exception:
                 continue
@@ -850,6 +871,43 @@ class NcmUploaderManager:
 
         self.state.log(f"  Disc {disc_idx:02d} 歌曲名修正完成：{renamed}/{min(row_count, len(tracks))} 首")
 
+    async def _check_agreement_checkbox(self, frame: Frame) -> bool:
+        """Check '同意《网易云音乐内容发布需知》' checkbox without clicking 提交审核."""
+        try:
+            js_find_and_check = """
+            () => {
+                const candidates = Array.from(document.querySelectorAll('label.ant-checkbox-wrapper, .ant-checkbox-wrapper'));
+                let target = candidates.find((el) => (el.innerText || '').includes('内容发布需知') || (el.innerText || '').includes('同意'));
+                if (!target) {
+                    const cb = Array.from(document.querySelectorAll('input[type="checkbox"]')).pop();
+                    if (cb) target = cb.closest('label') || cb;
+                }
+                if (!target) return { ok: false, reason: 'not_found' };
+                const inp = target.tagName === 'INPUT' ? target : target.querySelector('input[type="checkbox"]');
+                if (inp && inp.checked) return { ok: true, already: true };
+                target.setAttribute('data-ncm-agree-target', '1');
+                return { ok: true, already: false };
+            }
+            """
+            res = await frame.evaluate(js_find_and_check)
+            if not isinstance(res, dict) or not res.get("ok"):
+                return False
+            if res.get("already"):
+                return True
+            loc = frame.locator("[data-ncm-agree-target='1']").first
+            await self._center_scroll(loc)
+            cb_inp = loc.locator("input[type='checkbox']").first
+            if await cb_inp.count() > 0:
+                await cb_inp.check(force=True, timeout=3000)
+            else:
+                await loc.click(force=True, timeout=3000)
+            await frame.evaluate("() => document.querySelectorAll('[data-ncm-agree-target]').forEach(e => e.removeAttribute('data-ncm-agree-target'))")
+            await asyncio.sleep(0.25)
+            return True
+        except Exception as e:
+            self.state.log(f"  [调试] 勾选协议复选框异常: {e}")
+            return False
+
     async def start_autofill(self, payload: AlbumUploadPayload) -> dict:
         if self.state.status in ("launching", "filling"):
             return self.get_status()
@@ -951,6 +1009,10 @@ class NcmUploaderManager:
 
                 if payload.remark:
                     await self._fill_text_by_label(frame, "补充备注", payload.remark)
+
+                # 5. Auto-check the agreement checkbox ("同意《网易云音乐内容发布需知》"), NEVER click 提交审核
+                ok_agree = await self._check_agreement_checkbox(frame)
+                self.state.log(f"勾选内容发布需知协议 ({'OK' if ok_agree else '请手动勾选'})", 98)
 
                 self.state.status = "ready_for_review"
                 self.state.log(
