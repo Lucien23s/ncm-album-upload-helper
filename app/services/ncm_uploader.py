@@ -167,7 +167,7 @@ class NcmUploaderManager:
             return True
         direct_id_map = {
             "专辑名": ["#albumName", "input[name='albumName']"],
-            "发行时间": ["#publishTime", "input[id='publishTime']"],
+            "发行时间": ["#publishTime", "input[id='publishTime']", "#publishTime input"],
             "资料来源": ["#source", "textarea#source", "textarea[placeholder*='多个内容']"],
         }
         selectors = list(direct_id_map.get(label_text, [])) + [
@@ -180,90 +180,267 @@ class NcmUploaderManager:
             try:
                 loc = frame.locator(sel).first
                 if await loc.count() > 0 and await loc.is_visible():
+                    await loc.scroll_into_view_if_needed()
                     await loc.click(timeout=3000)
                     await loc.fill(value, timeout=3000)
                     if label_text == "发行时间":
                         await loc.press("Enter")
-                        await asyncio.sleep(0.3)
+                        await asyncio.sleep(0.25)
+                        await frame.page.keyboard.press("Escape")
+                        await asyncio.sleep(0.2)
                     return True
             except Exception:
                 continue
         return False
 
-    async def _select_dropdown_by_label(self, frame: Frame, label_text: str, option_text: str) -> bool:
+    async def _select_dropdown_by_label(
+        self, frame: Frame, label_text: str, option_text: str, keep_open: bool = False
+    ) -> bool:
         if not option_text:
             return True
-        direct_select_map = {
-            "语种": "#language",
-            "曲风": "#songTags",
+        direct_id_map = {
+            "语种": "language",
+            "曲风": "songTags",
+            "类型": "type",
         }
         try:
+            # Close any stale open dropdown first so we only see the target dropdown
+            if not keep_open:
+                try:
+                    await frame.page.keyboard.press("Escape")
+                    await asyncio.sleep(0.15)
+                except Exception:
+                    pass
+
+            # Build candidate triggers supporting BOTH Ant Design v3 (.ant-select-selection)
+            # and Ant Design v4 (.ant-select-selector), whether id is on .ant-select itself or inner input.
+            trigger_selectors = []
+            did = direct_id_map.get(label_text)
+            if did:
+                trigger_selectors.extend([
+                    f"xpath=//*[@id='{did}']/ancestor-or-self::div[contains(@class,'ant-select')][1]//*[contains(@class,'ant-select-selector') or contains(@class,'ant-select-selection')][1]",
+                    f"#{did}",
+                ])
+            trigger_selectors.extend([
+                f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select-selector') or contains(@class,'ant-select-selection')][1]",
+                f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select')][1]",
+                f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[@role='combobox'][1]",
+            ])
+
             trigger = None
-            direct_id = direct_select_map.get(label_text)
-            if direct_id:
-                cand = frame.locator(
-                    f"xpath=//*[@id='{direct_id.lstrip('#')}']/ancestor::div[contains(@class,'ant-select')][1]//div[contains(@class,'ant-select-selector')]"
-                ).first
-                if await cand.count() > 0:
+            for sel in trigger_selectors:
+                cand = frame.locator(sel).first
+                if await cand.count() > 0 and await cand.is_visible():
                     trigger = cand
+                    break
+
             if trigger is None:
-                trigger = frame.locator(
-                    f"xpath=//*[contains(normalize-space(text()), '{label_text}')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select-selector') or @role='combobox']"
-                ).first
-            if await trigger.count() == 0:
+                self.state.log(f"  [调试] 未找到「{label_text}」下拉框控件")
                 return False
+
+            await trigger.scroll_into_view_if_needed()
             await trigger.click(timeout=4000)
-            await asyncio.sleep(0.45)
-            opt = frame.locator(
-                f"xpath=//*[contains(@class,'ant-select-item-option') and normalize-space(.)='{option_text}']"
-            ).first
-            if await opt.count() == 0:
-                opt = frame.locator(
-                    f"xpath=//*[contains(@class,'ant-select-item-option') and contains(normalize-space(.), '{option_text}')]"
-                ).first
-            if await opt.count() > 0:
-                await opt.click(timeout=4000)
-                await asyncio.sleep(0.25)
+            await asyncio.sleep(0.5)
+
+            # Find matching option ONLY inside visible (non-hidden) Ant Design v3/v4 dropdowns!
+            js_click_option = """
+            (targetText) => {
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                };
+                const dropdowns = Array.from(document.querySelectorAll('.ant-select-dropdown')).filter(
+                    (d) => !d.classList.contains('ant-select-dropdown-hidden') && isVis(d)
+                );
+                // Prefer the last visible dropdown (most recently opened)
+                const activeList = dropdowns.length ? [dropdowns[dropdowns.length - 1], ...dropdowns.slice(0, -1)] : [document];
+                for (const dd of activeList) {
+                    const items = Array.from(
+                        dd.querySelectorAll('.ant-select-item-option, .ant-select-dropdown-menu-item, li[role="option"], [role="option"]')
+                    ).filter(isVis);
+                    if (!items.length) continue;
+                    // 1. Exact match
+                    let hit = items.find((el) => (el.innerText || '').trim() === targetText);
+                    // 2. Starts-with match (e.g. "电子" matches "电子 Electronic", "R&B" matches "R&B Rhythm and blues")
+                    if (!hit) {
+                        hit = items.find((el) => (el.innerText || '').trim().startsWith(targetText));
+                    }
+                    // 3. Contains match
+                    if (!hit) {
+                        hit = items.find((el) => (el.innerText || '').trim().includes(targetText));
+                    }
+                    if (hit) {
+                        hit.scrollIntoView({ block: 'nearest' });
+                        hit.click();
+                        return { ok: true, matched: (hit.innerText || '').trim() };
+                    }
+                    return { ok: false, avail: items.slice(0, 8).map((x) => (x.innerText || '').trim()) };
+                }
+                return { ok: false, avail: [] };
+            }
+            """
+            res = await frame.evaluate(js_click_option, option_text)
+            if isinstance(res, dict) and res.get("ok"):
+                await asyncio.sleep(0.3)
                 return True
-        except Exception:
-            pass
+
+            # Fallback: try on parent page if dropdown teleported outside iframe
+            if frame.page and frame.page.main_frame != frame:
+                res2 = await frame.page.main_frame.evaluate(js_click_option, option_text)
+                if isinstance(res2, dict) and res2.get("ok"):
+                    await asyncio.sleep(0.3)
+                    return True
+
+            avail = (res or {}).get("avail") if isinstance(res, dict) else []
+            self.state.log(f"  [调试] 下拉框「{label_text}」未匹配到「{option_text}」(可见选项: {avail[:6]})")
+        except Exception as e:
+            self.state.log(f"  [调试] 选择「{label_text}」异常: {e}")
         return False
 
     async def _fill_artist_field(self, frame: Frame, artists: List[ArtistBinding]) -> bool:
         if not artists:
             return True
         try:
-            inp = frame.locator("#artistIds, #artistRepVos").first
-            if await inp.count() == 0:
-                inp = frame.locator(
-                    "xpath=//*[contains(normalize-space(text()), '专辑艺人')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//input"
-                ).first
-            if await inp.count() == 0:
+            # Find the actual <input> INSIDE #artistIds / #artistRepVos or inside 专辑艺人 form item
+            container_selectors = [
+                "#artistIds",
+                "#artistRepVos",
+                "xpath=//*[contains(normalize-space(text()), '专辑艺人')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//*[contains(@class,'ant-select')][1]",
+            ]
+            container = None
+            for sel in container_selectors:
+                c = frame.locator(sel).first
+                if await c.count() > 0 and await c.is_visible():
+                    container = c
+                    break
+
+            input_selectors = [
+                "#artistIds input",
+                "#artistRepVos input",
+                "input#artistIds",
+                "input#artistRepVos",
+                "xpath=//*[contains(normalize-space(text()), '专辑艺人')]/ancestor::div[contains(@class,'ant-form-item') or contains(@class,'form-item')][1]//input[not(@type='hidden')]",
+            ]
+
+            async def _get_artist_input():
+                for sel in input_selectors:
+                    loc = frame.locator(sel).first
+                    if await loc.count() > 0:
+                        return loc
+                return None
+
+            inp = await _get_artist_input()
+            if inp is None and container is not None:
+                await container.click(timeout=3000)
+                await asyncio.sleep(0.3)
+                inp = await _get_artist_input()
+
+            if inp is None:
+                self.state.log("  [调试] 未找到专辑艺人输入框")
                 return False
 
+            any_ok = False
             for art in artists:
-                keyword = art.ncm_id if (art.ncm_id and not art.unlinked) else art.name
+                keyword = str(art.ncm_id).strip() if (art.ncm_id and not art.unlinked) else (art.name or "").strip()
                 if not keyword:
                     continue
-                await inp.click(timeout=3000)
-                await inp.fill("")
-                await inp.type(keyword, delay=30)
-                await asyncio.sleep(0.9)
+
+                if container is not None:
+                    await container.scroll_into_view_if_needed()
+                    await container.click(timeout=3000)
+                else:
+                    await inp.scroll_into_view_if_needed()
+                    await inp.click(timeout=3000)
+                await asyncio.sleep(0.25)
+
+                # Clear any leftover text in the search input and type keyword
+                try:
+                    await inp.fill("")
+                except Exception:
+                    await frame.page.keyboard.press("Control+A")
+                    await frame.page.keyboard.press("Backspace")
+                await inp.type(keyword, delay=40)
+                await asyncio.sleep(1.3)
 
                 if art.ncm_id and not art.unlinked:
-                    # Prefer clicking the first matched artist card in dropdown
-                    card = frame.locator(
-                        "xpath=//*[contains(@class,'artist') or contains(@class,'dropdown') or contains(@class,'popover')]//img/ancestor::*[self::div or self::li][1]"
-                    ).first
-                    if await card.count() > 0 and await card.is_visible():
-                        await card.click(timeout=3000)
-                        await asyncio.sleep(0.3)
+                    # Click the matched artist tile in the visible dropdown
+                    js_pick_artist = """
+                    (targetName) => {
+                        const isVis = (el) => {
+                            if (!el) return false;
+                            const s = window.getComputedStyle(el);
+                            const r = el.getBoundingClientRect();
+                            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                        };
+                        const dropdowns = Array.from(document.querySelectorAll('.ant-select-dropdown')).filter(
+                            (d) => !d.classList.contains('ant-select-dropdown-hidden') && isVis(d)
+                        );
+                        const dd = dropdowns[dropdowns.length - 1];
+                        if (!dd) return { ok: false, reason: 'no_dropdown' };
+                        const options = Array.from(
+                            dd.querySelectorAll('.ant-select-item-option, .ant-select-dropdown-menu-item, [role="option"]')
+                        ).filter(isVis);
+                        if (options.length) {
+                            const lower = (targetName || '').toLowerCase();
+                            const hit = options.find((o) => (o.innerText || '').toLowerCase().includes(lower)) || options[0];
+                            hit.click();
+                            return { ok: true, matched: (hit.innerText || '').trim().slice(0, 40) };
+                        }
+                        // Fallback: artist avatar card inside visible dropdown
+                        const img = Array.from(dd.querySelectorAll('img')).find(isVis);
+                        if (img) {
+                            const tile = img.closest('li, div') || img;
+                            tile.click();
+                            return { ok: true, matched: 'avatar_tile' };
+                        }
+                        return { ok: false, reason: 'no_option', text: (dd.innerText || '').trim().slice(0, 80) };
+                    }
+                    """
+                    res = await frame.evaluate(js_pick_artist, art.ncm_name or art.name)
+                    if isinstance(res, dict) and res.get("ok"):
+                        any_ok = True
+                        await asyncio.sleep(0.4)
                         continue
-                # Fallback / unlinked plain text: press Enter
+                    else:
+                        self.state.log(f"  [调试] 专辑艺人「{keyword}」下拉未选中: {res}")
+                else:
+                    # Unlinked plain-text artist: click "点击直接添加" if shown
+                    js_direct_add = """
+                    () => {
+                        const isVis = (el) => {
+                            if (!el) return false;
+                            const s = window.getComputedStyle(el);
+                            const r = el.getBoundingClientRect();
+                            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                        };
+                        const el = Array.from(document.querySelectorAll('a, button, span, div')).find(
+                            (x) => isVis(x) && x.children.length === 0 && (x.innerText || '').includes('点击直接添加')
+                        );
+                        if (el) { el.click(); return true; }
+                        return false;
+                    }
+                    """
+                    clicked = await frame.evaluate(js_direct_add)
+                    if clicked:
+                        any_ok = True
+                        await asyncio.sleep(0.4)
+                        continue
+
                 await inp.press("Enter")
-                await asyncio.sleep(0.3)
-            return True
-        except Exception:
+                any_ok = True
+                await asyncio.sleep(0.4)
+
+            # Close artist dropdown cleanly
+            try:
+                await frame.page.keyboard.press("Escape")
+                await asyncio.sleep(0.2)
+            except Exception:
+                pass
+            return any_ok
+        except Exception as e:
+            self.state.log(f"  [调试] 填写专辑艺人异常: {e}")
             return False
 
     async def _confirm_cover_crop_modal(self, frame: Frame, timeout_sec: float = 15.0) -> bool:
@@ -421,28 +598,52 @@ class NcmUploaderManager:
     async def _upload_disc_tracks(
         self, frame: Frame, disc_idx: int, tracks: List[TrackMeta]
     ) -> None:
-        # Ensure enough discs exist on page
-        if disc_idx > 1:
-            add_disc_btn = frame.get_by_text("添加光盘").first
-            if await add_disc_btn.count() > 0:
-                await add_disc_btn.click()
-                await asyncio.sleep(0.6)
-
-        # Find the "批量上传歌曲" button corresponding to this disc (0-based index)
+        # On a fresh NetEase add-album page, there are 0 discs initially!
+        # Click "添加光盘" until we have at least `disc_idx` discs (including Disc 01!).
         batch_btns = frame.get_by_text("批量上传歌曲")
-        btn_count = await batch_btns.count()
-        target_btn = batch_btns.nth(min(disc_idx - 1, max(0, btn_count - 1)))
+        add_disc_btn = frame.get_by_text("添加光盘").first
 
-        # Upload sequentially one-by-one via file chooser to guarantee strict track ordering
+        for _ in range(disc_idx + 2):
+            cur_count = await batch_btns.count()
+            if cur_count >= disc_idx:
+                break
+            if await add_disc_btn.count() == 0:
+                self.state.log("  [提示] 未找到「添加光盘」按钮，跳过本碟音频自动上传")
+                return
+            await add_disc_btn.scroll_into_view_if_needed()
+            await add_disc_btn.click(timeout=5000)
+            self.state.log(f"  已点击「添加光盘」创建 Disc {cur_count + 1:02d}")
+            await asyncio.sleep(0.9)
+
+        btn_count = await batch_btns.count()
+        if btn_count < disc_idx:
+            self.state.log(f"  [提示] 点击「添加光盘」后仍未找到 Disc {disc_idx:02d} 的「批量上传歌曲」按钮")
+            return
+
+        target_btn = batch_btns.nth(disc_idx - 1)
+        await target_btn.scroll_into_view_if_needed()
+
+        # Also check if the disc block has a direct <input type="file"> (even cleaner, no file chooser needed)
+        disc_blocks = frame.locator("#songs [class*='disc___']")
+        direct_audio_input = None
+        if await disc_blocks.count() >= disc_idx:
+            cand_inp = disc_blocks.nth(disc_idx - 1).locator("input[type='file']").first
+            if await cand_inp.count() > 0:
+                direct_audio_input = cand_inp
+
+        # Upload sequentially one-by-one to guarantee strict track ordering
         for t in tracks:
             if not t.file_path or not Path(t.file_path).exists():
                 self.state.log(f"  [跳过] Disc {disc_idx:02d} #{t.track_number} {t.title}（无本地音频文件）")
                 continue
             try:
-                async with frame.page.expect_file_chooser(timeout=8000) as fc_info:
-                    await target_btn.click()
-                fc = await fc_info.value
-                await fc.set_files(t.file_path)
+                if direct_audio_input is not None:
+                    await direct_audio_input.set_input_files(t.file_path)
+                else:
+                    async with frame.page.expect_file_chooser(timeout=8000) as fc_info:
+                        await target_btn.click(timeout=5000)
+                    fc = await fc_info.value
+                    await fc.set_files(t.file_path)
                 self.state.log(f"  已注入音频: Disc {disc_idx:02d} #{t.track_number:02d} {t.title}")
                 await asyncio.sleep(1.2)
             except Exception as e:
@@ -528,15 +729,18 @@ class NcmUploaderManager:
                     ok_cov = await self._upload_cover(frame, payload.cover_path)
                     self.state.log(f"封面上传: {'OK' if ok_cov else '需手动选择处理好的封面文件'}", 70)
 
-                # 3. Tracks by disc
+                # 3. Tracks by disc (isolated try/except so Step 4 sources ALWAYS run)
                 if payload.tracks:
-                    discs: Dict[int, List[TrackMeta]] = defaultdict(list)
-                    for t in sorted(payload.tracks, key=lambda x: (x.disc, x.track_number)):
-                        discs[t.disc].append(t)
-                    total_discs = len(discs)
-                    for idx, disc_num in enumerate(sorted(discs.keys()), start=1):
-                        self.state.log(f"正在处理 Disc {disc_num:02d}（共 {len(discs[disc_num])} 首）...", 70 + int(20 * idx / max(1, total_discs)))
-                        await self._upload_disc_tracks(frame, disc_num, discs[disc_num])
+                    try:
+                        discs: Dict[int, List[TrackMeta]] = defaultdict(list)
+                        for t in sorted(payload.tracks, key=lambda x: (x.disc, x.track_number)):
+                            discs[t.disc].append(t)
+                        total_discs = len(discs)
+                        for idx, disc_num in enumerate(sorted(discs.keys()), start=1):
+                            self.state.log(f"正在处理 Disc {disc_num:02d}（共 {len(discs[disc_num])} 首）...", 70 + int(20 * idx / max(1, total_discs)))
+                            await self._upload_disc_tracks(frame, disc_num, discs[disc_num])
+                    except Exception as e:
+                        self.state.log(f"歌曲列表上传环节遇到提示（将继续填资料来源）: {e}")
 
                 # 4. Sources & remark
                 if payload.sources:
