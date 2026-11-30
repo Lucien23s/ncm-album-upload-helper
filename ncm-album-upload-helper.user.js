@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.4
+// @version      2.0.5
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Apple Music/MusicBrainz/Spotify) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -626,8 +626,113 @@
     };
   }
 
+  function parseDiscogsVersionYear(released) {
+    const m = String(released || "").trim().match(/^(\d{4})/);
+    const y = m ? parseInt(m[1], 10) : 0;
+    return y >= 1900 && y <= 2100 ? y : 9999;
+  }
+
+  function rankDiscogsMasterVersions(masterDetail, versions) {
+    const mainId = masterDetail && masterDetail.main_release ? Number(masterDetail.main_release) : null;
+    const masterYear = masterDetail && masterDetail.year ? parseDiscogsVersionYear(masterDetail.year) : 9999;
+    const list = Array.isArray(versions) ? versions.slice() : [];
+
+    const isUnofficial = (v) => /\b(unofficial|bootleg|counterfeit)\b/i.test(String(v.format || ""));
+    const isPromoOrTest = (v) =>
+      /\b(promo|advance|test pressing|white label|acetate|sampler|mispress)\b/i.test(String(v.format || ""));
+    const isReissue = (v) => /\b(reissue|repress|remastered|club edition)\b/i.test(String(v.format || ""));
+
+    const officialYears = list
+      .filter((v) => !isUnofficial(v))
+      .map((v) => parseDiscogsVersionYear(v.released))
+      .filter((y) => y < 9999);
+    const allYears = list.map((v) => parseDiscogsVersionYear(v.released)).filter((y) => y < 9999);
+    const earliestYear = officialYears.length
+      ? Math.min(...officialYears)
+      : allYears.length
+      ? Math.min(...allYears)
+      : masterYear;
+
+    const mainEntry = mainId ? list.find((v) => Number(v.id) === mainId) : null;
+    const mainLabel = mainEntry ? normSearchText(mainEntry.label) : "";
+
+    // If Key Release (main_release) isn't in the first 25 versions page, include it using Master's canonical year
+    if (mainId && !mainEntry) {
+      list.unshift({
+        id: mainId,
+        released: masterYear < 9999 ? String(masterYear) : "",
+        format: "",
+        label: "",
+        _syntheticMain: true,
+      });
+    }
+
+    const scoreVersion = (v) => {
+      const id = Number(v.id || 0);
+      const isMain = !!(mainId && id === mainId);
+      const y = v._syntheticMain ? masterYear : parseDiscogsVersionYear(v.released);
+      const unoff = isUnofficial(v) ? 1 : 0;
+      const promo = isPromoOrTest(v) ? 1 : 0;
+      const reiss = isReissue(v) ? 1 : 0;
+      const validYearFlag = y < 9999 ? 0 : 1;
+      // Discogs Key Release (main_release) is #1 whenever it shares the earliest official year
+      const mainTopTier = isMain && (y <= earliestYear || earliestYear >= 9999) ? 0 : 1;
+      const sameLabelAsMain = mainLabel && normSearchText(v.label) === mainLabel ? 0 : 1;
+      const datePrecision = /^\d{4}-\d{2}-\d{2}$/.test(String(v.released || ""))
+        ? 0
+        : /^\d{4}-\d{2}$/.test(String(v.released || ""))
+        ? 1
+        : 2;
+      return [
+        mainTopTier,
+        unoff,
+        validYearFlag,
+        y,
+        isMain ? 0 : 1,
+        promo,
+        reiss,
+        sameLabelAsMain,
+        datePrecision,
+        id || 999999999,
+      ];
+    };
+
+    list.sort((a, b) => {
+      const ka = scoreVersion(a);
+      const kb = scoreVersion(b);
+      for (let i = 0; i < ka.length; i++) {
+        if (ka[i] !== kb[i]) return ka[i] - kb[i];
+      }
+      return 0;
+    });
+
+    const seen = new Set();
+    const out = [];
+    for (const v of list) {
+      const id = Number(v.id || 0);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, isMain: !!(mainId && id === mainId), version: v });
+    }
+    return out;
+  }
+
+  async function fetchDiscogsMasterOrderedVersions(masterId, headers) {
+    const [mr, vr] = await Promise.all([
+      discogsGet(`https://api.discogs.com/masters/${masterId}`, headers).catch(() => null),
+      discogsGet(
+        `https://api.discogs.com/masters/${masterId}/versions?sort=released&sort_order=asc&per_page=25`,
+        headers
+      ).catch(() => null),
+    ]);
+    const masterDetail = mr && mr.status === 200 ? safeJsonParse(mr.text) : null;
+    const versions = vr && vr.status === 200 ? ((safeJsonParse(vr.text) || {}).versions || []) : [];
+    const ranked = rankDiscogsMasterVersions(masterDetail, versions);
+    return { ranked, status: vr ? vr.status : mr ? mr.status : 0 };
+  }
+
   async function searchDiscogs(album, artist, token, maxResults = 3) {
-    const headers = { "User-Agent": "NCMAlbumHelper/2.0" };
+    const headers = { "User-Agent": "NCMAlbumUploadHelper/2.0.5" };
     if (token && token.trim()) {
       headers.Authorization = `Discogs token=${token.trim()}`;
     }
@@ -657,24 +762,20 @@
 
       for (const m of masters.slice(0, 2)) {
         if (!m.id) continue;
-        const vr = await discogsGet(
-          `https://api.discogs.com/masters/${m.id}/versions?sort=released&sort_order=asc&per_page=10`,
-          headers
-        );
-        if (vr.status !== 200) continue;
-        const versions = (safeJsonParse(vr.text) || {}).versions || [];
-        const valid = versions.filter((v) => /^\d{4}/.test(String(v.released || "")));
-        const ordered = valid.length ? valid : versions;
-        for (let i = 0; i < Math.min(2, ordered.length); i++) {
-          const rid = ordered[i].id;
+        const { ranked } = await fetchDiscogsMasterOrderedVersions(m.id, headers);
+        if (!ranked.length) continue;
+        for (let i = 0; i < ranked.length; i++) {
+          const entry = ranked[i];
+          const rid = entry.id;
           if (!rid || seenIds.has(rid)) continue;
           seenIds.add(rid);
-          const det = await fetchDiscogsReleaseDetail(
-            rid,
-            headers,
-            i === 0,
-            i === 0 ? "首版 (Master解析)" : "其他版本"
-          );
+          const isFirst = results.length === 0;
+          const note = isFirst
+            ? entry.isMain
+              ? "首版 (Master主版)"
+              : "首版 (Master解析)"
+            : "其他版本";
+          const det = await fetchDiscogsReleaseDetail(rid, headers, isFirst, note);
           if (det) results.push(det);
           if (results.length >= maxResults) break;
         }
@@ -695,7 +796,7 @@
   }
 
   async function fetchDiscogsByUrl(url, token) {
-    const headers = { "User-Agent": "NCMAlbumHelper/2.0" };
+    const headers = { "User-Agent": "NCMAlbumUploadHelper/2.0.5" };
     if (token && token.trim()) headers.Authorization = `Discogs token=${token.trim()}`;
 
     const mRel = url.match(/discogs\.com\/(?:[a-z]{2}\/)?release\/(\d+)/i);
@@ -708,16 +809,17 @@
         const det = await fetchDiscogsReleaseDetail(mRel[1], headers, true, "直链解析");
         return det ? [det, null] : [null, `无法获取 Discogs Release ${mRel[1]}`];
       }
-      const vr = await gmRequest(
-        `https://api.discogs.com/masters/${mMas[1]}/versions?sort=released&sort_order=asc&per_page=10`,
-        { headers }
+      const { ranked, status } = await fetchDiscogsMasterOrderedVersions(mMas[1], headers);
+      if (!ranked.length) {
+        return [null, status && status !== 200 ? `无法获取 Discogs Master ${mMas[1]} (HTTP ${status})` : "该 Discogs Master 下未找到版本"];
+      }
+      const top = ranked[0];
+      const det = await fetchDiscogsReleaseDetail(
+        top.id,
+        headers,
+        true,
+        top.isMain ? "首版 (Master主版直链)" : "首版 (Master直链解析)"
       );
-      if (vr.status !== 200) return [null, `无法获取 Discogs Master ${mMas[1]} (HTTP ${vr.status})`];
-      const versions = (safeJsonParse(vr.text) || {}).versions || [];
-      const valid = versions.filter((v) => /^\d{4}/.test(String(v.released || "")));
-      const ordered = valid.length ? valid : versions;
-      if (!ordered.length) return [null, "该 Discogs Master 下未找到版本"];
-      const det = await fetchDiscogsReleaseDetail(ordered[0].id, headers, true, "首版 (Master直链解析)");
       return det ? [det, null] : [null, "无法获取 Discogs 首版详情"];
     } catch (e) {
       return [null, `解析 Discogs 链接异常: ${e.message}`];
