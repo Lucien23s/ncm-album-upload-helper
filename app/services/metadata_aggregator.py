@@ -24,6 +24,24 @@ SOURCE_PRIORITY = {"Discogs": 0, "Bandcamp": 1, "Spotify": 2, "MusicBrainz": 3}
 # Priority order for same-year month/day completion: Bandcamp > Spotify > MusicBrainz
 DATE_FILL_PRIORITY = ["Bandcamp", "Spotify", "MusicBrainz"]
 
+_NO_LABEL_PATTERNS = [
+    re.compile(r"^not\s+on\s+label\b", re.IGNORECASE),
+    re.compile(r"^\[?\s*no\s+label\s*\]?$", re.IGNORECASE),
+    re.compile(r"^n/?a$", re.IGNORECASE),
+    re.compile(r"^none$", re.IGNORECASE),
+    re.compile(r"^self[- ]?released$", re.IGNORECASE),
+]
+
+
+def normalize_label(raw_label: str) -> str:
+    label = (raw_label or "").strip()
+    if not label:
+        return ""
+    for pat in _NO_LABEL_PATTERNS:
+        if pat.match(label):
+            return "No Label"
+    return label
+
 
 def _parse_date_parts(raw: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if not raw:
@@ -159,6 +177,10 @@ async def aggregate_metadata(
         candidates.extend(items)
         if err:
             errors.append(err)
+
+    # Normalize label for no-label variants (Discogs "Not On Label (...)", MB "[no label]", RYM "n/a")
+    for c in candidates:
+        c.label = normalize_label(c.label)
 
     # Sort candidates by platform priority, keeping Discogs first release at index 0
     candidates.sort(

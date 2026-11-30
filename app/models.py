@@ -35,7 +35,9 @@ class TrackMeta(BaseModel):
     file_path: Optional[str] = None
     file_name: Optional[str] = None
     file_duration_sec: Optional[int] = None
+    is_lossless: Optional[bool] = None
     match_confidence: Optional[float] = None
+    match_issues: List[str] = Field(default_factory=list)
 
 
 class CoverCandidate(BaseModel):
@@ -111,6 +113,8 @@ class AudioScanResponse(BaseModel):
     unmatched_files: List[LocalAudioFile] = Field(default_factory=list)
     local_covers: List[CoverCandidate] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    match_rate: Optional[float] = None
+    match_issues: List[str] = Field(default_factory=list)
 
 
 class CoverProcessRequest(BaseModel):

@@ -1,14 +1,28 @@
 from __future__ import annotations
 
+import asyncio
 from typing import List, Optional, Tuple
 import httpx
 
 from app.models import ArtistBinding, PlatformRelease, TrackMeta
 
 MB_HEADERS = {
-    "User-Agent": "NCMAlbumHelper/1.0 (https://local.ncm-helper)",
+    "User-Agent": "NCMAlbumHelper/1.0 (https://github.com/Lucien23s/ncm-album-upload-helper)",
     "Accept": "application/json",
 }
+
+
+async def _mb_get(
+    client: httpx.AsyncClient, url: str, params: dict, max_retries: int = 2
+) -> httpx.Response:
+    resp = None
+    for attempt in range(max_retries + 1):
+        resp = await client.get(url, params=params, headers=MB_HEADERS, timeout=15.0)
+        if resp.status_code not in (429, 503):
+            return resp
+        if attempt < max_retries:
+            await asyncio.sleep(1.2 * (attempt + 1))
+    return resp
 
 
 def _map_mb_type(primary: str, secondary: List[str], is_va: bool) -> Tuple[str, str]:
@@ -40,14 +54,13 @@ async def search_musicbrainz(
     results: List[PlatformRelease] = []
     try:
         async with httpx.AsyncClient(follow_redirects=True) as client:
-            resp = await client.get(
+            resp = await _mb_get(
+                client,
                 "https://musicbrainz.org/ws/2/release/",
                 params={"query": query, "fmt": "json", "limit": 6},
-                headers=MB_HEADERS,
-                timeout=15.0,
             )
             if resp.status_code != 200:
-                return [], f"MusicBrainz 搜索失败 (HTTP {resp.status_code})"
+                return [], f"MusicBrainz 搜索失败 (HTTP {resp.status_code}，可能触发限流或服务繁忙)"
 
             releases = resp.json().get("releases") or []
             # Sort by earliest non-empty date to favor first release
@@ -57,14 +70,15 @@ async def search_musicbrainz(
                 mbid = rel.get("id")
                 if not mbid:
                     continue
-                d_resp = await client.get(
+                # Respect MusicBrainz 1 req/sec rate limit
+                await asyncio.sleep(1.05)
+                d_resp = await _mb_get(
+                    client,
                     f"https://musicbrainz.org/ws/2/release/{mbid}",
                     params={
                         "inc": "recordings+artist-credits+labels+release-groups",
                         "fmt": "json",
                     },
-                    headers=MB_HEADERS,
-                    timeout=15.0,
                 )
                 if d_resp.status_code != 200:
                     continue

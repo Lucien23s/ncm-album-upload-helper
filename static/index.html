@@ -77,8 +77,11 @@
           </select>
         </div>
         <div class="field">
-          <label>* 发行公司</label>
-          <input id="fCompany" type="text" placeholder="厂牌 / 发行公司" />
+          <div class="label-row">
+            <label>* 发行公司</label>
+            <button id="btnSetNoLabel" type="button" class="btn btn-ghost btn-xs" title="无厂牌 / 独立发行统一填写 No Label">设为 No Label</button>
+          </div>
+          <input id="fCompany" type="text" placeholder="厂牌 / 发行公司（无厂牌统一填 No Label）" />
         </div>
         <div class="field">
           <label>* 发行时间 (YYYY-MM-DD)</label>
@@ -86,25 +89,31 @@
         </div>
         <div class="field">
           <label>* 语种</label>
-          <input id="fLanguage" type="text" placeholder="例如 纯音乐 / 英语 / 日语" />
+          <select id="fLanguage"></select>
         </div>
         <div class="field">
-          <label>曲风（最多 3 个，逗号分隔）</label>
-          <input id="fGenres" type="text" placeholder="例如 电子" />
+          <label>曲风（最多选 3 个）</label>
+          <div id="albumGenrePicker" class="genre-picker">
+            <div id="albumGenreDisplay" class="genre-display" tabindex="0"></div>
+            <div id="albumGenreDropdown" class="genre-dropdown hidden"></div>
+          </div>
         </div>
       </div>
 
       <!-- Album Artists -->
-      <div class="field" style="margin-top: 12px;">
-        <label>* 专辑艺人（支持多艺人，推荐绑定精准网易云 ID）</label>
-        <div id="albumArtistsList" class="artist-chips"></div>
-        <div class="inline-add">
-          <input id="newArtistInput" type="text" placeholder="添加艺人名或网易云艺人 ID..." />
-          <button id="btnAddArtist" class="btn btn-secondary btn-sm">+ 添加艺人</button>
-          <label class="checkbox-inline">
-            <input id="fIsVA" type="checkbox" /> Various Artists 合辑
+      <div class="field" style="margin-top: 14px;">
+        <div class="label-row" style="justify-content: flex-start; gap: 16px;">
+          <label style="margin-bottom: 0;">* 专辑艺人（支持多艺人，推荐绑定精准网易云 ID）</label>
+          <label class="checkbox-inline va-toggle">
+            <input id="fIsVA" type="checkbox" /> Various Artists 专辑
           </label>
+          <span id="vaLockedHint" class="va-locked-badge hidden">🔒 已锁定为网易云标准 Various Artists (ID: 104700)</span>
         </div>
+        <div class="inline-add" style="margin-top: 6px;">
+          <input id="newArtistInput" type="text" placeholder="输入艺人名或网易云艺人 ID，检索后确认添加..." />
+          <button id="btnAddArtist" type="button" class="btn btn-secondary btn-sm">🔍 检索并添加艺人</button>
+        </div>
+        <div id="albumArtistsList" class="artist-chips" style="margin-top: 8px; margin-bottom: 0;"></div>
       </div>
 
       <!-- Sources -->
@@ -129,7 +138,7 @@
         <div class="field" style="margin-top: 10px;">
           <div class="label-row">
             <label>专辑介绍</label>
-            <button id="btnUseBandcampDesc" class="btn btn-ghost btn-xs hidden">一键引用 Bandcamp 介绍</button>
+            <button id="btnUseBandcampDesc" type="button" class="btn btn-ghost btn-xs hidden">一键引用 Bandcamp 介绍</button>
           </div>
           <textarea id="fDesc" rows="3" placeholder="可选"></textarea>
         </div>
@@ -143,12 +152,15 @@
     <!-- Step 2: Local Audio & Tracklist -->
     <section class="card">
       <div class="card-header">
-        <h2>② 导入本地音频 & 曲目匹配（支持分碟与单曲艺人）</h2>
-        <button id="btnAddTrack" class="btn btn-secondary btn-sm">+ 手动加一首</button>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <h2>② 导入本地音频 & 曲目匹配（支持分碟与单曲艺人）</h2>
+          <span id="overallMatchBadge" class="match-summary-badge hidden"></span>
+        </div>
+        <button id="btnAddTrack" type="button" class="btn btn-secondary btn-sm">+ 手动加一首</button>
       </div>
       <div class="search-bar">
         <input id="audioFolder" type="text" placeholder="粘贴本地无损音频文件夹路径，如 D:\Music\Artist - Album (FLAC)" />
-        <button id="btnScanAudio" class="btn btn-primary">📂 扫描并智能匹配</button>
+        <button id="btnScanAudio" type="button" class="btn btn-primary">📂 扫描并智能匹配</button>
       </div>
       <div id="audioWarnings" class="warn-box hidden"></div>
 
@@ -156,18 +168,20 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width: 58px;">碟号</th>
-              <th style="width: 58px;">曲序</th>
-              <th>标准歌曲名（将填入网易云）</th>
-              <th style="width: 72px;">官方时长</th>
-              <th>单曲艺人（VA / 合作曲可精准绑定 ID）</th>
-              <th>匹配的本地音频文件</th>
-              <th style="width: 68px;">匹配度</th>
-              <th style="width: 54px;">删</th>
+              <th style="width: 54px;">碟号</th>
+              <th style="width: 54px;">曲序</th>
+              <th style="min-width: 170px;">标准歌曲名（将填入网易云）</th>
+              <th style="width: 64px;">时长</th>
+              <th style="min-width: 185px;">单曲艺人（VA / 合作曲可精准绑定）</th>
+              <th style="width: 126px;">语种</th>
+              <th style="width: 120px;">曲风</th>
+              <th style="min-width: 170px;">匹配的本地音频文件</th>
+              <th style="width: 72px;">匹配度</th>
+              <th style="width: 44px;">删</th>
             </tr>
           </thead>
           <tbody id="tracksBody">
-            <tr><td colspan="8" class="empty-cell">请先在步骤 ① 选用版本，或直接在上方扫描本地音频文件夹</td></tr>
+            <tr><td colspan="10" class="empty-cell">请先在步骤 ① 选用版本，或直接在上方扫描本地音频文件夹</td></tr>
           </tbody>
         </table>
       </div>
@@ -205,7 +219,7 @@
     <section class="card">
       <div class="card-header">
         <h2>④ 后台自动填表（停在“提交审核”前由你确认）</h2>
-        <button id="btnStartAutofill" class="btn btn-success">🚀 开始后台自动填表</button>
+        <button id="btnStartAutofill" type="button" class="btn btn-success">🚀 开始后台自动填表</button>
       </div>
       <div class="progress-wrap">
         <div id="progressBar" class="progress-bar" style="width: 0%;"></div>
@@ -227,14 +241,30 @@
   <div id="artistModal" class="modal hidden">
     <div class="modal-content">
       <div class="modal-header">
-        <h3>检索并绑定网易云艺人 ID</h3>
+        <h3 id="artistModalTitle">检索并添加网易云艺人</h3>
         <button class="modal-close" id="closeArtistModal">✕</button>
       </div>
       <div class="search-bar" style="margin-bottom: 12px;">
         <input id="ncmArtistQuery" type="text" placeholder="输入艺人名或纯数字网易云艺人 ID" />
-        <button id="btnSearchNcmArtist" class="btn btn-primary">搜索</button>
+        <button id="btnSearchNcmArtist" type="button" class="btn btn-primary">搜索</button>
       </div>
       <div id="ncmArtistResults" class="artist-results"></div>
+      <div id="ncmUnlinkedFooter" class="unlinked-footer hidden"></div>
+    </div>
+  </div>
+
+  <!-- Modal: Track Genre Picker -->
+  <div id="trackGenreModal" class="modal hidden">
+    <div class="modal-content" style="max-width: 560px;">
+      <div class="modal-header">
+        <h3 id="trackGenreModalTitle">选择单曲曲风（最多 3 个）</h3>
+        <button class="modal-close" id="closeTrackGenreModal">✕</button>
+      </div>
+      <div id="trackGenreGrid" class="genre-grid-modal"></div>
+      <div style="margin-top: 14px; display:flex; justify-content: space-between; align-items:center;">
+        <button id="btnTrackGenreInherit" type="button" class="btn btn-secondary btn-sm">恢复继承专辑曲风</button>
+        <button id="btnTrackGenreConfirm" type="button" class="btn btn-primary btn-sm">确定</button>
+      </div>
     </div>
   </div>
 
@@ -255,12 +285,12 @@
           <input id="sThreshold" type="number" step="0.01" min="1.0" max="2.0" />
         </div>
         <div class="field">
-          <label>默认曲风（如 电子 / 摇滚 / 流行）</label>
-          <input id="sDefaultGenre" type="text" />
+          <label>默认曲风</label>
+          <select id="sDefaultGenre"></select>
         </div>
         <div class="field">
-          <label>默认语种（如 纯音乐 / 英语 / 日语）</label>
-          <input id="sDefaultLang" type="text" />
+          <label>默认语种</label>
+          <select id="sDefaultLang"></select>
         </div>
         <div class="field">
           <label>Spotify Client ID（可选）</label>
@@ -272,7 +302,7 @@
         </div>
       </div>
       <div style="margin-top: 14px; text-align: right;">
-        <button id="btnSaveSettings" class="btn btn-primary">💾 保存设置</button>
+        <button id="btnSaveSettings" type="button" class="btn btn-primary">💾 保存设置</button>
       </div>
       <div class="divider"></div>
       <h4 class="sub-title">已记忆的艺人映射（别名 → 网易云 ID）</h4>

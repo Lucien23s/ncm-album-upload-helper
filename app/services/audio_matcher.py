@@ -183,17 +183,27 @@ def _make_local_cover_candidate(
     )
 
 
-def _score_match(track: TrackMeta, f: LocalAudioFile) -> float:
+def _score_match(track: TrackMeta, f: LocalAudioFile) -> Tuple[float, List[str]]:
     score = 0.0
+    issues: List[str] = []
+
     # 1. Disc match
     if track.disc == f.disc:
         score += 0.15
     else:
         score -= 0.20
+        issues.append(f"盘号不符（曲目 Disc {track.disc} vs 音频 Disc {f.disc}）")
 
     # 2. Track number match
-    if f.track_number is not None and track.track_number == f.track_number:
-        score += 0.25
+    if f.track_number is not None:
+        if track.track_number == f.track_number:
+            score += 0.25
+        else:
+            issues.append(f"音轨号不符（曲目 #{track.track_number} vs 音频 #{f.track_number}）")
+    else:
+        # Missing track number in filename/tag; don't heavily penalize if title matches well
+        score += 0.10
+        issues.append("音频未识别到音轨号")
 
     # 3. Title similarity (compare against both tag_title and cleaned file stem)
     t_clean = _clean_text(track.title)
@@ -205,18 +215,36 @@ def _score_match(track: TrackMeta, f: LocalAudioFile) -> float:
         sim_tag = SequenceMatcher(None, t_clean, tag_clean).ratio() if t_clean and tag_clean else 0.0
     best_sim = max(sim_stem, sim_tag)
     score += best_sim * 0.45
+    if best_sim < 0.85:
+        issues.append(f"标题相似度 {int(round(best_sim * 100))}%（{f.file_name}）")
 
-    # 4. Duration match (within +-4 seconds)
+    # 4. Duration match (within +-5 seconds)
     if track.duration_sec and f.duration_sec:
         diff = abs(track.duration_sec - f.duration_sec)
         if diff <= 2:
             score += 0.20
         elif diff <= 5:
-            score += 0.12
-        elif diff > 15:
+            score += 0.15
+        elif diff <= 15:
+            score += 0.05
+            issues.append(f"时长略有偏差（差 {diff}s）")
+        else:
             score -= 0.15
+            issues.append(f"时长偏差较大（差 {diff}s）")
+    else:
+        # Official metadata lacks duration -> don't penalize
+        score += 0.15
 
-    return round(max(0.0, min(1.0, score)), 3)
+    # 5. Lossless check (user requires lossless audio; lossy penalizes confidence)
+    if not f.is_lossless:
+        score = min(score, 0.65)
+        score = max(0.0, score - 0.15)
+        issues.append(f"非无损音频（{f.ext}）")
+
+    final_score = round(max(0.0, min(1.0, score)), 3)
+    if not issues and final_score >= 0.95:
+        final_score = 1.0
+    return final_score, issues
 
 
 def scan_and_match_audio(folder_path: str, tracks: List[TrackMeta]) -> AudioScanResponse:
@@ -285,6 +313,8 @@ def scan_and_match_audio(folder_path: str, tracks: List[TrackMeta]) -> AudioScan
                 r"^\s*(?:cd\d+[-_\s.]*)?\d{1,3}\s*[-._\s]+\s*", "", Path(f.file_name).stem
             ).replace("_", " ").strip()
             t_artists = [ArtistBinding(name=f.tag_artist)] if f.tag_artist else []
+            t_issues = [] if f.is_lossless else [f"非无损音频（{f.ext}）"]
+            t_conf = 1.0 if f.is_lossless else 0.6
             synthesized.append(
                 TrackMeta(
                     disc=f.disc,
@@ -295,9 +325,21 @@ def scan_and_match_audio(folder_path: str, tracks: List[TrackMeta]) -> AudioScan
                     file_path=f.file_path,
                     file_name=f.file_name,
                     file_duration_sec=f.duration_sec,
-                    match_confidence=1.0,
+                    is_lossless=f.is_lossless,
+                    match_confidence=t_conf,
+                    match_issues=t_issues,
                 )
             )
+        overall_issues = [
+            f"Disc {t.disc} #{t.track_number}《{t.title}》：{'; '.join(t.match_issues)}"
+            for t in synthesized
+            if t.match_issues
+        ]
+        overall_rate = (
+            round(sum(t.match_confidence or 0.0 for t in synthesized) / len(synthesized) * 100, 1)
+            if synthesized
+            else 0.0
+        )
         return AudioScanResponse(
             folder_path=str(root),
             files=audio_files,
@@ -305,20 +347,22 @@ def scan_and_match_audio(folder_path: str, tracks: List[TrackMeta]) -> AudioScan
             unmatched_files=[],
             local_covers=local_covers,
             warnings=warnings,
+            match_rate=overall_rate,
+            match_issues=overall_issues,
         )
 
     # Greedy best-score matching between official tracks and local audio files
     matched_tracks = [t.model_copy(deep=True) for t in tracks]
-    pairs: List[Tuple[float, int, int]] = []
+    pairs: List[Tuple[float, List[str], int, int]] = []
     for ti, trk in enumerate(matched_tracks):
         for fi, af in enumerate(pool):
-            sc = _score_match(trk, af)
-            pairs.append((sc, ti, fi))
+            sc, issues = _score_match(trk, af)
+            pairs.append((sc, issues, ti, fi))
     pairs.sort(key=lambda x: x[0], reverse=True)
 
     used_tracks = set()
     used_files = set()
-    for sc, ti, fi in pairs:
+    for sc, issues, ti, fi in pairs:
         if ti in used_tracks or fi in used_files:
             continue
         if sc < 0.25:
@@ -327,11 +371,35 @@ def scan_and_match_audio(folder_path: str, tracks: List[TrackMeta]) -> AudioScan
         matched_tracks[ti].file_path = af.file_path
         matched_tracks[ti].file_name = af.file_name
         matched_tracks[ti].file_duration_sec = af.duration_sec
+        matched_tracks[ti].is_lossless = af.is_lossless
         matched_tracks[ti].match_confidence = sc
+        matched_tracks[ti].match_issues = issues
         used_tracks.add(ti)
         used_files.add(fi)
 
+    overall_issues: List[str] = []
+    score_sum = 0.0
+    for t in matched_tracks:
+        if not t.file_path:
+            t.match_confidence = 0.0
+            t.match_issues = ["未匹配到本地音频"]
+            overall_issues.append(f"Disc {t.disc} #{t.track_number}《{t.title}》：未匹配到本地音频")
+        else:
+            score_sum += t.match_confidence or 0.0
+            if t.match_issues or (t.match_confidence or 0.0) < 0.99:
+                reason = "；".join(t.match_issues) if t.match_issues else f"匹配度 {int(round((t.match_confidence or 0.0)*100))}%"
+                overall_issues.append(f"Disc {t.disc} #{t.track_number}《{t.title}》：{reason}")
+
     unmatched_files = [af for fi, af in enumerate(pool) if fi not in used_files]
+    for uf in unmatched_files:
+        overall_issues.append(f"多余本地音频未匹配：{uf.file_name}")
+
+    overall_rate = (
+        round((score_sum / len(matched_tracks)) * 100, 1) if matched_tracks else 0.0
+    )
+    if (unmatched_files or overall_issues) and overall_rate >= 100.0:
+        overall_rate = 99.0
+
     missing_count = sum(1 for t in matched_tracks if not t.file_path)
     if missing_count:
         warnings.append(f"有 {missing_count} 首官方曲目未匹配到本地音频文件，请手动检查或指定。")
@@ -345,4 +413,6 @@ def scan_and_match_audio(folder_path: str, tracks: List[TrackMeta]) -> AudioScan
         unmatched_files=unmatched_files,
         local_covers=local_covers,
         warnings=warnings,
+        match_rate=overall_rate,
+        match_issues=overall_issues,
     )
