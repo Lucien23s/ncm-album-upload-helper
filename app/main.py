@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import subprocess
+import sys
 from pathlib import Path
 from typing import List, Optional
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -38,6 +41,42 @@ from app.services.ncm_uploader import uploader_manager
 ensure_dirs()
 
 app = FastAPI(title="网易云音乐专辑上传助手", version="1.0.0")
+
+
+@app.middleware("http")
+async def no_cache_static_middleware(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path in ("/", "/index.html", "/app.js", "/styles.css"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return response
+
+
+def _pick_folder_sync() -> str:
+    code = (
+        "import tkinter as tk; "
+        "from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "p = filedialog.askdirectory(title='选择本地无损音频文件夹'); "
+        "r.destroy(); print(p or '')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return (proc.stdout or "").strip()
+
+
+@app.post("/api/system/pick-folder")
+async def api_pick_folder():
+    try:
+        loop = asyncio.get_running_loop()
+        folder = await loop.run_in_executor(None, _pick_folder_sync)
+        return {"path": folder}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"打开文件夹选择器失败: {e}")
 
 
 @app.get("/api/settings", response_model=AppSettings)

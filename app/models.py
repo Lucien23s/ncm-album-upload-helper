@@ -28,6 +28,7 @@ class TrackMeta(BaseModel):
     title: str
     duration_sec: Optional[int] = None
     artists: List[ArtistBinding] = Field(default_factory=list)
+    inherit_album_artists: bool = True
     subtitle: str = ""
     translated_title: str = ""
     language: Optional[str] = None

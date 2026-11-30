@@ -142,6 +142,14 @@ async def _parse_bandcamp_album(
     )
 
 
+API_HEADERS = {
+    **HEADERS,
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://bandcamp.com/",
+    "Origin": "https://bandcamp.com",
+}
+
+
 def _clean_bandcamp_url(raw_url: str) -> str:
     url = (raw_url or "").split("?")[0].strip()
     # Bandcamp autocomplete sometimes duplicates the scheme+host prefix:
@@ -150,6 +158,77 @@ def _clean_bandcamp_url(raw_url: str) -> str:
     if last_http > 0:
         url = url[last_http:]
     return url
+
+
+def _safe_json(resp: httpx.Response) -> Optional[dict]:
+    if resp.status_code != 200:
+        return None
+    text = (resp.text or "").strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+async def _find_bandcamp_album_urls(
+    client: httpx.AsyncClient, q: str, max_results: int
+) -> List[str]:
+    album_urls: List[str] = []
+
+    # Primary: Bandcamp public elastic autocomplete API (POST)
+    try:
+        r1 = await client.post(
+            "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic",
+            json={
+                "search_text": q,
+                "search_filter": "a",
+                "full_page": False,
+                "fan_id": None,
+            },
+            headers=API_HEADERS,
+            timeout=15.0,
+        )
+        d1 = _safe_json(r1)
+        if d1:
+            items = ((d1.get("auto") or {}).get("results")) or d1.get("results") or []
+            for item in items:
+                if item.get("type") != "a":
+                    continue
+                raw_u = item.get("item_url_path") or item.get("url") or ""
+                if raw_u.startswith("/") and item.get("item_url_root"):
+                    raw_u = item["item_url_root"].rstrip("/") + raw_u
+                href = _clean_bandcamp_url(raw_u)
+                if "/album/" in href and href not in album_urls:
+                    album_urls.append(href)
+                if len(album_urls) >= max_results:
+                    return album_urls
+    except Exception:
+        pass
+
+    # Fallback: Bandcamp fuzzysearch autocomplete API (GET)
+    try:
+        r2 = await client.get(
+            "https://bandcamp.com/api/fuzzysearch/2/app_autocomplete",
+            params={"q": q, "param_with_locations": "true"},
+            headers=API_HEADERS,
+            timeout=15.0,
+        )
+        d2 = _safe_json(r2)
+        if d2:
+            for item in d2.get("results") or []:
+                if item.get("type") != "a":
+                    continue
+                href = _clean_bandcamp_url(item.get("url") or "")
+                if "/album/" in href and href not in album_urls:
+                    album_urls.append(href)
+                if len(album_urls) >= max_results:
+                    return album_urls
+    except Exception:
+        pass
+
+    return album_urls
 
 
 async def search_bandcamp(
@@ -166,33 +245,12 @@ async def search_bandcamp(
     try:
         async with httpx.AsyncClient(follow_redirects=True) as client:
             album_urls: List[str] = []
-            last_status = 200
             for q in queries:
                 if not q:
                     continue
-                resp = await client.get(
-                    "https://bandcamp.com/api/fuzzysearch/2/app_autocomplete",
-                    params={"q": q, "param_with_locations": "true"},
-                    headers=HEADERS,
-                    timeout=15.0,
-                )
-                last_status = resp.status_code
-                if resp.status_code != 200:
-                    continue
-                data = resp.json()
-                for item in data.get("results") or []:
-                    if item.get("type") != "a":
-                        continue
-                    href = _clean_bandcamp_url(item.get("url") or "")
-                    if "/album/" in href and href not in album_urls:
-                        album_urls.append(href)
-                    if len(album_urls) >= max_results:
-                        break
+                album_urls = await _find_bandcamp_album_urls(client, q, max_results)
                 if album_urls:
                     break
-
-            if not album_urls and last_status != 200:
-                return [], f"Bandcamp 搜索失败 (HTTP {last_status})"
 
             for u in album_urls[:max_results]:
                 parsed = await _parse_bandcamp_album(client, u)

@@ -159,7 +159,8 @@
         <button id="btnAddTrack" type="button" class="btn btn-secondary btn-sm">+ 手动加一首</button>
       </div>
       <div class="search-bar">
-        <input id="audioFolder" type="text" placeholder="粘贴本地无损音频文件夹路径，如 D:\Music\Artist - Album (FLAC)" />
+        <input id="audioFolder" type="text" placeholder="点击右侧选择本地无损音频文件夹，或直接粘贴路径..." />
+        <button id="btnPickFolder" type="button" class="btn btn-secondary">📁 选择文件夹</button>
         <button id="btnScanAudio" type="button" class="btn btn-primary">📂 扫描并智能匹配</button>
       </div>
       <div id="audioWarnings" class="warn-box hidden"></div>
@@ -171,11 +172,11 @@
               <th style="width: 54px;">碟号</th>
               <th style="width: 54px;">曲序</th>
               <th style="min-width: 170px;">标准歌曲名（将填入网易云）</th>
-              <th style="width: 64px;">时长</th>
-              <th style="min-width: 185px;">单曲艺人（VA / 合作曲可精准绑定）</th>
-              <th style="width: 126px;">语种</th>
-              <th style="width: 120px;">曲风</th>
-              <th style="min-width: 170px;">匹配的本地音频文件</th>
+              <th style="width: 60px;">时长</th>
+              <th style="min-width: 215px;">单曲艺人（VA / 合作曲可精准绑定）</th>
+              <th style="min-width: 126px;">语种</th>
+              <th style="min-width: 145px;">曲风</th>
+              <th style="min-width: 175px;">匹配的本地音频文件</th>
               <th style="width: 72px;">匹配度</th>
               <th style="width: 44px;">删</th>
             </tr>

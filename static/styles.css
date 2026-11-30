@@ -160,19 +160,30 @@ input:focus, select:focus, textarea:focus {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 12px;
+  align-items: end;
 }
-.field label {
-  display: block;
+.field > label {
+  display: flex;
+  align-items: center;
+  min-height: 26px;
   font-size: 12px;
   font-weight: 600;
   color: #475467;
-  margin-bottom: 4px;
+  margin-bottom: 5px;
 }
 .label-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 4px;
+  min-height: 26px;
+  margin-bottom: 5px;
+  gap: 8px;
+}
+.label-row label {
+  margin-bottom: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475467;
 }
 
 .divider {
@@ -677,9 +688,46 @@ input:focus, select:focus, textarea:focus {
 
 .track-artist-cell {
   display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.track-artist-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
+}
+.track-inherit-toggle {
+  display: inline-flex;
   align-items: center;
   gap: 4px;
+  font-size: 12px;
+  color: #475467;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.track-inherit-toggle.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.track-artist-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.track-genre-btn {
+  white-space: normal !important;
+  line-height: 1.35;
+  text-align: left;
+  padding: 5px 8px !important;
+  min-height: 30px;
+  width: 100%;
+  justify-content: flex-start;
+  word-break: break-word;
+}
+#tracksBody td {
+  padding: 10px 8px;
+  vertical-align: middle;
 }
 .track-artist-pill {
   display: inline-flex;

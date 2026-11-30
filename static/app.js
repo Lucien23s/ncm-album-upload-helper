@@ -201,7 +201,7 @@ function bindArtistFromCache(name) {
 }
 
 // ---------- Various Artists Lock Logic ----------
-function applyVariousArtistsState(isVA, clearTrackArtists = true) {
+function applyVariousArtistsState(isVA) {
   $("fIsVA").checked = !!isVA;
   $("newArtistInput").disabled = !!isVA;
   $("btnAddArtist").disabled = !!isVA;
@@ -216,11 +216,16 @@ function applyVariousArtistsState(isVA, clearTrackArtists = true) {
         unlinked: false,
       },
     ];
-    if (clearTrackArtists) {
-      state.tracks.forEach((t) => {
-        t.artists = [];
-      });
-    }
+    // Do NOT clear track artists; lock inheritance to false while allowing adding artists
+    state.tracks.forEach((t) => {
+      t.inherit_album_artists = false;
+    });
+  } else {
+    state.tracks.forEach((t) => {
+      if (t.inherit_album_artists === false && !(t.artists && t.artists.length)) {
+        t.inherit_album_artists = true;
+      }
+    });
   }
   renderAlbumArtists();
   renderTracks();
@@ -331,14 +336,15 @@ function applyCandidate(idx, overrideDate = null) {
     ...t,
     language: null,
     genres: null,
+    inherit_album_artists: !c.is_various_artists,
     artists: (t.artists || []).map((a) => bindArtistFromCache(a.name)),
   }));
 
   if (c.is_various_artists) {
-    applyVariousArtistsState(true, true);
+    applyVariousArtistsState(true);
   } else {
     state.albumArtists = (c.artists || []).map((name) => bindArtistFromCache(name));
-    applyVariousArtistsState(false, false);
+    applyVariousArtistsState(false);
   }
 
   if (!overrideDate && c.url) {
@@ -396,6 +402,21 @@ function renderAlbumArtists() {
 }
 
 // ---------- Step 2: Audio Scan & Track Table ----------
+async function pickAudioFolder() {
+  $("btnPickFolder").disabled = true;
+  try {
+    const res = await api("/api/system/pick-folder", { method: "POST" });
+    if (res && res.path) {
+      $("audioFolder").value = res.path;
+      await scanAudio();
+    }
+  } catch (e) {
+    alert("打开文件夹选择器失败：" + e.message);
+  } finally {
+    $("btnPickFolder").disabled = false;
+  }
+}
+
 async function scanAudio() {
   const folder_path = $("audioFolder").value.trim();
   if (!folder_path) {
@@ -417,6 +438,9 @@ async function scanAudio() {
 
     state.tracks = (data.matched_tracks || []).map((t) => ({
       ...t,
+      inherit_album_artists: $("fIsVA").checked
+        ? false
+        : t.inherit_album_artists !== false,
       artists: (t.artists || []).map((a) =>
         a.ncm_id ? a : bindArtistFromCache(a.name)
       ),
@@ -598,6 +622,9 @@ function renderTracks() {
       )
       .join("");
 
+    const isVA = $("fIsVA").checked;
+    const inheritChecked = !isVA && t.inherit_album_artists !== false;
+
     tr.innerHTML = `
       <td><input type="number" min="1" value="${t.disc || 1}" style="width:48px;padding:5px 6px;" data-k="disc" /></td>
       <td><input type="number" min="1" value="${t.track_number || idx + 1}" style="width:48px;padding:5px 6px;" data-k="track_number" /></td>
@@ -605,15 +632,21 @@ function renderTracks() {
       <td>${fmtDuration(t.duration_sec)}</td>
       <td>
         <div class="track-artist-cell">
-          ${artistPillsHtml || `<span style="font-size:11px;color:#94a3b8;">${$("fIsVA").checked ? "请添加单曲艺人" : "继承专辑艺人"}</span>`}
-          <button type="button" class="btn btn-secondary btn-xs" data-act="add-tr-artist" title="检索并添加单曲艺人">+ 艺人</button>
+          <div class="track-artist-controls">
+            <label class="track-inherit-toggle ${isVA ? "disabled" : ""}" title="${isVA ? "Various Artists 专辑不允许继承专辑艺人" : "勾选后将在保留专辑艺人的基础上叠加下方添加的单曲艺人"}">
+              <input type="checkbox" data-act="toggle-inherit" ${inheritChecked ? "checked" : ""} ${isVA ? "disabled" : ""} />
+              继承专辑艺人
+            </label>
+            <button type="button" class="btn btn-secondary btn-xs" data-act="add-tr-artist" title="检索并添加单曲艺人">+ 艺人</button>
+          </div>
+          ${artistPillsHtml ? `<div class="track-artist-pills">${artistPillsHtml}</div>` : ""}
         </div>
       </td>
       <td>
-        <select data-k="language" style="font-size:12px;padding:5px 6px;">${langOpts}</select>
+        <select data-k="language" style="font-size:12px;padding:5px 6px;min-width:116px;">${langOpts}</select>
       </td>
       <td>
-        <button type="button" class="btn ${trGenreCustom ? "btn-ghost" : "btn-secondary"} btn-xs" data-act="edit-tr-genre" style="max-width:115px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(trGenreLabel)}">
+        <button type="button" class="btn ${trGenreCustom ? "btn-ghost" : "btn-secondary"} btn-xs track-genre-btn" data-act="edit-tr-genre" title="${escapeHtml(trGenreLabel)}">
           ${escapeHtml(trGenreLabel)}
         </button>
       </td>
@@ -627,6 +660,13 @@ function renderTracks() {
       <td>${confHtml}</td>
       <td><button type="button" class="btn btn-secondary btn-xs" data-act="del">✕</button></td>
     `;
+
+    const inheritCb = tr.querySelector("[data-act='toggle-inherit']");
+    if (inheritCb) {
+      inheritCb.addEventListener("change", () => {
+        t.inherit_album_artists = inheritCb.checked;
+      });
+    }
 
     tr.querySelectorAll("input[data-k]").forEach((inp) => {
       inp.addEventListener("change", () => {
@@ -903,6 +943,15 @@ function commitArtistToTarget(binding) {
   const tgt = state.artistPickerTarget;
   if (!tgt) return;
 
+  // If user adds/binds Various Artists (ID: 104700) to album artists -> auto-check & lock VA mode!
+  const isAlbumTarget = tgt.type === "add-album" || tgt.type === "edit-album";
+  if (isAlbumTarget && String(binding.ncm_id || "") === VA_NCM_ID) {
+    $("newArtistInput").value = "";
+    $("artistModal").classList.add("hidden");
+    applyVariousArtistsState(true);
+    return;
+  }
+
   if (tgt.type === "add-album") {
     const exists = state.albumArtists.some(
       (a) => (binding.ncm_id && a.ncm_id === binding.ncm_id) || a.name.toLowerCase() === binding.name.toLowerCase()
@@ -975,6 +1024,23 @@ async function bindSelectedNcmArtist(candidate, typedQuery = "") {
   }
 }
 
+function mergeTrackArtists(track, isVA) {
+  const extra = track.artists || [];
+  if (isVA || track.inherit_album_artists === false) {
+    return extra;
+  }
+  const merged = [...state.albumArtists];
+  for (const a of extra) {
+    const dup = merged.some(
+      (m) =>
+        (a.ncm_id && m.ncm_id && String(a.ncm_id) === String(m.ncm_id)) ||
+        m.name.toLowerCase() === a.name.toLowerCase()
+    );
+    if (!dup) merged.push(a);
+  }
+  return merged;
+}
+
 // ---------- Step 4: Autofill ----------
 async function startAutofill() {
   const title = $("fTitle").value.trim();
@@ -983,6 +1049,7 @@ async function startAutofill() {
     return;
   }
   const albumLang = $("fLanguage").value || "纯音乐";
+  const isVA = $("fIsVA").checked;
   const payload = {
     title,
     subtitle: $("fSubtitle").value.trim(),
@@ -997,6 +1064,8 @@ async function startAutofill() {
     cover_path: state.processedCover ? state.processedCover.processed_path : null,
     tracks: state.tracks.map((t) => ({
       ...t,
+      inherit_album_artists: !isVA && t.inherit_album_artists !== false,
+      artists: mergeTrackArtists(t, isVA),
       language: t.language || albumLang,
       genres: t.genres && t.genres.length ? t.genres : [...state.albumGenres],
     })),
@@ -1005,7 +1074,7 @@ async function startAutofill() {
       .map((s) => s.trim())
       .filter(Boolean),
     remark: $("fRemark").value.trim(),
-    is_various_artists: $("fIsVA").checked,
+    is_various_artists: isVA,
   };
 
   $("btnStartAutofill").disabled = true;
@@ -1133,7 +1202,7 @@ document.addEventListener("click", (e) => {
 
 // Various Artists checkbox
 $("fIsVA").addEventListener("change", (e) => {
-  applyVariousArtistsState(e.target.checked, true);
+  applyVariousArtistsState(e.target.checked);
 });
 
 // Add album artist -> opens NCM search modal BEFORE confirming add!
@@ -1154,6 +1223,7 @@ $("btnUseBandcampDesc").addEventListener("click", () => {
   $("fDesc").value = state.bandcampDesc;
 });
 
+$("btnPickFolder").addEventListener("click", pickAudioFolder);
 $("btnScanAudio").addEventListener("click", scanAudio);
 $("btnAddTrack").addEventListener("click", () => {
   state.tracks.push({
@@ -1161,6 +1231,7 @@ $("btnAddTrack").addEventListener("click", () => {
     track_number: state.tracks.length + 1,
     title: "",
     artists: [],
+    inherit_album_artists: !$("fIsVA").checked,
     language: null,
     genres: null,
   });
