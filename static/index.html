@@ -30,7 +30,11 @@
       <div class="search-bar">
         <input id="searchAlbum" type="text" placeholder="输入专辑名（必填），如：Selected Ambient Works 85-92" />
         <input id="searchArtist" type="text" placeholder="艺人名（可选，填了更精准）" />
-        <button id="btnSearch" class="btn btn-primary">🔍 检索资料</button>
+        <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
+      </div>
+      <div class="direct-url-bar">
+        <input id="bandcampDirectUrl" type="text" placeholder="（可选）若 Bandcamp 搜索受限，可直接粘贴 Bandcamp 专辑页链接补充解析，如 https://xxx.bandcamp.com/album/..." />
+        <button id="btnParseBandcampUrl" type="button" class="btn btn-secondary btn-sm">🔗 解析 Bandcamp 直链</button>
       </div>
       <div id="searchStatus" class="status-msg"></div>
       <div id="searchErrors" class="warn-box hidden"></div>
@@ -63,7 +67,7 @@
       <div class="form-grid">
         <div class="field">
           <label>* 专辑名</label>
-          <input id="fTitle" type="text" placeholder="专辑名称" />
+          <textarea id="fTitle" class="auto-wrap-input" rows="1" placeholder="专辑名称"></textarea>
         </div>
         <div class="field">
           <label>* 类型</label>
@@ -231,83 +235,113 @@
 
   <!-- Modal: Lightbox for original cover -->
   <div id="lightboxModal" class="modal hidden">
-    <div class="modal-content lightbox-content">
-      <button class="modal-close" id="closeLightbox">✕</button>
-      <img id="lightboxImg" src="" alt="原图预览" />
-      <div id="lightboxCaption" class="lightbox-caption"></div>
+    <div class="modal-shell lightbox-shell">
+      <button type="button" class="modal-close-outer" id="closeLightbox" title="关闭">✕</button>
+      <div class="modal-content lightbox-content">
+        <img id="lightboxImg" src="" alt="原图预览" />
+        <div id="lightboxCaption" class="lightbox-caption"></div>
+      </div>
     </div>
   </div>
 
   <!-- Modal: NCM Artist Picker -->
   <div id="artistModal" class="modal hidden">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h3 id="artistModalTitle">检索并添加网易云艺人</h3>
-        <button class="modal-close" id="closeArtistModal">✕</button>
+    <div class="modal-shell">
+      <button type="button" class="modal-close-outer" id="closeArtistModal" title="关闭">✕</button>
+      <div class="modal-content">
+        <div class="modal-header">
+          <h3 id="artistModalTitle">检索并添加网易云艺人</h3>
+        </div>
+        <div class="search-bar" style="margin-bottom: 10px;">
+          <input id="ncmArtistQuery" type="text" placeholder="输入艺人名或纯数字网易云艺人 ID" />
+          <button id="btnSearchNcmArtist" type="button" class="btn btn-primary">搜索</button>
+        </div>
+        <div id="ncmArtistSummary" class="sub-hint hidden"></div>
+        <div id="ncmArtistResults" class="artist-results"></div>
+        <div id="ncmArtistPagination" class="pagination-bar hidden"></div>
+        <div id="ncmUnlinkedFooter" class="unlinked-footer hidden"></div>
       </div>
-      <div class="search-bar" style="margin-bottom: 12px;">
-        <input id="ncmArtistQuery" type="text" placeholder="输入艺人名或纯数字网易云艺人 ID" />
-        <button id="btnSearchNcmArtist" type="button" class="btn btn-primary">搜索</button>
+    </div>
+  </div>
+
+  <!-- Modal: Unlinked Artists Warning before Autofill -->
+  <div id="unlinkedWarnModal" class="modal hidden">
+    <div class="modal-shell" style="max-width: 560px;">
+      <button type="button" class="modal-close-outer" id="closeUnlinkedWarnModal" title="关闭">✕</button>
+      <div class="modal-content">
+        <div class="modal-header">
+          <h3>⚠️ 检测到未关联网易云链接的艺人</h3>
+        </div>
+        <p style="margin:0 0 10px;font-size:13px;color:#475467;">
+          以下艺人尚未绑定精准网易云艺人 ID（将按纯文本方式提交，不会关联到艺人主页）。请确认是否需要返回重新关联：
+        </p>
+        <div id="unlinkedWarnList" class="unlinked-warn-list"></div>
+        <div style="margin-top: 16px; display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap;">
+          <button id="btnCancelAutofillUnlinked" type="button" class="btn btn-primary">返回重新关联</button>
+          <button id="btnConfirmAutofillUnlinked" type="button" class="btn btn-secondary">无视警告，继续填表</button>
+        </div>
       </div>
-      <div id="ncmArtistResults" class="artist-results"></div>
-      <div id="ncmUnlinkedFooter" class="unlinked-footer hidden"></div>
     </div>
   </div>
 
   <!-- Modal: Track Genre Picker -->
   <div id="trackGenreModal" class="modal hidden">
-    <div class="modal-content" style="max-width: 560px;">
-      <div class="modal-header">
-        <h3 id="trackGenreModalTitle">选择单曲曲风（可多选）</h3>
-        <button class="modal-close" id="closeTrackGenreModal">✕</button>
-      </div>
-      <div id="trackGenreGrid" class="genre-grid-modal"></div>
-      <div style="margin-top: 14px; display:flex; justify-content: space-between; align-items:center;">
-        <button id="btnTrackGenreInherit" type="button" class="btn btn-secondary btn-sm">恢复继承专辑曲风</button>
-        <button id="btnTrackGenreConfirm" type="button" class="btn btn-primary btn-sm">确定</button>
+    <div class="modal-shell" style="max-width: 560px;">
+      <button type="button" class="modal-close-outer" id="closeTrackGenreModal" title="关闭">✕</button>
+      <div class="modal-content">
+        <div class="modal-header">
+          <h3 id="trackGenreModalTitle">选择单曲曲风（可多选）</h3>
+        </div>
+        <div id="trackGenreGrid" class="genre-grid-modal"></div>
+        <div style="margin-top: 14px; display:flex; justify-content: space-between; align-items:center;">
+          <button id="btnTrackGenreInherit" type="button" class="btn btn-secondary btn-sm">恢复继承专辑曲风</button>
+          <button id="btnTrackGenreConfirm" type="button" class="btn btn-primary btn-sm">确定</button>
+        </div>
       </div>
     </div>
   </div>
 
   <!-- Modal: Settings & Artist Cache -->
   <div id="settingsModal" class="modal hidden">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h3>设置与艺人记忆库</h3>
-        <button class="modal-close" id="closeSettingsModal">✕</button>
+    <div class="modal-shell">
+      <button type="button" class="modal-close-outer" id="closeSettingsModal" title="关闭">✕</button>
+      <div class="modal-content">
+        <div class="modal-header">
+          <h3>设置与艺人记忆库</h3>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>Discogs Personal Access Token</label>
+            <input id="sDiscogsToken" type="password" placeholder="粘贴 Discogs Token" />
+          </div>
+          <div class="field">
+            <label>封面拉伸阈值（默认 1.15，超出则用黑白底填充）</label>
+            <input id="sThreshold" type="number" step="0.01" min="1.0" max="2.0" />
+          </div>
+          <div class="field">
+            <label>默认曲风</label>
+            <select id="sDefaultGenre"></select>
+          </div>
+          <div class="field">
+            <label>默认语种</label>
+            <select id="sDefaultLang"></select>
+          </div>
+          <div class="field">
+            <label>Spotify Client ID（可选）</label>
+            <input id="sSpotifyId" type="text" placeholder="可选" />
+          </div>
+          <div class="field">
+            <label>Spotify Client Secret（可选）</label>
+            <input id="sSpotifySecret" type="password" placeholder="可选" />
+          </div>
+        </div>
+        <div style="margin-top: 14px; text-align: right;">
+          <button id="btnSaveSettings" type="button" class="btn btn-primary">💾 保存设置</button>
+        </div>
+        <div class="divider"></div>
+        <h4 class="sub-title">已记忆的艺人映射（别名 → 网易云 ID）</h4>
+        <div id="artistCacheList" class="cache-list"></div>
       </div>
-      <div class="form-grid">
-        <div class="field">
-          <label>Discogs Personal Access Token</label>
-          <input id="sDiscogsToken" type="password" placeholder="粘贴 Discogs Token" />
-        </div>
-        <div class="field">
-          <label>封面拉伸阈值（默认 1.15，超出则用黑白底填充）</label>
-          <input id="sThreshold" type="number" step="0.01" min="1.0" max="2.0" />
-        </div>
-        <div class="field">
-          <label>默认曲风</label>
-          <select id="sDefaultGenre"></select>
-        </div>
-        <div class="field">
-          <label>默认语种</label>
-          <select id="sDefaultLang"></select>
-        </div>
-        <div class="field">
-          <label>Spotify Client ID（可选）</label>
-          <input id="sSpotifyId" type="text" placeholder="可选" />
-        </div>
-        <div class="field">
-          <label>Spotify Client Secret（可选）</label>
-          <input id="sSpotifySecret" type="password" placeholder="可选" />
-        </div>
-      </div>
-      <div style="margin-top: 14px; text-align: right;">
-        <button id="btnSaveSettings" type="button" class="btn btn-primary">💾 保存设置</button>
-      </div>
-      <div class="divider"></div>
-      <h4 class="sub-title">已记忆的艺人映射（别名 → 网易云 ID）</h4>
-      <div id="artistCacheList" class="cache-list"></div>
     </div>
   </div>
 

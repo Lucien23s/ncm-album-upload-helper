@@ -32,8 +32,8 @@ if errorlevel 1 (
 )
 
 echo [3/3] Starting local server at http://127.0.0.1:8765 ...
-echo       Close this window to stop the server.
+echo       Browser will open automatically once ready. Close this window to stop.
 echo.
-start "" http://127.0.0.1:8765
+set NCM_AUTO_OPEN=1
 ".venv\Scripts\python.exe" -m uvicorn app.main:app --host 127.0.0.1 --port 8765
 pause

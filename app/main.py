@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
+import socket
 import subprocess
 import sys
+import threading
+import time
+import webbrowser
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import quote_plus
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -23,10 +30,11 @@ from app.models import (
     AppSettings,
     AudioScanRequest,
     AudioScanResponse,
+    CoverCandidate,
     CoverProcessRequest,
     CoverProcessResponse,
     MetadataSearchResponse,
-    NcmArtistCandidate,
+    NcmArtistSearchResponse,
 )
 from app.services.audio_matcher import scan_and_match_audio
 from app.services.cover_processor import (
@@ -34,13 +42,32 @@ from app.services.cover_processor import (
     probe_remote_image,
     process_cover_to_square,
 )
-from app.services.metadata_aggregator import aggregate_metadata
+from app.services.metadata_aggregator import aggregate_metadata, normalize_label
+from app.services.metadata_bandcamp import fetch_bandcamp_by_url
 from app.services.ncm_artist import search_ncm_artists
 from app.services.ncm_uploader import uploader_manager
 
 ensure_dirs()
 
 app = FastAPI(title="网易云音乐专辑上传助手", version="1.0.0")
+
+
+def _open_browser_when_ready(host: str = "127.0.0.1", port: int = 8765) -> None:
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.3):
+                webbrowser.open(f"http://{host}:{port}")
+                return
+        except OSError:
+            time.sleep(0.15)
+
+
+@app.on_event("startup")
+async def _on_startup_open_browser():
+    if os.environ.get("NCM_AUTO_OPEN") == "1":
+        t = threading.Thread(target=_open_browser_when_ready, daemon=True)
+        t.start()
 
 
 @app.middleware("http")
@@ -165,9 +192,32 @@ async def api_process_cover(req: CoverProcessRequest):
         raise HTTPException(status_code=400, detail=f"处理封面失败: {e}")
 
 
-@app.get("/api/ncm/artists", response_model=List[NcmArtistCandidate])
-async def api_search_ncm_artists(q: str = Query(..., min_length=1)):
-    return await search_ncm_artists(q)
+@app.get("/api/metadata/bandcamp-url")
+async def api_parse_bandcamp_url(url: str = Query(..., min_length=5)):
+    rel, err = await fetch_bandcamp_by_url(url)
+    if err or not rel:
+        raise HTTPException(status_code=400, detail=err or "解析 Bandcamp 链接失败")
+    rel.normalized_label = normalize_label(rel.label)
+    cover = None
+    if rel.cover_url:
+        cid = hashlib.md5(rel.cover_url.encode("utf-8")).hexdigest()[:10]
+        cover = CoverCandidate(
+            id=f"web_{cid}",
+            source="Bandcamp",
+            url=rel.cover_url,
+            preview_url=f"/api/cover/proxy?url={quote_plus(rel.cover_url)}",
+            label=f"Bandcamp ({rel.title})",
+        )
+    return {"candidate": rel, "cover": cover}
+
+
+@app.get("/api/ncm/artists", response_model=NcmArtistSearchResponse)
+async def api_search_ncm_artists(
+    q: str = Query(..., min_length=1),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=5, le=50),
+):
+    return await search_ncm_artists(q, page=page, page_size=page_size)
 
 
 @app.post("/api/upload/open-login")

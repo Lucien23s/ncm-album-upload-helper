@@ -267,5 +267,24 @@ async def search_bandcamp(
         return results, f"Bandcamp 查询异常: {e}"
 
     if not results and all_diags:
-        return [], f"Bandcamp 检索失败（{'; '.join(all_diags[:2])}，请检查代理或网络）"
+        return [], (
+            f"Bandcamp 搜索接口当前对你的网络返回了验证页（{'; '.join(all_diags[:2])}），"
+            "可点击下方「解析 Bandcamp 直链」粘贴专辑网址直接抓，或切换代理节点重试"
+        )
     return results, None
+
+
+async def fetch_bandcamp_by_url(
+    url: str,
+) -> Tuple[Optional[PlatformRelease], Optional[str]]:
+    clean_url = _clean_bandcamp_url(url)
+    if not clean_url or "bandcamp.com" not in clean_url:
+        return None, "请输入有效的 Bandcamp 专辑链接（包含 bandcamp.com/album/...）"
+    try:
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            parsed = await _parse_bandcamp_album(client, clean_url)
+            if parsed:
+                return parsed, None
+            return None, "未能从该 Bandcamp 页面解析到专辑信息（页面可能返回了验证页或链接不是专辑页）"
+    except Exception as e:
+        return None, f"解析 Bandcamp 链接异常: {e}"

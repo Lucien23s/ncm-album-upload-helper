@@ -66,12 +66,23 @@ const state = {
   coverMode: "auto",
   bandcampDesc: "",
   artistPickerTarget: null,
+  artistSearchQuery: "",
+  artistSearchPage: 1,
+  artistSearchTotalPages: 1,
+  artistSearchTotal: 0,
+  pendingAutofillPayload: null,
   trackGenreTargetIdx: null,
   trackGenreTemp: [],
   pollTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
+
+function autoResizeTextarea(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.max(el.scrollHeight, 34)}px`;
+}
 
 function escapeHtml(str) {
   return String(str || "")
@@ -228,6 +239,45 @@ function applyVariousArtistsState(isVA) {
   renderTracks();
 }
 
+async function parseBandcampDirectUrl() {
+  const url = $("bandcampDirectUrl").value.trim();
+  if (!url) {
+    alert("请先粘贴 Bandcamp 专辑页链接");
+    return;
+  }
+  $("btnParseBandcampUrl").disabled = true;
+  $("searchStatus").textContent = "正在直接解析 Bandcamp 专辑页...";
+  try {
+    const res = await api(`/api/metadata/bandcamp-url?url=${encodeURIComponent(url)}`);
+    if (res.candidate) {
+      // Avoid duplicates by URL
+      const existingIdx = state.candidates.findIndex((c) => c.url === res.candidate.url);
+      if (existingIdx >= 0) {
+        state.candidates[existingIdx] = res.candidate;
+      } else {
+        state.candidates.push(res.candidate);
+      }
+      if (res.candidate.description) {
+        state.bandcampDesc = res.candidate.description;
+        $("btnUseBandcampDesc").classList.remove("hidden");
+      }
+      if (res.cover && !state.webCovers.some((c) => c.url === res.cover.url)) {
+        state.webCovers.push(res.cover);
+        renderCoverPool();
+        probeWebCovers();
+      }
+      renderCandidates();
+      $("searchStatus").textContent = `已成功解析 Bandcamp 专辑《${res.candidate.title}》并加入候选列表（点击“选用”即可套用）。`;
+      $("bandcampDirectUrl").value = "";
+    }
+  } catch (e) {
+    alert("解析 Bandcamp 链接失败：" + e.message);
+    $("searchStatus").textContent = "Bandcamp 直链解析失败。";
+  } finally {
+    $("btnParseBandcampUrl").disabled = false;
+  }
+}
+
 // ---------- Step 1: Search Metadata ----------
 async function doSearch() {
   const album = $("searchAlbum").value.trim();
@@ -339,6 +389,7 @@ function applyCandidate(idx, overrideDate = null) {
   renderCandidates();
 
   $("fTitle").value = c.title || "";
+  autoResizeTextarea($("fTitle"));
   $("fType").value = c.release_type || "专辑";
   $("fCompany").value = c.normalized_label || c.label || "";
   $("fDate").value = overrideDate || c.release_date || "";
@@ -639,7 +690,7 @@ function renderTracks() {
     tr.innerHTML = `
       <td><input type="number" min="1" value="${t.disc || 1}" style="width:48px;padding:5px 6px;" data-k="disc" /></td>
       <td><input type="number" min="1" value="${t.track_number || idx + 1}" style="width:48px;padding:5px 6px;" data-k="track_number" /></td>
-      <td><input type="text" value="${escapeHtml(t.title || "")}" data-k="title" style="padding:6px 8px;" /></td>
+      <td><textarea class="auto-wrap-input" rows="1" data-k="title">${escapeHtml(t.title || "")}</textarea></td>
       <td>${fmtDuration(t.duration_sec)}</td>
       <td>
         <div class="track-artist-cell">
@@ -679,10 +730,20 @@ function renderTracks() {
       });
     }
 
-    tr.querySelectorAll("input[data-k]").forEach((inp) => {
+    tr.querySelectorAll("input[data-k], textarea[data-k]").forEach((inp) => {
+      if (inp.tagName === "TEXTAREA") {
+        setTimeout(() => autoResizeTextarea(inp), 0);
+        inp.addEventListener("input", () => {
+          if (inp.value.includes("\n")) {
+            inp.value = inp.value.replace(/[\r\n]+/g, " ");
+          }
+          autoResizeTextarea(inp);
+          t[inp.dataset.k] = inp.value;
+        });
+      }
       inp.addEventListener("change", () => {
         const k = inp.dataset.k;
-        t[k] = k === "title" ? inp.value : parseInt(inp.value, 10) || 1;
+        t[k] = k === "title" ? inp.value.replace(/[\r\n]+/g, " ").trim() : parseInt(inp.value, 10) || 1;
       });
     });
 
@@ -867,19 +928,24 @@ function openLightbox(src, caption) {
   $("lightboxModal").classList.remove("hidden");
 }
 
-// ---------- NCM Artist Picker Modal (Match BEFORE Confirming Add) ----------
+// ---------- NCM Artist Picker Modal (Match BEFORE Confirming Add + Full Pagination) ----------
 function openArtistPicker(target, initialQuery = "") {
   state.artistPickerTarget = target;
+  state.artistSearchPage = 1;
+  state.artistSearchTotalPages = 1;
+  state.artistSearchTotal = 0;
   const isTrack = target.type === "add-track" || target.type === "edit-track";
   $("artistModalTitle").textContent = isTrack
     ? "检索并添加单曲艺人（关联网易云 ID）"
     : "检索并添加专辑艺人（关联网易云 ID）";
   $("ncmArtistQuery").value = initialQuery || "";
+  $("ncmArtistSummary").classList.add("hidden");
+  $("ncmArtistPagination").classList.add("hidden");
   $("ncmArtistResults").innerHTML = `<div class="empty-cell">输入艺人名或网易云数字 ID 点击搜索</div>`;
   $("ncmUnlinkedFooter").classList.add("hidden");
   $("artistModal").classList.remove("hidden");
   setTimeout(() => $("ncmArtistQuery").focus(), 30);
-  if (initialQuery) searchNcmArtists();
+  if (initialQuery) searchNcmArtists(1);
 }
 
 function renderUnlinkedFooter(queryText, hasResults) {
@@ -909,19 +975,104 @@ function renderUnlinkedFooter(queryText, hasResults) {
   });
 }
 
-async function searchNcmArtists() {
+function buildPageRange(current, total) {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, i) => i + 1);
+  }
+  const pages = [1];
+  const start = Math.max(2, current - 2);
+  const end = Math.min(total - 1, current + 2);
+  if (start > 2) pages.push("...");
+  for (let p = start; p <= end; p++) pages.push(p);
+  if (end < total - 1) pages.push("...");
+  pages.push(total);
+  return pages;
+}
+
+function renderArtistPagination() {
+  const bar = $("ncmArtistPagination");
+  const totalPages = state.artistSearchTotalPages;
+  const page = state.artistSearchPage;
+  if (totalPages <= 1) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  const range = buildPageRange(page, totalPages);
+  const pageBtnsHtml = range
+    .map((item) => {
+      if (item === "...") return `<span class="page-ellipsis">…</span>`;
+      return `<button type="button" class="page-btn ${item === page ? "active" : ""}" data-page="${item}">${item}</button>`;
+    })
+    .join("");
+
+  bar.innerHTML = `
+    <button type="button" class="page-btn" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>
+    ${pageBtnsHtml}
+    <button type="button" class="page-btn" data-page="${page + 1}" ${page >= totalPages ? "disabled" : ""}>下一页</button>
+    <span class="page-jump-wrap">
+      跳至
+      <input type="number" id="ncmPageJumpInput" min="1" max="${totalPages}" value="${page}" />
+      / ${totalPages} 页
+      <button type="button" class="page-btn" id="btnNcmPageJump">跳转</button>
+    </span>
+  `;
+
+  bar.querySelectorAll("button[data-page]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetPage = parseInt(btn.dataset.page, 10);
+      if (targetPage >= 1 && targetPage <= totalPages && targetPage !== page) {
+        searchNcmArtists(targetPage);
+      }
+    });
+  });
+
+  const doJump = () => {
+    const val = parseInt($("ncmPageJumpInput").value, 10);
+    if (val >= 1 && val <= totalPages && val !== page) {
+      searchNcmArtists(val);
+    }
+  };
+  $("btnNcmPageJump").addEventListener("click", doJump);
+  $("ncmPageJumpInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      doJump();
+    }
+  });
+}
+
+async function searchNcmArtists(page = 1) {
   const q = $("ncmArtistQuery").value.trim();
   if (!q) return;
-  $("ncmArtistResults").innerHTML = `<div class="empty-cell">检索网易云艺人中...</div>`;
+  state.artistSearchQuery = q;
+  state.artistSearchPage = page;
+
+  $("ncmArtistResults").innerHTML = `<div class="empty-cell">检索网易云艺人中（第 ${page} 页）...</div>`;
+  $("ncmArtistPagination").classList.add("hidden");
   $("ncmUnlinkedFooter").classList.add("hidden");
 
   try {
-    const list = await api(`/api/ncm/artists?q=${encodeURIComponent(q)}`);
+    const data = await api(
+      `/api/ncm/artists?q=${encodeURIComponent(q)}&page=${page}&page_size=20`
+    );
+    const list = data.items || [];
+    state.artistSearchTotal = data.total || list.length;
+    state.artistSearchTotalPages = data.total_pages || 1;
+    state.artistSearchPage = data.page || page;
+
     if (!list.length) {
+      $("ncmArtistSummary").classList.add("hidden");
       $("ncmArtistResults").innerHTML = `<div class="empty-cell">未找到匹配的网易云艺人</div>`;
       renderUnlinkedFooter(q, false);
       return;
     }
+
+    $("ncmArtistSummary").textContent =
+      `共找到 ${state.artistSearchTotal} 位相关艺人，当前第 ${state.artistSearchPage} / ${state.artistSearchTotalPages} 页` +
+      (state.artistSearchPage === 1 ? "（完全同名艺人已自动置顶）" : "");
+    $("ncmArtistSummary").classList.remove("hidden");
+
     $("ncmArtistResults").innerHTML = "";
     list.forEach((c) => {
       const row = document.createElement("div");
@@ -933,7 +1084,7 @@ async function searchNcmArtists() {
       row.innerHTML = `
         <img src="${escapeHtml(c.avatar || "")}" alt="" />
         <div class="artist-result-info">
-          <div class="artist-result-name">${escapeHtml(c.name)} <span style="font-size:12px;color:#667085">ID: ${escapeHtml(c.id)}</span></div>
+          <div class="artist-result-name">${escapeHtml(c.name)} <span style="font-size:12px;color:#667085">ID: ${escapeHtml(c.id)} · 专辑数: ${c.album_size}</span></div>
           <div class="artist-result-sub">${escapeHtml(works)}</div>
           <div class="artist-result-sub"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">打开网易云艺人主页核实 ↗</a></div>
         </div>
@@ -942,8 +1093,13 @@ async function searchNcmArtists() {
       row.querySelector("button").addEventListener("click", () => bindSelectedNcmArtist(c, q));
       $("ncmArtistResults").appendChild(row);
     });
+
+    renderArtistPagination();
     renderUnlinkedFooter(q, true);
+    const contentEl = $("artistModal").querySelector(".modal-content");
+    if (contentEl) contentEl.scrollTop = 0;
   } catch (e) {
+    $("ncmArtistSummary").classList.add("hidden");
     $("ncmArtistResults").innerHTML = `<div class="cover-warn">检索出错: ${escapeHtml(e.message)}</div>`;
     renderUnlinkedFooter(q, false);
   }
@@ -1051,9 +1207,48 @@ function mergeTrackArtists(track, isVA) {
   return merged;
 }
 
-// ---------- Step 4: Autofill ----------
+// ---------- Step 4: Autofill (with Unlinked Artist Warning) ----------
+function collectUnlinkedArtistWarnings(payload) {
+  const warnings = [];
+  const albumUnlinked = (payload.artists || []).filter((a) => !a.ncm_id || a.unlinked);
+  if (albumUnlinked.length) {
+    warnings.push({
+      scope: "专辑艺人",
+      names: albumUnlinked.map((a) => a.name),
+    });
+  }
+  const albumUnlinkedNames = new Set(albumUnlinked.map((a) => a.name.toLowerCase()));
+  (payload.tracks || []).forEach((t, idx) => {
+    const trUnlinked = (t.artists || []).filter(
+      (a) => (!a.ncm_id || a.unlinked) && !albumUnlinkedNames.has((a.name || "").toLowerCase())
+    );
+    if (trUnlinked.length) {
+      warnings.push({
+        scope: `Disc ${t.disc || 1} #${t.track_number || idx + 1}《${t.title || "未命名"}》`,
+        names: trUnlinked.map((a) => a.name),
+      });
+    }
+  });
+  return warnings;
+}
+
+async function executeAutofill(payload) {
+  $("btnStartAutofill").disabled = true;
+  try {
+    await api("/api/upload/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    startPollingStatus();
+  } catch (e) {
+    alert("启动填表失败：" + e.message);
+    $("btnStartAutofill").disabled = false;
+  }
+}
+
 async function startAutofill() {
-  const title = $("fTitle").value.trim();
+  const title = $("fTitle").value.replace(/[\r\n]+/g, " ").trim();
   if (!title) {
     alert("请先填写专辑名");
     return;
@@ -1087,18 +1282,20 @@ async function startAutofill() {
     is_various_artists: isVA,
   };
 
-  $("btnStartAutofill").disabled = true;
-  try {
-    await api("/api/upload/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    startPollingStatus();
-  } catch (e) {
-    alert("启动填表失败：" + e.message);
-    $("btnStartAutofill").disabled = false;
+  const unlinkedWarnings = collectUnlinkedArtistWarnings(payload);
+  if (unlinkedWarnings.length) {
+    state.pendingAutofillPayload = payload;
+    $("unlinkedWarnList").innerHTML = unlinkedWarnings
+      .map(
+        (w) =>
+          `<div class="unlinked-warn-item">• <strong>${escapeHtml(w.scope)}</strong>：${escapeHtml(w.names.join("、"))}（未关联艺人链接）</div>`
+      )
+      .join("");
+    $("unlinkedWarnModal").classList.remove("hidden");
+    return;
   }
+
+  await executeAutofill(payload);
 }
 
 function startPollingStatus() {
@@ -1190,6 +1387,15 @@ async function saveSettings() {
 $("btnSearch").addEventListener("click", doSearch);
 $("searchAlbum").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
 $("searchArtist").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
+$("btnParseBandcampUrl").addEventListener("click", parseBandcampDirectUrl);
+$("bandcampDirectUrl").addEventListener("keydown", (e) => { if (e.key === "Enter") parseBandcampDirectUrl(); });
+
+$("fTitle").addEventListener("input", () => {
+  if ($("fTitle").value.includes("\n")) {
+    $("fTitle").value = $("fTitle").value.replace(/[\r\n]+/g, " ");
+  }
+  autoResizeTextarea($("fTitle"));
+});
 
 $("btnSetNoLabel").addEventListener("click", () => {
   $("fCompany").value = "No Label";
@@ -1281,12 +1487,36 @@ $("btnOpenSettings").addEventListener("click", openSettingsModal);
 $("btnSaveSettings").addEventListener("click", saveSettings);
 $("closeSettingsModal").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
 
-$("btnSearchNcmArtist").addEventListener("click", searchNcmArtists);
-$("ncmArtistQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") searchNcmArtists(); });
+$("btnSearchNcmArtist").addEventListener("click", () => searchNcmArtists(1));
+$("ncmArtistQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") searchNcmArtists(1); });
 $("closeArtistModal").addEventListener("click", () => $("artistModal").classList.add("hidden"));
 $("closeLightbox").addEventListener("click", () => $("lightboxModal").classList.add("hidden"));
-$("lightboxModal").addEventListener("click", (e) => {
-  if (e.target === $("lightboxModal")) $("lightboxModal").classList.add("hidden");
+$("closeUnlinkedWarnModal").addEventListener("click", () => $("unlinkedWarnModal").classList.add("hidden"));
+$("btnCancelAutofillUnlinked").addEventListener("click", () => {
+  $("unlinkedWarnModal").classList.add("hidden");
+  $("albumArtistsList").scrollIntoView({ behavior: "smooth", block: "center" });
+});
+$("btnConfirmAutofillUnlinked").addEventListener("click", async () => {
+  $("unlinkedWarnModal").classList.add("hidden");
+  if (state.pendingAutofillPayload) {
+    const p = state.pendingAutofillPayload;
+    state.pendingAutofillPayload = null;
+    await executeAutofill(p);
+  }
+});
+
+// Close any modal on backdrop click or Escape key
+["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "unlinkedWarnModal"].forEach((id) => {
+  $(id).addEventListener("click", (e) => {
+    if (e.target === $(id)) $(id).classList.add("hidden");
+  });
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "unlinkedWarnModal"].forEach((id) => {
+      $(id).classList.add("hidden");
+    });
+  }
 });
 
 init();

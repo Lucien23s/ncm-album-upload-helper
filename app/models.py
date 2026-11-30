@@ -151,6 +151,14 @@ class NcmArtistCandidate(BaseModel):
     url: str
 
 
+class NcmArtistSearchResponse(BaseModel):
+    items: List[NcmArtistCandidate] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+    total_pages: int = 1
+
+
 class AlbumUploadPayload(BaseModel):
     title: str
     subtitle: str = ""

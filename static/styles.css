@@ -232,6 +232,10 @@ input:focus, select:focus, textarea:focus {
   border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: middle;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.45;
 }
 .data-table th {
   background: #f8fafc;
@@ -428,21 +432,32 @@ input:focus, select:focus, textarea:focus {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: rgba(15, 23, 42, 0.6);
+  background: rgba(15, 23, 42, 0.62);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 18px;
+  padding: 28px 48px;
+}
+.modal-shell {
+  position: relative;
+  width: 100%;
+  max-width: 720px;
+  display: flex;
+  flex-direction: column;
+}
+.lightbox-shell {
+  width: auto;
+  max-width: 90vw;
 }
 .modal-content {
   background: #fff;
   border-radius: 12px;
   padding: 18px 20px;
   width: 100%;
-  max-width: 680px;
-  max-height: 88vh;
+  max-height: 86vh;
   overflow-y: auto;
   position: relative;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.3);
 }
 .modal-header {
   display: flex;
@@ -451,14 +466,36 @@ input:focus, select:focus, textarea:focus {
   margin-bottom: 12px;
 }
 .modal-header h3 { margin: 0; font-size: 16px; }
-.modal-close {
-  border: none;
-  background: #f1f5f9;
-  width: 28px;
-  height: 28px;
+.modal-close-outer {
+  position: absolute;
+  top: -12px;
+  right: -42px;
+  z-index: 110;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  background: rgba(15, 23, 42, 0.85);
+  color: #fff;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   cursor: pointer;
-  font-size: 14px;
+  font-size: 16px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  transition: transform 0.12s, background 0.12s;
+}
+.modal-close-outer:hover {
+  background: var(--primary);
+  transform: scale(1.08);
+}
+@media (max-width: 820px) {
+  .modal { padding: 24px 18px; }
+  .modal-close-outer {
+    top: -14px;
+    right: -10px;
+  }
 }
 
 .lightbox-content {
@@ -474,15 +511,11 @@ input:focus, select:focus, textarea:focus {
   object-fit: contain;
   border-radius: 6px;
 }
-.lightbox-content .modal-close {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-}
 .lightbox-caption {
   margin-top: 8px;
   font-size: 13px;
   color: #cbd5e1;
+  word-break: break-word;
 }
 
 .artist-results {
@@ -823,6 +856,113 @@ input:focus, select:focus, textarea:focus {
   background: #fee2e2;
   color: #b91c1c;
   font-weight: 700;
+}
+
+.direct-url-bar {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.direct-url-bar input {
+  flex: 1;
+  min-width: 240px;
+  font-size: 13px;
+  padding: 6px 10px;
+}
+
+.auto-wrap-input {
+  resize: none;
+  overflow: hidden;
+  min-height: 38px;
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+#tracksBody .auto-wrap-input {
+  min-height: 32px;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+
+.artist-result-info {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.artist-result-name, .artist-result-sub {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.pagination-bar {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.page-btn {
+  min-width: 32px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid #d0d5dd;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.page-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.page-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+.page-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.page-ellipsis {
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.page-jump-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.page-jump-wrap input {
+  width: 52px;
+  padding: 3px 6px;
+  font-size: 12px;
+  text-align: center;
+}
+
+.unlinked-warn-list {
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid #fed7aa;
+  background: #fff7ed;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+  color: #9a3412;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.unlinked-warn-item {
+  word-break: break-word;
 }
 
 .hidden { display: none !important; }
