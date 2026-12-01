@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.22
+// @version      2.0.23
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -325,21 +325,33 @@
     } catch (_) {}
   }
 
+  function normalizeSettingsObject(rawObj) {
+    const merged = { ...DEFAULT_SETTINGS, ...(rawObj && typeof rawObj === "object" ? rawObj : {}) };
+    merged.discogs_token = String(merged.discogs_token || "").trim();
+    merged.spotify_client_id = String(merged.spotify_client_id || "").trim();
+    merged.spotify_client_secret = String(merged.spotify_client_secret || "").trim();
+    merged.source_priority = normalizeSourcePriority(merged.source_priority);
+    const thrCover = parseFloat(merged.cover_stretch_threshold);
+    merged.cover_stretch_threshold = Number.isFinite(thrCover) && thrCover >= 1.0 && thrCover <= 2.0 ? thrCover : 1.15;
+    merged.cover_min_size = 600;
+    merged.default_genre = NCM_GENRES.includes(merged.default_genre) ? merged.default_genre : "电子";
+    merged.default_language = isValidNcmLanguage(merged.default_language) ? String(merged.default_language).trim() : "纯音乐";
+    merged.default_title_format = ["title_all", "title_rym", "lower", "upper"].includes(merged.default_title_format)
+      ? merged.default_title_format
+      : "title_all";
+    merged.custom_uppercase_words = String(merged.custom_uppercase_words || "").trim();
+    merged.track_number_mode = merged.track_number_mode === "continuous" ? "continuous" : "per_disc";
+    const thrMatch = Number(merged.match_warn_threshold);
+    merged.match_warn_threshold = Number.isFinite(thrMatch) && thrMatch >= 50 && thrMatch <= 100 ? thrMatch : 95;
+    return merged;
+  }
+
   function loadSettings() {
-    const raw = { ...DEFAULT_SETTINGS, ...(storeGet(STORAGE_SETTINGS_KEY, {}) || {}) };
-    raw.source_priority = normalizeSourcePriority(raw.source_priority);
-    raw.track_number_mode = raw.track_number_mode === "continuous" ? "continuous" : "per_disc";
-    const thr = Number(raw.match_warn_threshold);
-    raw.match_warn_threshold = Number.isFinite(thr) && thr >= 50 && thr <= 100 ? thr : 95;
-    return raw;
+    return normalizeSettingsObject(storeGet(STORAGE_SETTINGS_KEY, {}) || {});
   }
 
   function saveSettingsStore(s) {
-    const merged = { ...DEFAULT_SETTINGS, ...s };
-    merged.source_priority = normalizeSourcePriority(merged.source_priority);
-    merged.track_number_mode = merged.track_number_mode === "continuous" ? "continuous" : "per_disc";
-    const thr = Number(merged.match_warn_threshold);
-    merged.match_warn_threshold = Number.isFinite(thr) && thr >= 50 && thr <= 100 ? thr : 95;
+    const merged = normalizeSettingsObject(s);
     storeSet(STORAGE_SETTINGS_KEY, merged);
     return merged;
   }
@@ -496,6 +508,85 @@
     const res = mergeArtistCache(current, incomingEntries);
     storeSet(STORAGE_ARTIST_CACHE_KEY, res.merged);
     return res;
+  }
+
+  function serializeFullBackup(settingsObj, artistCacheObj) {
+    const sorted = getSortedArtistCacheEntries(artistCacheObj);
+    const artists = {};
+    for (const [key, val] of sorted) {
+      artists[key] = {
+        alias: String(val.alias || key).trim(),
+        ncm_id: String(val.ncm_id || "").trim(),
+        ncm_name: String(val.ncm_name || val.alias || key).trim(),
+      };
+    }
+    return JSON.stringify(
+      {
+        schema: "ncm-album-helper-backup",
+        version: 2,
+        exported_at: new Date().toISOString(),
+        settings: normalizeSettingsObject(settingsObj),
+        artist_cache_count: sorted.length,
+        artists,
+      },
+      null,
+      2
+    );
+  }
+
+  function parseFullBackup(rawText) {
+    let parsed;
+    try {
+      parsed = JSON.parse(String(rawText || ""));
+    } catch (e) {
+      return { ok: false, error: `JSON 格式错误：${e.message}` };
+    }
+    if (!parsed || typeof parsed !== "object") {
+      return { ok: false, error: "备份文件格式无效：根节点必须是 JSON 对象或数组" };
+    }
+
+    const isFullBackup =
+      parsed.schema === "ncm-album-helper-backup" ||
+      (parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings));
+
+    if (isFullBackup) {
+      const settings = normalizeSettingsObject(parsed.settings || {});
+      let entries = {};
+      let count = 0;
+      let skipped = 0;
+      if (parsed.artists && typeof parsed.artists === "object") {
+        const artistRes = parseArtistCacheBackup(
+          JSON.stringify({ schema: "ncm-album-helper-artist-cache", artists: parsed.artists })
+        );
+        if (artistRes.ok) {
+          entries = artistRes.entries;
+          count = artistRes.count;
+          skipped = artistRes.skipped;
+        }
+      }
+      return {
+        ok: true,
+        hasSettings: true,
+        settings,
+        entries,
+        count,
+        skipped,
+        legacyArtistOnly: false,
+      };
+    }
+
+    // Backwards-compatible fallback: legacy artist-cache-only backup JSON
+    const legacy = parseArtistCacheBackup(rawText);
+    if (!legacy.ok) return legacy;
+    return {
+      ok: true,
+      hasSettings: false,
+      settings: null,
+      entries: legacy.entries,
+      count: legacy.count,
+      skipped: legacy.skipped,
+      legacyArtistOnly: true,
+    };
   }
 
   // =========================================================================
@@ -1587,7 +1678,7 @@
           [],
           hasToken
             ? "Discogs Token 无效或已失效，请在⚙️设置页检查（可点输入框右侧「👁」核对是否被浏览器密码自动填充覆盖）"
-            : "Discogs 搜索需要免费 Personal Access Token，请先在⚙️设置页填写后再检索",
+            : "Discogs 官方已于 2026-12-01 停止匿名 API 访问，请先在⚙️设置页填写免费的 Personal Access Token",
           probeStats,
         ];
       }
@@ -1792,8 +1883,14 @@
   }
 
   async function fetchDiscogsByUrl(url, token) {
-    const headers = { "User-Agent": "NCMAlbumUploadHelper/2.0.5" };
-    if (token && token.trim()) headers.Authorization = `Discogs token=${token.trim()}`;
+    const hasToken = !!(token && token.trim());
+    if (!hasToken) {
+      return [null, "Discogs 官方已于 2026-12-01 停止匿名 API 访问，请先在⚙️设置页填写免费的 Personal Access Token 后再解析 Discogs 链接"];
+    }
+    const headers = {
+      "User-Agent": "NCMAlbumUploadHelper/2.0.23",
+      Authorization: `Discogs token=${token.trim()}`,
+    };
 
     const mRel = url.match(/discogs\.com\/(?:[a-z]{2}\/)?release\/(\d+)/i);
     const mMas = url.match(/discogs\.com\/(?:[a-z]{2}\/)?master\/(\d+)/i);
@@ -3364,11 +3461,14 @@
     const amUrl = `https://music.apple.com/us/search?term=${encodeURIComponent(query)}`;
 
     const hasSpotifyKey = !!(settings.spotify_client_id && settings.spotify_client_secret);
+    const hasDiscogsToken = !!(settings.discogs_token && settings.discogs_token.trim());
     const hasLocal = !!(localContext && localContext.files && localContext.files.length);
     const localProfile = hasLocal ? localContext.profile || buildLocalAudioProfile(localContext.files) : null;
 
     const [discogsRes, bcRes, spRes, ytmRes, amRes, dzRes, mbRes] = await Promise.all([
-      searchDiscogs(album, artist, settings.discogs_token, 3, hasLocal ? { ...localContext, profile: localProfile } : null),
+      hasDiscogsToken
+        ? searchDiscogs(album, artist, settings.discogs_token, 3, hasLocal ? { ...localContext, profile: localProfile } : null)
+        : Promise.resolve([[], null, null]),
       searchBandcamp(album, artist, 2),
       hasSpotifyKey
         ? searchSpotify(album, artist, settings.spotify_client_id, settings.spotify_client_secret, 2, localProfile)
@@ -3398,9 +3498,19 @@
 
     const priorityOrder = normalizeSourcePriority(settings.source_priority);
     const runByPlatform = {
-      Discogs: { platform: "Discogs", res: discogsRes },
+      Discogs: {
+        platform: "Discogs",
+        res: discogsRes,
+        unconfigured: !hasDiscogsToken,
+        unconfiguredMsg: "需填免费 Token（点击配置）",
+      },
       Bandcamp: { platform: "Bandcamp", res: bcRes },
-      Spotify: { platform: "Spotify", res: [finalSpItems, finalSpErr], unconfigured: !hasSpotifyKey && !spLinkedViaMb },
+      Spotify: {
+        platform: "Spotify",
+        res: [finalSpItems, finalSpErr],
+        unconfigured: !hasSpotifyKey && !spLinkedViaMb,
+        unconfiguredMsg: "未配 API（支持直链）",
+      },
       "YouTube Music": { platform: "YouTube Music", res: ytmRes },
       "Apple Music": { platform: "Apple Music", res: amRes },
       Deezer: { platform: "Deezer", res: dzRes },
@@ -3422,7 +3532,7 @@
           platform: run.platform,
           state: "unconfigured",
           count: 0,
-          message: "未配 API（支持直链）",
+          message: run.unconfiguredMsg || "未配置",
         });
       } else if (err && !items.length) {
         platformStatuses.push({
@@ -6511,8 +6621,15 @@
     .modal-shell { position: relative; width: 100%; max-width: 720px; display: flex; flex-direction: column; }
     .lightbox-shell { width: auto; max-width: 90vw; }
     .modal-content { background: #fff; border-radius: 12px; padding: 18px 20px; width: 100%; max-height: 86vh; overflow-y: auto; box-shadow: 0 20px 50px rgba(15, 23, 42, 0.35); color: #1f2430; }
-    .modal-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+    .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
     .modal-header h3 { margin: 0; font-size: 16px; }
+    .settings-sticky-head {
+      position: sticky; top: -18px; z-index: 6; background: #fff;
+      margin: -18px -18px 12px; padding: 14px 18px 12px;
+      border-bottom: 1px solid #e5e8f0;
+    }
+    .settings-head-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .field-span-all { grid-column: 1 / -1; }
     .modal-close-outer {
       position: absolute; top: -12px; right: -42px; z-index: 10;
       border: 2px solid rgba(255,255,255,0.85); background: rgba(15, 23, 42, 0.88); color: #fff;
@@ -6603,7 +6720,6 @@
             <div class="brand">
               <span class="dot"></span>
               <h1>网易云音乐专辑上传助手</h1>
-              <span class="badge">纯油猴零依赖 · 原生无风控</span>
             </div>
             <div class="topbar-actions">
               <button id="btnOpenSettings" type="button" class="btn btn-secondary btn-sm">⚙️ 设置与记忆库</button>
@@ -7024,24 +7140,33 @@
       <div class="modal-shell">
         <button type="button" class="modal-close-outer" id="closeSettingsModal">✕</button>
         <div class="modal-content">
-          <div class="modal-header"><h3>设置与艺人记忆库</h3></div>
+          <div class="modal-header settings-sticky-head">
+            <h3>设置与艺人记忆库</h3>
+            <div class="settings-head-actions">
+              <button id="btnExportBackup" type="button" class="btn btn-secondary btn-xs" title="导出全部设置、自定义全大写词表、优先级排序与艺人记忆库">📤 导出备份</button>
+              <button id="btnImportBackup" type="button" class="btn btn-secondary btn-xs" title="导入全量设置与记忆库备份（向下兼容旧版仅艺人映射备份）">📥 导入备份</button>
+              <button id="btnSaveSettings" type="button" class="btn btn-primary btn-sm">💾 保存设置</button>
+              <input id="backupImportInput" type="file" accept=".json,application/json" style="display:none;" />
+            </div>
+          </div>
+          <div id="settingsFeedback" class="cache-feedback hidden" style="margin-bottom:10px;"></div>
           <div class="form-grid">
-            <div class="field">
+            <div class="field field-span-all">
               <div class="label-row">
-                <label>Discogs Personal Access Token（Discogs 搜索必填，免费，60次/分）</label>
-                <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener" style="font-size:11px;color:#2563eb;text-decoration:none;white-space:nowrap;">获取 Token ↗</a>
+                <label>Discogs Personal Access Token（2026-12-01 起 Discogs 官方停止匿名 API，需免费 Token，限流 60次/分）</label>
+                <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener" style="font-size:11px;color:#2563eb;text-decoration:none;white-space:nowrap;">获取免费 Token ↗</a>
               </div>
               <div style="display:flex;gap:6px;align-items:center;">
-                <input id="sDiscogsToken" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="粘贴 Discogs Token" style="flex:1;" />
+                <input id="sDiscogsToken" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="前往 Discogs Developers 点 Generate new token 后粘贴到此处" style="flex:1;" />
                 <button id="btnToggleDiscogsToken" type="button" class="btn btn-secondary btn-xs" title="显示 / 隐藏 Token">👁</button>
               </div>
             </div>
+            <div class="field"><label>默认曲风</label><select id="sDefaultGenre"></select></div>
+            <div class="field"><label>默认语种</label><select id="sDefaultLang"></select></div>
             <div class="field">
               <label>封面拉伸阈值（默认 1.15）</label>
               <input id="sThreshold" type="number" step="0.01" min="1.0" max="2.0" />
             </div>
-            <div class="field"><label>默认曲风</label><select id="sDefaultGenre"></select></div>
-            <div class="field"><label>默认语种</label><select id="sDefaultLang"></select></div>
             <div class="field">
               <label>默认格式规范化规则</label>
               <select id="sDefaultTitleFormat">
@@ -7050,10 +7175,6 @@
                 <option value="lower">③ 全部小写</option>
                 <option value="upper">④ 全部大写</option>
               </select>
-            </div>
-            <div class="field">
-              <label>格式规范化 · 自定义全大写词表（可选，逗号/空格分隔）</label>
-              <input id="sCustomUpperWords" type="text" placeholder="如：UR, KMS, EPM, R&S, ACID" />
             </div>
             <div class="field">
               <label>跨碟曲序编号方式</label>
@@ -7080,26 +7201,26 @@
             <button id="btnResetPriority" type="button" class="btn btn-ghost btn-xs">↺ 恢复默认</button>
           </div>
           <div id="sourcePriorityList" class="priority-list"></div>
-          <div style="margin-top:14px;text-align:right;">
-            <button id="btnSaveSettings" type="button" class="btn btn-primary">💾 保存设置</button>
+          <div class="divider"></div>
+          <div class="label-row" style="margin-bottom:4px;flex-wrap:wrap;gap:8px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <h4 class="sub-title" style="margin:0;">格式规范化 · 自定义全大写词表</h4>
+              <span id="customUpperWordsCount" class="cache-count-badge">0 个词</span>
+            </div>
           </div>
+          <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【可选，逗号 / 空格 / 换行分隔；在 Discogs / RYM 规范化时强制保持全大写，随全量备份一同导入导出】</div>
+          <textarea id="sCustomUpperWords" rows="2" placeholder="如：UR, KMS, EPM, R&S, ACID"></textarea>
           <div class="divider"></div>
           <div class="label-row" style="margin-bottom:4px;flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <h4 class="sub-title" style="margin:0;">已记忆的艺人映射</h4>
               <span id="artistCacheCount" class="cache-count-badge">0 条</span>
             </div>
-            <div style="display:flex;gap:6px;align-items:center;">
-              <button id="btnExportArtistCache" type="button" class="btn btn-secondary btn-xs">📤 导出备份</button>
-              <button id="btnImportArtistCache" type="button" class="btn btn-secondary btn-xs">📥 导入备份</button>
-              <input id="artistCacheImportInput" type="file" accept=".json,application/json" style="display:none;" />
-            </div>
           </div>
           <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【按艺人名字典序排列，映射方式：搜索关键词 → 网易云数据库中艺人名 (ID: XXX)】</div>
           <div class="cache-toolbar">
             <input id="artistCacheSearch" type="search" placeholder="🔍 搜索已记忆的艺人别名、网易云艺人名或 ID" />
           </div>
-          <div id="artistCacheFeedback" class="cache-feedback hidden"></div>
           <div id="artistCacheList" class="cache-list"></div>
         </div>
       </div>
@@ -7775,7 +7896,10 @@
           el.textContent = `⏳ ${ps.platform}: 重试中...`;
         } else if (ps.state === "unconfigured") {
           el.textContent = `⚙ ${ps.platform}: ${ps.message}`;
-          el.title = "点击打开设置配置 Spotify API（也可直接在上方粘贴 Spotify 专辑直链解析）";
+          el.title =
+            ps.platform === "Discogs"
+              ? "2026-12-01 起 Discogs 停止匿名 API，点击打开设置填写免费 Personal Access Token"
+              : "点击打开设置配置 Spotify API（也可直接在上方粘贴 Spotify 专辑直链解析）";
           el.addEventListener("click", openSettingsModal);
         } else if (ps.state === "error") {
           el.textContent = `⚠ ${ps.platform}: 失败 ↻`;
@@ -9275,8 +9399,8 @@
     }
 
     // --- Settings Modal ---
-    function showArtistCacheFeedback(msg, isError = false) {
-      const box = $("artistCacheFeedback");
+    function showSettingsFeedback(msg, isError = false) {
+      const box = $("settingsFeedback");
       if (!box) return;
       if (!msg) {
         box.classList.add("hidden");
@@ -9286,6 +9410,14 @@
       box.textContent = msg;
       box.classList.toggle("error", !!isError);
       box.classList.remove("hidden");
+    }
+
+    function updateCustomUpperWordsCount() {
+      const el = $("customUpperWordsCount");
+      const inp = $("sCustomUpperWords");
+      if (!el || !inp) return;
+      const cnt = parseCustomUppercaseSet(inp.value).size;
+      el.textContent = `共 ${cnt} 个词`;
     }
 
     function renderArtistCacheList() {
@@ -9372,8 +9504,7 @@
       });
     }
 
-    function openSettingsModal() {
-      const s = state.settings;
+    function populateSettingsForm(s) {
       $("sDiscogsToken").type = "password";
       $("sDiscogsToken").value = s.discogs_token || "";
       $("sThreshold").value = s.cover_stretch_threshold || 1.15;
@@ -9381,6 +9512,7 @@
       populateSettingsDefaultLangSelect(isValidNcmLanguage(s.default_language) ? s.default_language : "纯音乐");
       $("sDefaultTitleFormat").value = s.default_title_format || "title_all";
       $("sCustomUpperWords").value = s.custom_uppercase_words || "";
+      updateCustomUpperWordsCount();
       $("sTrackNumberMode").value = s.track_number_mode === "continuous" ? "continuous" : "per_disc";
       const curThr = Number(s.match_warn_threshold);
       $("sMatchWarnThreshold").value = String([90, 95, 98, 100].includes(curThr) ? curThr : 95);
@@ -9388,8 +9520,68 @@
       $("sSpotifySecret").value = s.spotify_client_secret || "";
       state.settingsPriorityDraft = [...normalizeSourcePriority(s.source_priority)];
       renderSourcePriorityList();
+    }
+
+    function collectSettingsFromModal() {
+      return normalizeSettingsObject({
+        discogs_token: $("sDiscogsToken").value.trim(),
+        spotify_client_id: $("sSpotifyId").value.trim(),
+        spotify_client_secret: $("sSpotifySecret").value.trim(),
+        source_priority: [...state.settingsPriorityDraft],
+        cover_stretch_threshold: parseFloat($("sThreshold").value) || 1.15,
+        cover_min_size: 600,
+        default_genre: $("sDefaultGenre").value || "电子",
+        default_language: isValidNcmLanguage($("sDefaultLang").value) ? $("sDefaultLang").value : "纯音乐",
+        default_title_format: $("sDefaultTitleFormat").value || "title_all",
+        custom_uppercase_words: $("sCustomUpperWords").value.trim(),
+        track_number_mode: $("sTrackNumberMode").value === "continuous" ? "continuous" : "per_disc",
+        match_warn_threshold: parseInt($("sMatchWarnThreshold").value, 10) || 95,
+      });
+    }
+
+    function applySettingsToWorkbench(prevTrackNumberMode) {
+      state.albumGenres = [state.settings.default_genre];
+      renderAlbumGenrePicker();
+      state.albumLanguages = [state.settings.default_language];
+      $("fLanguage").value = state.albumLanguages.join(",");
+      renderAlbumLangPicker();
+      $("trackTitleFormatSelect").value = state.settings.default_title_format;
+      updateSourcesLabel();
+      if (state.tracks.length && prevTrackNumberMode !== state.settings.track_number_mode) {
+        state.tracks = renumberTracks(state.tracks, state.settings.track_number_mode);
+      }
+      if (state.candidates.length) {
+        const prevSel = state.candidates[state.selectedCandidateIdx] || null;
+        const expandedObjs = new Set([...state.expandedCandTracks].map((i) => state.candidates[i]).filter(Boolean));
+        sortCandidatesByPriority(state.candidates, state.settings.source_priority);
+        if (prevSel) {
+          const nextIdx = state.candidates.findIndex((c) => c.url === prevSel.url && c.platform === prevSel.platform);
+          state.selectedCandidateIdx = nextIdx >= 0 ? nextIdx : 0;
+        }
+        state.expandedCandTracks = new Set();
+        state.candidates.forEach((c, i) => {
+          if (expandedObjs.has(c)) state.expandedCandTracks.add(i);
+        });
+        if (state.localFiles.length) {
+          refreshLocalCandidateMatching(false);
+        } else {
+          renderCandidates();
+        }
+      }
+      if (state.platformStatuses.length) {
+        const pMap = getSourcePriorityMap(state.settings.source_priority);
+        state.platformStatuses.sort((a, b) => (pMap[a.platform] ?? 99) - (pMap[b.platform] ?? 99));
+        renderPlatformStatuses();
+      }
+      renderExtCheckMenu();
+      renderAlbumDescMenu();
+      renderTracks();
+    }
+
+    function openSettingsModal() {
+      populateSettingsForm(state.settings);
       if ($("artistCacheSearch")) $("artistCacheSearch").value = "";
-      showArtistCacheFeedback("");
+      showSettingsFeedback("");
       renderArtistCacheList();
       $("settingsModal").classList.remove("hidden");
     }
@@ -9873,72 +10065,23 @@
     });
     $("btnSaveSettings").addEventListener("click", () => {
       const prevTrackNumberMode = state.settings.track_number_mode || "per_disc";
-      state.settings = saveSettingsStore({
-        discogs_token: $("sDiscogsToken").value.trim(),
-        spotify_client_id: $("sSpotifyId").value.trim(),
-        spotify_client_secret: $("sSpotifySecret").value.trim(),
-        source_priority: [...state.settingsPriorityDraft],
-        cover_stretch_threshold: parseFloat($("sThreshold").value) || 1.15,
-        cover_min_size: 600,
-        default_genre: $("sDefaultGenre").value || "电子",
-        default_language: isValidNcmLanguage($("sDefaultLang").value) ? $("sDefaultLang").value : "纯音乐",
-        default_title_format: $("sDefaultTitleFormat").value || "title_all",
-        custom_uppercase_words: $("sCustomUpperWords").value.trim(),
-        track_number_mode: $("sTrackNumberMode").value === "continuous" ? "continuous" : "per_disc",
-        match_warn_threshold: parseInt($("sMatchWarnThreshold").value, 10) || 95,
-      });
-      state.albumGenres = [state.settings.default_genre];
-      renderAlbumGenrePicker();
-      state.albumLanguages = [state.settings.default_language];
-      $("fLanguage").value = state.albumLanguages.join(",");
-      renderAlbumLangPicker();
-      $("trackTitleFormatSelect").value = state.settings.default_title_format;
-      updateSourcesLabel();
-      if (state.tracks.length && prevTrackNumberMode !== state.settings.track_number_mode) {
-        state.tracks = renumberTracks(state.tracks, state.settings.track_number_mode);
-      }
-      if (state.candidates.length) {
-        const prevSel = state.candidates[state.selectedCandidateIdx] || null;
-        const expandedObjs = new Set([...state.expandedCandTracks].map((i) => state.candidates[i]).filter(Boolean));
-        sortCandidatesByPriority(state.candidates, state.settings.source_priority);
-        if (prevSel) {
-          const nextIdx = state.candidates.findIndex((c) => c.url === prevSel.url && c.platform === prevSel.platform);
-          state.selectedCandidateIdx = nextIdx >= 0 ? nextIdx : 0;
-        }
-        state.expandedCandTracks = new Set();
-        state.candidates.forEach((c, i) => {
-          if (expandedObjs.has(c)) state.expandedCandTracks.add(i);
-        });
-        if (state.localFiles.length) {
-          refreshLocalCandidateMatching(false);
-        } else {
-          renderCandidates();
-        }
-      }
-      if (state.platformStatuses.length) {
-        const pMap = getSourcePriorityMap(state.settings.source_priority);
-        state.platformStatuses.sort((a, b) => (pMap[a.platform] ?? 99) - (pMap[b.platform] ?? 99));
-        renderPlatformStatuses();
-      }
-      renderExtCheckMenu();
-      renderAlbumDescMenu();
-      renderTracks();
+      state.settings = saveSettingsStore(collectSettingsFromModal());
+      applySettingsToWorkbench(prevTrackNumberMode);
       $("settingsModal").classList.add("hidden");
       alert("设置已保存！");
     });
 
+    $("sCustomUpperWords").addEventListener("input", updateCustomUpperWordsCount);
     $("artistCacheSearch").addEventListener("input", renderArtistCacheList);
 
-    $("btnExportArtistCache").addEventListener("click", () => {
-      const sorted = getSortedArtistCacheEntries(state.artistCache, "");
-      if (!sorted.length) {
-        showArtistCacheFeedback("当前尚无已记忆的艺人映射，无需导出。", true);
-        return;
-      }
-      const jsonText = serializeArtistCacheBackup(state.artistCache);
+    $("btnExportBackup").addEventListener("click", () => {
+      const currentSettings = collectSettingsFromModal();
+      const sortedArtists = getSortedArtistCacheEntries(state.artistCache, "");
+      const wordCount = parseCustomUppercaseSet(currentSettings.custom_uppercase_words).size;
+      const jsonText = serializeFullBackup(currentSettings, state.artistCache);
       const now = new Date();
       const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
-      const filename = `ncm-artist-cache-${stamp}.json`;
+      const filename = `ncm-helper-backup-${stamp}.json`;
       const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
       const urlApi = (uiWin && uiWin.URL) || URL;
       const blobUrl = urlApi.createObjectURL(blob);
@@ -9951,34 +10094,51 @@
       // never intercepts it into /#blob:... (404).
       a.click();
       setTimeout(() => urlApi.revokeObjectURL(blobUrl), 10000);
-      showArtistCacheFeedback(`已导出 ${sorted.length} 条艺人映射备份：${filename}`, false);
+      showSettingsFeedback(
+        `已导出全量配置与记忆库备份：${filename}（含全部设置、${wordCount} 个自定义全大写词、${sortedArtists.length} 条艺人映射）`,
+        false
+      );
     });
 
-    $("btnImportArtistCache").addEventListener("click", () => {
-      $("artistCacheImportInput").value = "";
-      $("artistCacheImportInput").click();
+    $("btnImportBackup").addEventListener("click", () => {
+      $("backupImportInput").value = "";
+      $("backupImportInput").click();
     });
 
-    $("artistCacheImportInput").addEventListener("change", async (e) => {
+    $("backupImportInput").addEventListener("change", async (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
       try {
         const text = await file.text();
-        const parsed = parseArtistCacheBackup(text);
+        const parsed = parseFullBackup(text);
         if (!parsed.ok) {
-          showArtistCacheFeedback(`导入失败：${parsed.error}`, true);
+          showSettingsFeedback(`导入失败：${parsed.error}`, true);
           return;
         }
-        const res = importArtistCacheStore(parsed.entries);
+        const prevTrackNumberMode = state.settings.track_number_mode || "per_disc";
+        if (parsed.hasSettings && parsed.settings) {
+          state.settings = saveSettingsStore(parsed.settings);
+          populateSettingsForm(state.settings);
+          applySettingsToWorkbench(prevTrackNumberMode);
+        }
+        const res = importArtistCacheStore(parsed.entries || {});
         state.artistCache = res.merged;
         renderArtistCacheList();
         const skipNote = parsed.skipped ? `，忽略无效 ${parsed.skipped} 条` : "";
-        showArtistCacheFeedback(
-          `导入成功：新增 ${res.added} 条，更新 ${res.updated} 条，未变化 ${res.unchanged} 条${skipNote}（当前共 ${res.total} 条）。`,
-          false
-        );
+        if (parsed.hasSettings) {
+          const wordCount = parseCustomUppercaseSet(state.settings.custom_uppercase_words).size;
+          showSettingsFeedback(
+            `全量导入成功：已恢复全部设置（含 ${wordCount} 个自定义全大写词与资料源优先级），艺人映射新增 ${res.added} 条、更新 ${res.updated} 条、未变化 ${res.unchanged} 条${skipNote}（当前共 ${res.total} 条）。`,
+            false
+          );
+        } else {
+          showSettingsFeedback(
+            `导入成功（兼容旧版艺人映射备份，未修改其他设置）：新增 ${res.added} 条，更新 ${res.updated} 条，未变化 ${res.unchanged} 条${skipNote}（当前共 ${res.total} 条）。`,
+            false
+          );
+        }
       } catch (err) {
-        showArtistCacheFeedback(`读取备份文件失败：${err.message}`, true);
+        showSettingsFeedback(`读取备份文件失败：${err.message}`, true);
       } finally {
         e.target.value = "";
       }
