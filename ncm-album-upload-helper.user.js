@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.9
+// @version      2.0.10
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -4383,22 +4383,39 @@
 
     .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: start; }
     .field > label { display: flex; align-items: center; height: 26px; font-size: 12px; font-weight: 600; color: #475467; margin-bottom: 5px; }
-    .label-row { display: flex; align-items: center; justify-content: space-between; height: 26px; margin-bottom: 5px; gap: 6px; }
+    .label-row { position: relative; display: flex; align-items: center; justify-content: space-between; height: 26px; margin-bottom: 5px; gap: 6px; }
     .label-row label { margin-bottom: 0; font-size: 12px; font-weight: 600; color: #475467; white-space: nowrap; }
 
-    .title-fmt-wrap { position: relative; display: inline-flex; align-items: center; gap: 4px; }
+    .title-fmt-wrap { display: inline-flex; align-items: center; gap: 4px; }
     .title-fmt-menu {
-      position: absolute; top: calc(100% + 4px); right: 0; z-index: 45;
-      min-width: 355px; background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
+      position: absolute; top: calc(100% + 4px); left: 0; right: auto; z-index: 45;
+      width: max-content; min-width: 300px; max-width: min(440px, calc(100vw - 88px));
+      background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
       box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16); padding: 6px;
       display: flex; flex-direction: column; gap: 4px;
     }
     .title-fmt-opt {
-      text-align: left; padding: 6px 9px; border: none; border-radius: 6px;
-      background: transparent; color: #1f2430; font-size: 12px; cursor: pointer; font-family: inherit;
+      text-align: left; padding: 6px 10px; border: none; border-radius: 6px;
+      background: transparent; color: #1f2430; font-size: 12px; line-height: 1.4;
+      white-space: normal; cursor: pointer; font-family: inherit;
     }
     .title-fmt-opt:hover { background: #fff1f2; color: #b91c1c; }
     .title-fmt-opt.restore { border-top: 1px solid #e5e8f0; margin-top: 2px; padding-top: 7px; color: #2563eb; font-weight: 600; }
+
+    .ext-check-wrap { position: relative; display: inline-flex; align-items: center; }
+    .ext-check-menu {
+      position: absolute; top: calc(100% + 4px); right: 0; left: auto; z-index: 45;
+      min-width: 235px; background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
+      box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16); padding: 6px;
+      display: flex; flex-direction: column; gap: 3px;
+    }
+    .ext-check-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 7px 10px; border-radius: 6px; text-decoration: none;
+      color: #1f2430; font-size: 12px; font-weight: 600; white-space: nowrap;
+    }
+    .ext-check-item:hover { background: #eff6ff; color: #1d4ed8; }
+    .ext-check-tag { font-size: 11px; color: #64748b; font-weight: 400; }
 
     .cand-cell { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
     .cand-cell-val { flex: 1; min-width: 0; }
@@ -4632,15 +4649,13 @@
             <section class="card">
               <div class="card-header">
                 <h2>① 多平台查资料 & 候选对比</h2>
-                <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                  <a id="bcSearchLink" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">🔗 去 Bandcamp 核对</a>
-                  <a id="ytmSearchLink" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">🔗 去 YouTube Music 核对</a>
-                  <a id="amSearchLink" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">🔗 去 Apple Music 核对</a>
-                  <a id="rymLink" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">🔗 去 RateYourMusic 核对分类</a>
+                <div id="extCheckWrap" class="ext-check-wrap hidden">
+                  <button id="btnExtCheckMenu" type="button" class="btn btn-ghost btn-sm">🔗 去未命中平台核对 ▾</button>
+                  <div id="extCheckMenu" class="ext-check-menu hidden"></div>
                 </div>
               </div>
               <div class="search-bar">
-                <input id="searchAlbum" type="text" placeholder="输入专辑名（必填），如：Space Mall" />
+                <input id="searchAlbum" type="text" placeholder="输入专辑名（必填）" />
                 <input id="searchArtist" type="text" placeholder="艺人名（可选，填了更精准）" />
                 <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
               </div>
@@ -4669,7 +4684,7 @@
               <h3 class="sub-title">最终定稿信息（可自由混搭修改）</h3>
               <div class="form-grid">
                 <div class="field">
-                  <div class="label-row">
+                  <div id="albumTitleLabelRow" class="label-row">
                     <label>* 专辑名</label>
                     <div id="albumTitleFmtWrap" class="title-fmt-wrap">
                       <button id="btnAlbumTitleFmtMenu" type="button" class="btn btn-ghost btn-xs">✨ 格式规范化 ▾</button>
@@ -5148,6 +5163,58 @@
       $("searchErrors").classList.remove("hidden");
     }
 
+    function buildExtCheckItems() {
+      const { album, artist } = state.lastSearchQuery || {};
+      const q = `${artist || ""} ${album || ""}`.trim();
+      if (!q) return [];
+      const enc = encodeURIComponent(q);
+      const urlMap = {
+        Discogs: { url: `https://www.discogs.com/search/?q=${enc}&type=release`, note: "检索发行版" },
+        Bandcamp: { url: `https://bandcamp.com/search?q=${enc}&item_type=a`, note: "检索数字版" },
+        Spotify: { url: `https://open.spotify.com/search/${enc}/albums`, note: "检索专辑" },
+        "YouTube Music": { url: `https://music.youtube.com/search?q=${enc}`, note: "检索专辑" },
+        "Apple Music": { url: `https://music.apple.com/us/search?term=${enc}`, note: "检索专辑" },
+        MusicBrainz: { url: `https://musicbrainz.org/search?query=${enc}&type=release`, note: "检索发行版" },
+      };
+      const hitPlatforms = new Set((state.candidates || []).map((c) => c.platform));
+      const order = normalizeSourcePriority(state.settings.source_priority);
+      const items = [];
+      for (const plat of order) {
+        if (hitPlatforms.has(plat) || !urlMap[plat]) continue;
+        items.push({ platform: plat, url: urlMap[plat].url, note: urlMap[plat].note });
+      }
+      items.push({
+        platform: "RateYourMusic",
+        url: `https://rateyourmusic.com/search?searchterm=${enc}&searchtype=l`,
+        note: "核对分类 / 风格",
+      });
+      return items;
+    }
+
+    function renderExtCheckMenu() {
+      const wrap = $("extCheckWrap");
+      const menu = $("extCheckMenu");
+      const btn = $("btnExtCheckMenu");
+      if (!wrap || !menu || !btn) return;
+      const items = buildExtCheckItems();
+      if (!items.length) {
+        wrap.classList.add("hidden");
+        menu.classList.add("hidden");
+        return;
+      }
+      wrap.classList.remove("hidden");
+      btn.textContent = `🔗 去未命中平台核对 (${items.length}) ▾`;
+      menu.innerHTML = items
+        .map(
+          (it) =>
+            `<a class="ext-check-item" href="${escapeHtml(it.url)}" target="_blank" rel="noopener"><span>去 ${escapeHtml(it.platform)} 核对</span><span class="ext-check-tag">${escapeHtml(it.note)} ↗</span></a>`
+        )
+        .join("");
+      menu.querySelectorAll("a").forEach((a) => {
+        a.addEventListener("click", () => menu.classList.add("hidden"));
+      });
+    }
+
     function renderPlatformStatuses() {
       const bar = $("platformStatusBar");
       if (!state.platformStatuses || !state.platformStatuses.length) {
@@ -5279,6 +5346,7 @@
       }
 
       renderPlatformStatuses();
+      renderExtCheckMenu();
       const remainingErrs = state.platformStatuses.filter((x) => x.state === "error").map((x) => x.message);
       showSearchErrors(remainingErrs);
     }
@@ -5298,14 +5366,7 @@
         state.platformStatuses = data.platform_statuses || [];
         state.webCovers = data.covers;
 
-        $("rymLink").href = data.rym_search_url;
-        $("rymLink").classList.remove("hidden");
-        $("bcSearchLink").href = data.bc_search_url;
-        $("bcSearchLink").classList.remove("hidden");
-        $("ytmSearchLink").href = data.ytm_search_url;
-        $("ytmSearchLink").classList.remove("hidden");
-        $("amSearchLink").href = data.am_search_url;
-        $("amSearchLink").classList.remove("hidden");
+        renderExtCheckMenu();
         renderPlatformStatuses();
         showSearchErrors(data.errors);
 
@@ -5364,6 +5425,7 @@
           probeWebCovers();
         }
         renderCandidates();
+        renderExtCheckMenu();
         if (state.candidates.length === 1) applyCandidate(0);
         $("searchStatus").textContent = `已成功解析 ${cand.platform} 专辑《${cand.title}》并加入候选列表（点“选用”即可套用）。`;
         $("directReleaseUrl").value = "";
@@ -6282,13 +6344,18 @@
     $("btnSetNoLabel").addEventListener("click", () => { $("fCompany").value = "No Label"; });
     $("fLanguage").addEventListener("change", () => renderTracks());
 
+    $("btnExtCheckMenu").addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("extCheckMenu").classList.toggle("hidden");
+    });
     $("albumGenreDisplay").addEventListener("click", (e) => {
       e.stopPropagation();
       $("albumGenreDropdown").classList.toggle("hidden");
     });
     shadow.addEventListener("click", (e) => {
       if (!$("albumGenrePicker").contains(e.target)) $("albumGenreDropdown").classList.add("hidden");
-      if (!$("albumTitleFmtWrap").contains(e.target)) $("albumTitleFmtMenu").classList.add("hidden");
+      if (!$("albumTitleLabelRow").contains(e.target)) $("albumTitleFmtMenu").classList.add("hidden");
+      if (!$("extCheckWrap").contains(e.target)) $("extCheckMenu").classList.add("hidden");
     });
 
     $("fIsVA").addEventListener("change", (e) => applyVariousArtistsState(e.target.checked));
@@ -6409,6 +6476,7 @@
         state.platformStatuses.sort((a, b) => (pMap[a.platform] ?? 99) - (pMap[b.platform] ?? 99));
         renderPlatformStatuses();
       }
+      renderExtCheckMenu();
       renderTracks();
       $("settingsModal").classList.add("hidden");
       alert("设置已保存！");
