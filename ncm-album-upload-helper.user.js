@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.11
+// @version      2.0.12
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -539,6 +539,207 @@
       if (p.test(s)) return "No Label";
     }
     return s;
+  }
+
+  // Known pure digital music distributors / DIY aggregators / DDEX delivery partners
+  // (Carefully excludes real record labels like Warp, Ninja Tune, R&S, PIAS, Kompakt, Sony/Warner/UMG, etc.)
+  const DIGITAL_DISTRIBUTOR_SET = new Set([
+    "distrokid",
+    "tunecore",
+    "tunecore japan",
+    "cd baby",
+    "cdbaby",
+    "routenote",
+    "amuse",
+    "amuseio",
+    "landr",
+    "ditto",
+    "ditto music",
+    "unitedmasters",
+    "onerpm",
+    "symphonic",
+    "symphonic distribution",
+    "soundon",
+    "repost network",
+    "repost by soundcloud",
+    "soundcloud",
+    "imusician",
+    "imusician digital",
+    "record union",
+    "emubands",
+    "freshtunes",
+    "level music",
+    "too lost",
+    "indiefy",
+    "horus music",
+    "songtradr",
+    "vydia",
+    "stem",
+    "stem disintermedia",
+    "mondotunes",
+    "jumpstr",
+    "anti-joy",
+    "antijoy",
+    "offstep",
+    "madverse",
+    "bandlab",
+    "believe",
+    "believe digital",
+    "believe music",
+    "believe distribution",
+    "the orchard",
+    "orchard",
+    "merlin",
+    "merlin network",
+    "fuga",
+    "idol",
+    "ingrooves",
+    "ingrooves music",
+    "ada",
+    "ada music",
+    "alternative distribution alliance",
+    "awal",
+    "awal digital",
+    "awal recordings",
+    "virgin music",
+    "virgin music label & artist services",
+    "virgin music group",
+    "secretly distribution",
+    "redeye",
+    "redeye distribution",
+    "absolute label services",
+    "venice music",
+    "create music",
+    "labelgrid",
+    "label engine",
+    "label worx",
+    "labelworx",
+    "proton",
+    "cygnus music",
+    "state51",
+    "the state51 conspiracy",
+    "zebralution",
+    "kontor new media",
+    "dig dis",
+    "dashgo",
+    "revelator",
+    "audiosalad",
+    "sonosuite",
+    "dance all day",
+    "daredo",
+    "above board",
+    "proper music",
+    "integral",
+    "pias integral",
+    "mvd",
+    "mvd audio",
+    "word and sound",
+    "kudos distribution",
+    "kompakt distribution",
+    "clone distribution",
+    "rush hour distribution",
+    "triple vision",
+    "neuton",
+    "srd",
+    "southern record distributors",
+    "linkcore",
+    "nextone",
+    "nex tone",
+    "spaced",
+    "spinnup",
+    "awaldigital",
+    "cymba",
+  ]);
+
+  function isDigitalDistributorOrGeneric(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return true;
+    // Generic / self-release / platform placeholders
+    if (/^(?:not\s+on\s+label|\[?\s*no\s+label\s*\]?|none|n\/?a|unknown|independent|self[- ]?released|youtube|google|various|various\s+artists)$/i.test(s)) {
+      return true;
+    }
+    // DistroKid auto-generated numeric fake labels like "123456 Records DK"
+    if (/^\d{5,}\s*records(?:\s+dk)?$/i.test(s) || /\brecords\s+dk$/i.test(s)) {
+      return true;
+    }
+    // Explicit distribution / aggregator / label-services suffixes
+    if (/\b(?:distribution|distributor|distributors|aggregator|label\s+services|artist\s+services|digital\s+services|music\s+services|media\s+services|new\s+media)\b/i.test(s)) {
+      return true;
+    }
+    // Normalize corporate/regional suffixes before dictionary lookup
+    let norm = s
+      .toLowerCase()
+      .replace(/[.,()]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (DIGITAL_DISTRIBUTOR_SET.has(norm)) return true;
+
+    const stripSuffixRe = /\s+(?:inc|llc|ltd|limited|corp|co|gmbh|sas|s\s*a\s*s|sa|bv|b\s*v|ab|pty|enterprises|group|international|worldwide|global|north\s+america|europe|uk|us|usa|france|germany|japan|nordic|benelux|australia|latam|asia|digital|music)$/i;
+    let prev = "";
+    while (norm && norm !== prev) {
+      prev = norm;
+      norm = norm.replace(stripSuffixRe, "").trim();
+      if (DIGITAL_DISTRIBUTOR_SET.has(norm)) return true;
+    }
+    return false;
+  }
+
+  function filterRealLabelFromYtmSource(rawSource) {
+    let s = String(rawSource || "").trim();
+    if (!s) return "";
+    s = s.replace(/^provided\s+to\s+youtube\s+by\s+/i, "").trim();
+    s = extractLabelFromCopyright(s) || s;
+    if (!s) return "";
+
+    // Handle composite "Real Label / Distributor" strings like "Daft Life Ltd./ADA France"
+    const parts = /[^/\s]{2,}\s*\/\s*[^/\s]{2,}/.test(s)
+      ? s.split(/\s*\/\s*/).map((p) => p.trim()).filter(Boolean)
+      : [s];
+
+    const kept = [];
+    for (const part of parts) {
+      if (!isDigitalDistributorOrGeneric(part)) {
+        kept.push(part);
+      }
+    }
+    if (!kept.length) return "";
+    return normalizeLabel(kept.join(" / "));
+  }
+
+  function cleanYtmDescription(raw) {
+    let s = String(raw || "").replace(/\r\n/g, "\n").trim();
+    if (!s) return "";
+    // Strip trailing Wikipedia CC-BY-SA attribution added by YouTube Music Knowledge Graph
+    s = s.replace(/\n*\s*From\s+Wikipedia\s*\([\s\S]*$/i, "").trim();
+    s = s.replace(/\n{3,}/g, "\n\n").trim();
+    return s;
+  }
+
+  function collectQuotableDescriptions(candidates) {
+    const allowed = new Set(["Bandcamp", "YouTube Music"]);
+    const out = [];
+    const seen = new Set();
+    for (const c of candidates || []) {
+      if (!c || !allowed.has(c.platform)) continue;
+      const desc = String(c.description || "").trim();
+      if (!desc) continue;
+      const dedupKey = `${c.platform}::${desc}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      const flat = desc.replace(/\s+/g, " ").trim();
+      const snippet = flat.length > 92 ? `${flat.slice(0, 92)}…` : flat;
+      out.push({
+        platform: c.platform,
+        title: String(c.title || "未命名专辑").trim(),
+        artist: Array.isArray(c.artists) ? c.artists.join(" / ") : "",
+        edition_note: String(c.edition_note || "").trim(),
+        url: String(c.url || "").trim(),
+        description: desc,
+        snippet,
+        length: desc.length,
+      });
+    }
+    return out;
   }
 
   function parseDateParts(raw) {
@@ -2080,7 +2281,7 @@
     return s;
   }
 
-  async function ytmPost(endpoint, payload) {
+  async function ytmPost(endpoint, payload, timeoutMs = 14000) {
     return gmRequest(`https://music.youtube.com/youtubei/v1/${endpoint}?prettyPrint=false`, {
       method: "POST",
       anonymous: true,
@@ -2090,8 +2291,34 @@
         Referer: "https://music.youtube.com/",
       },
       data: JSON.stringify({ ...YTM_CLIENT_CTX, ...payload }),
-      timeout: 14000,
+      timeout: timeoutMs,
     });
+  }
+
+  async function fetchYouTubeMusicRealLabel(creditsBrowseId) {
+    if (!creditsBrowseId) return "";
+    try {
+      const resp = await ytmPost("browse", { browseId: creditsBrowseId }, 6000);
+      if (resp.status !== 200) return "";
+      const cj = safeJsonParse(resp.text);
+      if (!cj) return "";
+      const runsText = (obj) => ((obj && obj.runs) || []).map((r) => r.text || "").join("").trim();
+      const sections = [];
+      const findSections = (n) => {
+        if (!n || typeof n !== "object") return;
+        if (n.dismissableDialogContentSectionRenderer) {
+          sections.push(n.dismissableDialogContentSectionRenderer);
+        }
+        for (const v of Object.values(n)) findSections(v);
+      };
+      findSections(cj);
+      const srcSec = sections.find((sec) => /metadata\s+provided\s+by|^source$/i.test(runsText(sec.title)));
+      if (!srcSec) return "";
+      const rawSource = runsText(srcSec.subtitle);
+      return filterRealLabelFromYtmSource(rawSource);
+    } catch (_) {
+      return "";
+    }
   }
 
   function mapYtmType(rawTypeStr, trackCount, isVA) {
@@ -2149,12 +2376,22 @@
       [];
     const coverUrl = thumbs.length ? upgradeYtmCoverUrl(thumbs[thumbs.length - 1].url) : null;
 
+    const rawDesc = runsText(
+      (header && header.description && header.description.musicDescriptionShelfRenderer && header.description.musicDescriptionShelfRenderer.description) ||
+      (header && header.description)
+    );
+    const description = cleanYtmDescription(rawDesc);
+
     let playlistId = null;
+    let creditsBrowseId = null;
     const rawTracks = [];
     const walk = (n) => {
       if (!n || typeof n !== "object") return;
       if (!playlistId && typeof n.playlistId === "string" && n.playlistId.startsWith("OLAK5uy_")) {
         playlistId = n.playlistId;
+      }
+      if (!creditsBrowseId && typeof n.browseId === "string" && n.browseId.startsWith("MPTC")) {
+        creditsBrowseId = n.browseId;
       }
       if (n.musicResponsiveListItemRenderer) {
         const r = n.musicResponsiveListItemRenderer;
@@ -2166,6 +2403,8 @@
       for (const v of Object.values(n)) walk(v);
     };
     walk(bj);
+
+    const realLabel = await fetchYouTubeMusicRealLabel(creditsBrowseId);
 
     const normAlbArt = normSearchText(artists.join(" "));
     const tracks = rawTracks.map((t, idx) => {
@@ -2199,14 +2438,14 @@
       title,
       artists,
       release_date: yearPart,
-      label: "",
-      normalized_label: "",
+      label: realLabel,
+      normalized_label: realLabel,
       release_type: relType,
       raw_type: rawType,
       is_various_artists: isVA,
       is_first_release: false,
       edition_note: `YouTube Music${yearPart ? ` · ${yearPart}` : ""}`,
-      description: "",
+      description,
       tracks,
       cover_url: coverUrl,
     };
@@ -4547,6 +4786,33 @@
     .ext-check-item:hover { background: #eff6ff; color: #1d4ed8; }
     .ext-check-tag { font-size: 11px; color: #64748b; font-weight: 400; }
 
+    .desc-quote-menu {
+      position: absolute; top: calc(100% + 4px); right: 0; left: auto; z-index: 46;
+      width: 440px; max-width: min(460px, 80vw); max-height: 300px; overflow-y: auto;
+      background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
+      box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16); padding: 6px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .desc-quote-item {
+      display: flex; flex-direction: column; align-items: stretch; gap: 3px;
+      width: 100%; text-align: left; padding: 8px 10px; border: 1px solid transparent;
+      border-radius: 6px; background: #fff; cursor: pointer; font-family: inherit;
+    }
+    .desc-quote-item:hover { background: #eff6ff; border-color: #bfdbfe; }
+    .desc-quote-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: #0f172a; }
+    .desc-quote-title { display: flex; align-items: center; gap: 6px; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .desc-quote-plat {
+      flex-shrink: 0; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+      background: #e0f2fe; color: #0369a1;
+    }
+    .desc-quote-plat.ytm { background: #fee2e2; color: #b91c1c; }
+    .desc-quote-meta { flex-shrink: 0; font-size: 11px; color: #64748b; }
+    .desc-quote-sub { font-size: 11px; color: #475569; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .desc-quote-preview {
+      font-size: 11px; color: #64748b; line-height: 1.4;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+
     .cand-cell { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
     .cand-cell-val { flex: 1; min-width: 0; }
     .field-use-btn {
@@ -4913,7 +5179,10 @@
                 <div class="field" style="margin-top:10px;">
                   <div class="label-row">
                     <label>专辑介绍</label>
-                    <button id="btnUseBandcampDesc" type="button" class="btn btn-ghost btn-xs hidden">一键引用 Bandcamp 介绍</button>
+                    <div id="albumDescWrap" class="ext-check-wrap hidden">
+                      <button id="btnAlbumDescMenu" type="button" class="btn btn-ghost btn-xs">📝 引用专辑介绍 ▾</button>
+                      <div id="albumDescMenu" class="desc-quote-menu hidden"></div>
+                    </div>
                   </div>
                   <textarea id="fDesc" rows="3" placeholder="可选"></textarea>
                 </div>
@@ -5198,7 +5467,6 @@
       selectedCover: null,
       processedCover: null,
       coverMode: "auto",
-      bandcampDesc: "",
       origAlbumTitle: null,
       artistPickerTarget: null,
       artistSearchPage: 1,
@@ -5381,6 +5649,43 @@
       });
     }
 
+    function renderAlbumDescMenu() {
+      const wrap = $("albumDescWrap");
+      const menu = $("albumDescMenu");
+      const btn = $("btnAlbumDescMenu");
+      if (!wrap || !menu || !btn) return;
+      const items = collectQuotableDescriptions(state.candidates);
+      if (!items.length) {
+        wrap.classList.add("hidden");
+        menu.classList.add("hidden");
+        menu.innerHTML = "";
+        return;
+      }
+      wrap.classList.remove("hidden");
+      btn.textContent = `📝 引用专辑介绍 (${items.length}) ▾`;
+      menu.innerHTML = "";
+      items.forEach((it) => {
+        const opt = document.createElement("button");
+        opt.type = "button";
+        opt.className = "desc-quote-item";
+        const platClass = it.platform === "YouTube Music" ? "desc-quote-plat ytm" : "desc-quote-plat";
+        const subMeta = [it.artist, it.edition_note].filter(Boolean).join(" · ");
+        opt.innerHTML = `
+          <div class="desc-quote-head">
+            <span class="desc-quote-title"><span class="${platClass}">${escapeHtml(it.platform)}</span>${escapeHtml(it.title)}</span>
+            <span class="desc-quote-meta">${it.length} 字</span>
+          </div>
+          ${subMeta ? `<div class="desc-quote-sub">${escapeHtml(subMeta)}</div>` : ""}
+          <div class="desc-quote-preview">${escapeHtml(it.snippet)}</div>
+        `;
+        opt.addEventListener("click", () => {
+          $("fDesc").value = it.description;
+          menu.classList.add("hidden");
+        });
+        menu.appendChild(opt);
+      });
+    }
+
     function renderPlatformStatuses() {
       const bar = $("platformStatusBar");
       if (!state.platformStatuses || !state.platformStatuses.length) {
@@ -5477,14 +5782,7 @@
               }
             }
           }
-          if (platform === "Bandcamp") {
-            const bc = list.find((c) => c.description);
-            if (bc) {
-              state.bandcampDesc = bc.description;
-              $("btnUseBandcampDesc").classList.remove("hidden");
-            }
-          }
-
+          renderAlbumDescMenu();
           renderCandidates();
           const curCand = state.candidates[state.selectedCandidateIdx] || state.candidates[0];
           if (curCand) {
@@ -5536,10 +5834,7 @@
         renderPlatformStatuses();
         showSearchErrors(data.errors);
 
-        const bc = state.candidates.find((c) => c.platform === "Bandcamp" && c.description);
-        state.bandcampDesc = bc ? bc.description : "";
-        $("btnUseBandcampDesc").classList.toggle("hidden", !state.bandcampDesc);
-
+        renderAlbumDescMenu();
         renderCandidates();
         if (data.date_resolution) {
           const dr = data.date_resolution;
@@ -5581,10 +5876,7 @@
         const exIdx = state.candidates.findIndex((c) => c.url === cand.url);
         if (exIdx >= 0) state.candidates[exIdx] = cand;
         else state.candidates.push(cand);
-        if (cand.platform === "Bandcamp" && cand.description) {
-          state.bandcampDesc = cand.description;
-          $("btnUseBandcampDesc").classList.remove("hidden");
-        }
+        renderAlbumDescMenu();
         if (cov && !state.webCovers.some((c) => c.url === cov.url)) {
           state.webCovers.push(cov);
           renderCoverPool();
@@ -6408,7 +6700,7 @@
       Discogs: "实体首版 / 厂牌 / 曲目规范",
       Bandcamp: "独立发行数字首版 / 完整专辑介绍",
       Spotify: "流媒体标准曲目、厂牌与发行日期",
-      "YouTube Music": "零密钥 / 1400px 封面 / 完整曲目",
+      "YouTube Music": "零密钥 / 1400px 封面 / 完整曲目 / 真实厂牌与简介",
       "Apple Music": "零密钥 / 自动全区服检索 / 1500px 封面",
       MusicBrainz: "社区精确发行日期 / 关联链接",
     };
@@ -6543,6 +6835,10 @@
       e.stopPropagation();
       $("extCheckMenu").classList.toggle("hidden");
     });
+    $("btnAlbumDescMenu").addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("albumDescMenu").classList.toggle("hidden");
+    });
     $("albumGenreDisplay").addEventListener("click", (e) => {
       e.stopPropagation();
       $("albumGenreDropdown").classList.toggle("hidden");
@@ -6551,6 +6847,7 @@
       if (!$("albumGenrePicker").contains(e.target)) $("albumGenreDropdown").classList.add("hidden");
       if (!$("albumTitleLabelRow").contains(e.target)) $("albumTitleFmtMenu").classList.add("hidden");
       if (!$("extCheckWrap").contains(e.target)) $("extCheckMenu").classList.add("hidden");
+      if (!$("albumDescWrap").contains(e.target)) $("albumDescMenu").classList.add("hidden");
     });
 
     $("fIsVA").addEventListener("change", (e) => applyVariousArtistsState(e.target.checked));
@@ -6560,7 +6857,6 @@
     };
     $("btnAddArtist").addEventListener("click", triggerAddArtist);
     $("newArtistInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); triggerAddArtist(); } });
-    $("btnUseBandcampDesc").addEventListener("click", () => { $("fDesc").value = state.bandcampDesc; });
 
     $("btnPickFolder").addEventListener("click", () => $("audioFolderInput").click());
     $("audioFolderInput").addEventListener("change", async (e) => {
@@ -6672,6 +6968,7 @@
         renderPlatformStatuses();
       }
       renderExtCheckMenu();
+      renderAlbumDescMenu();
       renderTracks();
       $("settingsModal").classList.add("hidden");
       alert("设置已保存！");
