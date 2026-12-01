@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.18
+// @version      2.0.19
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -962,10 +962,13 @@
         note: "各平台均未获取到有效发行年份，请手动填写 YYYY-MM-DD",
       };
     }
-    const isStreamingPlaceholderPlat = (p) => p === "Apple Music" || p === "Spotify" || p === "Deezer";
-    const isBaseStreamingJan1 = mo === "01" && d === "01" && isStreamingPlaceholderPlat(base.platform);
+    // Bandcamp / Spotify / Apple Music / Deezer frequently default missing month/day on back-catalog releases to YYYY-01-01;
+    // Discogs & MusicBrainz natively support partial dates (YYYY / YYYY-MM), so their 01-01 dates are genuine.
+    const isLikelyJan1PlaceholderPlat = (p) =>
+      p === "Bandcamp" || p === "Apple Music" || p === "Spotify" || p === "Deezer";
+    const isBaseLikelyJan1 = mo === "01" && d === "01" && isLikelyJan1PlaceholderPlat(base.platform);
 
-    if (mo && d && !isBaseStreamingJan1) {
+    if (mo && d && !isBaseLikelyJan1) {
       return {
         final_date: `${y}-${mo}-${d}`,
         base_source: base.platform,
@@ -974,8 +977,8 @@
       };
     }
 
-    if (isBaseStreamingJan1) {
-      // Base platform itself is Spotify / Apple Music / Deezer with YYYY-01-01 (likely default placeholder):
+    if (isBaseLikelyJan1) {
+      // Base platform itself is Bandcamp / Spotify / Apple Music / Deezer with YYYY-01-01 (likely default placeholder):
       // Prefer any same-year non-placeholder concrete date from other platforms (even lower priority)!
       for (const plat of fillOrder) {
         if (plat === base.platform) continue;
@@ -983,7 +986,7 @@
           if (cand.platform !== plat) continue;
           const [cy, cmo, cd] = parseDateParts(cand.release_date);
           if (cy !== y || !cmo) continue;
-          if (cmo === "01" && cd === "01" && isStreamingPlaceholderPlat(plat)) continue;
+          if (cmo === "01" && cd === "01" && isLikelyJan1PlaceholderPlat(plat)) continue;
           const finalD = cd || "01";
           return {
             final_date: `${y}-${cmo}-${finalD}`,
@@ -1023,7 +1026,7 @@
         if (cy !== y) continue; // Different year = reissue, ignore!
         if (!mo && cmo) {
           const isStreamingJan1 =
-            cmo === "01" && cd === "01" && (plat === "Apple Music" || plat === "Spotify" || plat === "Deezer");
+            cmo === "01" && cd === "01" && isLikelyJan1PlaceholderPlat(plat);
           if (isStreamingJan1) {
             if (!fallbackJan1) fallbackJan1 = { plat, raw: cand.release_date, cmo, cd };
             continue;
@@ -4935,7 +4938,7 @@
               findFormFieldByLabel("歌手", [], modal);
             if (artField) {
               const selBox = artField.closest(".ant-select") || artField;
-              clearAntSelectTags(selBox);
+              await clearAntSelectTagsAsync(selBox);
               await sleep(150);
               await fillNcmArtistSelect(selBox, t.artists, logFn, modal);
             }
@@ -4962,7 +4965,7 @@
             const gField = findFormFieldByLabel("曲风", ["songTags"], modal);
             if (gField) {
               const gBox = gField.closest(".ant-select") || gField;
-              clearAntSelectTags(gBox);
+              await clearAntSelectTagsAsync(gBox);
               await sleep(150);
               for (const g of t.genres) {
                 await selectNcmDropdown("曲风", g, ["songTags"], logFn, modal);
@@ -5448,6 +5451,28 @@
       display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
       margin-bottom: 8px; min-height: 28px; padding: 5px 8px;
       background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; font-size: 12px;
+    }
+    .album-inherit-bar {
+      margin-bottom: 8px; padding: 8px 10px; border-radius: 8px;
+      background: #eff6ff; border: 1px solid #bfdbfe; font-size: 12px;
+    }
+    .album-inherit-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      margin-bottom: 6px; color: #1e40af; font-weight: 600;
+    }
+    .album-inherit-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .inherit-pill {
+      display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px;
+      border: 1px dashed #93c5fd; background: #fff; color: #334155; font-size: 12px;
+      cursor: pointer; font-family: inherit;
+    }
+    .inherit-pill:hover { border-color: #3b82f6; color: #1d4ed8; }
+    .inherit-pill.active {
+      border-style: solid; border-color: #2563eb; background: #2563eb; color: #fff; font-weight: 600;
+    }
+    .inherit-pill.exclusive-locked {
+      opacity: 0.42; background: #f1f5f9 !important; color: #94a3b8 !important;
+      border-color: #cbd5e1 !important; cursor: not-allowed;
     }
     .lang-modal-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
     .lang-modal-grid {
@@ -5967,6 +5992,7 @@
         <button type="button" class="modal-close-outer" id="closeTrackGenreModal">✕</button>
         <div class="modal-content">
           <div class="modal-header"><h3 id="trackGenreModalTitle">选择单曲曲风（最多 3 个）</h3></div>
+          <div id="trackGenreInheritBar" class="album-inherit-bar hidden"></div>
           <div id="trackGenreLimitHint" class="sub-hint" style="margin:0 0 8px;"></div>
           <div id="trackGenreGrid" class="genre-grid-modal"></div>
           <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;">
@@ -5983,6 +6009,7 @@
         <button type="button" class="modal-close-outer" id="closeLangPickerModal">✕</button>
         <div class="modal-content">
           <div class="modal-header"><h3 id="langPickerModalTitle">选择网易云官方语种 / 方言</h3></div>
+          <div id="langPickerInheritBar" class="album-inherit-bar hidden"></div>
           <div id="langPickerSelectedBar" class="lang-modal-selected hidden"></div>
           <div id="langPickerRuleHint" class="lang-rule-hint" style="margin-bottom:8px;">支持多选；「纯音乐 / 未知 / 其他」只能单独存在，不可与其他语种同时勾选。</div>
           <div class="cache-toolbar">
@@ -6418,6 +6445,56 @@
 
       const curList = state.langPickerTemp || [];
       const activeEx = curList.find((x) => NCM_EXCLUSIVE_LANGUAGES.has(x));
+
+      const inheritBar = $("langPickerInheritBar");
+      if (inheritBar) {
+        if (target && target.type === "track" && state.albumLanguages.length) {
+          inheritBar.classList.remove("hidden");
+          inheritBar.innerHTML = `
+            <div class="album-inherit-head">
+              <span>📦 专辑已选语种（点选保留其中单个 / 多个，或下方自选其他）：</span>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="btn btn-secondary btn-xs" data-li-act="all">全选继承</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-li-act="clear">清空重选</button>
+              </div>
+            </div>
+            <div class="album-inherit-pills">
+              ${state.albumLanguages
+                .map((lang) => {
+                  const active = curList.includes(lang);
+                  const locked = isLanguageLockedByExclusive(curList, lang);
+                  return `<button type="button" class="inherit-pill${active ? " active" : ""}${locked ? " exclusive-locked" : ""}" data-li-val="${escapeHtml(lang)}">${active ? "✓" : "+"} ${escapeHtml(lang)}</button>`;
+                })
+                .join("")}
+            </div>`;
+          inheritBar.querySelector("[data-li-act='all']").addEventListener("click", () => {
+            state.langPickerTemp = [...state.albumLanguages];
+            state.langPickerWarnMsg = "";
+            renderLangPickerGrid();
+          });
+          inheritBar.querySelector("[data-li-act='clear']").addEventListener("click", () => {
+            state.langPickerTemp = [];
+            state.langPickerWarnMsg = "";
+            renderLangPickerGrid();
+          });
+          inheritBar.querySelectorAll("button[data-li-val]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const res = toggleLanguageSelection(state.langPickerTemp, btn.dataset.liVal);
+              if (res.blocked) {
+                state.langPickerWarnMsg = res.reason;
+                renderLangPickerGrid();
+                return;
+              }
+              state.langPickerTemp = res.list;
+              state.langPickerWarnMsg = "";
+              renderLangPickerGrid();
+            });
+          });
+        } else {
+          inheritBar.classList.add("hidden");
+          inheritBar.innerHTML = "";
+        }
+      }
 
       const selBar = $("langPickerSelectedBar");
       if (!isSingle && selBar) {
@@ -7335,9 +7412,55 @@
     function renderTrackGenreGrid() {
       const grid = $("trackGenreGrid");
       const hint = $("trackGenreLimitHint");
+      const inheritBar = $("trackGenreInheritBar");
       const t = state.tracks[state.trackGenreTargetIdx];
       const count = state.trackGenreTemp.length;
       const isFull = count >= MAX_NCM_GENRES;
+
+      if (inheritBar) {
+        if (state.albumGenres.length) {
+          inheritBar.classList.remove("hidden");
+          inheritBar.innerHTML = `
+            <div class="album-inherit-head">
+              <span>📦 专辑已选曲风（点选保留其中单个 / 多个，或下方自选其他）：</span>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="btn btn-secondary btn-xs" data-gi-act="all">全选继承</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-gi-act="clear">清空重选</button>
+              </div>
+            </div>
+            <div class="album-inherit-pills">
+              ${state.albumGenres
+                .map((g) => {
+                  const active = state.trackGenreTemp.includes(g);
+                  const dis = !active && isFull;
+                  return `<button type="button" class="inherit-pill${active ? " active" : ""}${dis ? " exclusive-locked" : ""}" data-gi-val="${escapeHtml(g)}" ${
+                    dis ? `disabled title="已达 3 个曲风上限，请先取消已选项"` : ""
+                  }>${active ? "✓" : "+"} ${escapeHtml(g)}</button>`;
+                })
+                .join("")}
+            </div>`;
+          inheritBar.querySelector("[data-gi-act='all']").addEventListener("click", () => {
+            state.trackGenreTemp = [...state.albumGenres].slice(0, MAX_NCM_GENRES);
+            renderTrackGenreGrid();
+          });
+          inheritBar.querySelector("[data-gi-act='clear']").addEventListener("click", () => {
+            state.trackGenreTemp = [];
+            renderTrackGenreGrid();
+          });
+          inheritBar.querySelectorAll("button[data-gi-val]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const res = toggleGenreSelection(state.trackGenreTemp, btn.dataset.giVal, MAX_NCM_GENRES);
+              if (res.blocked) return;
+              state.trackGenreTemp = res.list;
+              renderTrackGenreGrid();
+            });
+          });
+        } else {
+          inheritBar.classList.add("hidden");
+          inheritBar.innerHTML = "";
+        }
+      }
+
       if (hint) {
         const inheritingNote =
           t && !t.genres && state.albumGenres.length
