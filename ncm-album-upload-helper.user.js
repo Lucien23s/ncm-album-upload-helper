@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.19
+// @version      2.0.20
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -293,6 +293,8 @@
     default_language: "纯音乐",
     default_title_format: "title_all", // title_all / title_rym / lower / upper
     custom_uppercase_words: "",
+    track_number_mode: "per_disc", // per_disc (跨碟重置为1) / continuous (跨碟连续递增)
+    match_warn_threshold: 95, // 自动填表前整体匹配度警告阈值 (%)
   };
 
   function storeGet(key, fallback) {
@@ -326,12 +328,18 @@
   function loadSettings() {
     const raw = { ...DEFAULT_SETTINGS, ...(storeGet(STORAGE_SETTINGS_KEY, {}) || {}) };
     raw.source_priority = normalizeSourcePriority(raw.source_priority);
+    raw.track_number_mode = raw.track_number_mode === "continuous" ? "continuous" : "per_disc";
+    const thr = Number(raw.match_warn_threshold);
+    raw.match_warn_threshold = Number.isFinite(thr) && thr >= 50 && thr <= 100 ? thr : 95;
     return raw;
   }
 
   function saveSettingsStore(s) {
     const merged = { ...DEFAULT_SETTINGS, ...s };
     merged.source_priority = normalizeSourcePriority(merged.source_priority);
+    merged.track_number_mode = merged.track_number_mode === "continuous" ? "continuous" : "per_disc";
+    const thr = Number(merged.match_warn_threshold);
+    merged.match_warn_threshold = Number.isFinite(thr) && thr >= 50 && thr <= 100 ? thr : 95;
     storeSet(STORAGE_SETTINGS_KEY, merged);
     return merged;
   }
@@ -3302,6 +3310,41 @@
     return list;
   }
 
+  function renumberTracks(tracks, mode = "per_disc") {
+    const m = mode === "continuous" ? "continuous" : "per_disc";
+    const discCounters = {};
+    let globalCounter = 0;
+    return (tracks || []).map((t) => {
+      const d = parseInt(t.disc || 1, 10) || 1;
+      globalCounter += 1;
+      discCounters[d] = (discCounters[d] || 0) + 1;
+      return {
+        ...t,
+        disc: d,
+        track_number: m === "continuous" ? globalCounter : discCounters[d],
+        _disc_track_number: discCounters[d],
+        _global_track_number: globalCounter,
+      };
+    });
+  }
+
+  function collectDuplicateAudioBindings(tracks) {
+    const byFile = new Map();
+    (tracks || []).forEach((t, idx) => {
+      if (!t.file_id) return;
+      const scope = `Disc ${t.disc || 1} #${t.track_number || idx + 1}《${t.title || "未命名"}》`;
+      if (!byFile.has(t.file_id)) {
+        byFile.set(t.file_id, { file_name: t.file_name || "未知音频", scopes: [] });
+      }
+      byFile.get(t.file_id).scopes.push(scope);
+    });
+    const dups = [];
+    for (const info of byFile.values()) {
+      if (info.scopes.length > 1) dups.push(info);
+    }
+    return dups;
+  }
+
   function getExt(filename) {
     const idx = filename.lastIndexOf(".");
     return idx >= 0 ? filename.slice(idx).toLowerCase() : "";
@@ -3532,10 +3575,15 @@
     }
 
     if (af.track_number !== null && af.track_number !== undefined) {
-      if ((track.track_number || 1) === af.track_number) {
+      const targetNum = track.track_number || 1;
+      const numMatched =
+        targetNum === af.track_number ||
+        (track._disc_track_number != null && track._disc_track_number === af.track_number) ||
+        (track._global_track_number != null && track._global_track_number === af.track_number);
+      if (numMatched) {
         score += 0.25;
       } else {
-        issues.push(`音轨号不符（曲目 #${track.track_number || 1} vs 音频 #${af.track_number}）`);
+        issues.push(`音轨号不符（曲目 #${targetNum} vs 音频 #${af.track_number}）`);
       }
     } else {
       score += 0.1;
@@ -5241,6 +5289,12 @@
     .btn-active { background: #1f2430 !important; color: #fff !important; border-color: #1f2430 !important; }
 
     .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: start; }
+    .form-grid-row1 { display: grid; grid-template-columns: minmax(220px, 1.4fr) minmax(120px, 0.65fr) minmax(190px, 1.1fr) minmax(165px, 0.9fr); gap: 12px; align-items: start; }
+    .form-grid-row2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; margin-top: 12px; }
+    @media (max-width: 860px) {
+      .form-grid-row1 { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+      .form-grid-row2 { grid-template-columns: 1fr; }
+    }
     .field > label { display: flex; align-items: center; height: 26px; font-size: 12px; font-weight: 600; color: #475467; margin-bottom: 5px; }
     .label-row { position: relative; display: flex; align-items: center; justify-content: space-between; height: 26px; margin-bottom: 5px; gap: 6px; }
     .label-row label { margin-bottom: 0; font-size: 12px; font-weight: 600; color: #475467; white-space: nowrap; }
@@ -5320,6 +5374,21 @@
     }
     .field-use-btn:hover { background: #eff6ff; border-color: #93c5fd; color: #1d4ed8; }
     .field-use-btn.applied { background: #dcfce7; border-color: #86efac; color: #15803d; }
+    .field-use-btn.active { background: #eff6ff; border-color: #60a5fa; color: #1d4ed8; }
+
+    .cand-tracks-row td { background: #f8fafc !important; padding: 10px 12px !important; border-bottom: 1px solid #dbe2ea; }
+    .cand-tracks-box { border: 1px solid #dbe2ea; border-radius: 8px; background: #fff; overflow: hidden; }
+    .cand-tracks-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 7px 10px; background: #f1f5f9; border-bottom: 1px solid #e2e8f0; font-size: 12px; color: #334155; font-weight: 600;
+    }
+    .cand-tracks-scroll { max-height: 280px; overflow-y: auto; }
+    .cand-tracks-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .cand-tracks-table th, .cand-tracks-table td {
+      padding: 5px 9px; border-bottom: 1px solid #f1f5f9; text-align: left; vertical-align: middle; line-height: 1.4;
+    }
+    .cand-tracks-table th { background: #f8fafc; color: #475467; font-weight: 600; position: sticky; top: 0; z-index: 1; white-space: nowrap; }
+    .cand-tracks-table tr:last-child td { border-bottom: none; }
 
     .status-msg { margin-top: 8px; font-size: 13px; color: #667085; }
     .platform-status-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
@@ -5531,6 +5600,7 @@
     .match-summary-badge { position: relative; display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
     .match-summary-badge.perfect { background: #ecfdf3; color: #15803d; border: 1px solid #86efac; }
     .match-summary-badge.imperfect { background: #fff7ed; color: #c2410c; border: 1px solid #fdba74; cursor: help; }
+    .match-summary-badge.neutral { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; cursor: help; }
     .tooltip-wrap { position: relative; display: inline-flex; align-items: center; gap: 4px; cursor: help; }
     .tooltip-box {
       display: none; position: absolute; bottom: calc(100% + 6px); right: 0; min-width: 240px; max-width: 360px;
@@ -5542,6 +5612,7 @@
     .conf-high { color: #16a34a; font-weight: 700; }
     .conf-mid { color: #d97706; font-weight: 700; }
     .conf-low { color: #dc2626; font-weight: 700; }
+    .conf-na { color: #64748b; font-weight: 600; white-space: nowrap; }
     .lossy-tag { display: inline-block; font-size: 10px; padding: 1px 4px; border-radius: 4px; background: #fee2e2; color: #b91c1c; font-weight: 700; }
     .oversized-tag { display: inline-block; font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #dc2626; color: #fff; font-weight: 700; }
 
@@ -5710,7 +5781,7 @@
                   <thead>
                     <tr>
                       <th>平台 / 版本</th><th>专辑名</th><th>艺人</th><th>发行日期</th>
-                      <th>发行公司</th><th>类型</th><th>曲目数</th><th>链接</th><th>操作</th>
+                      <th>发行公司</th><th>类型</th><th>曲目列表</th><th>链接</th><th>操作</th>
                     </tr>
                   </thead>
                   <tbody id="candidatesBody"></tbody>
@@ -5720,7 +5791,7 @@
 
               <div class="divider"></div>
               <h3 class="sub-title">最终定稿信息（可自由混搭修改）</h3>
-              <div class="form-grid">
+              <div class="form-grid-row1">
                 <div class="field">
                   <div id="albumTitleLabelRow" class="label-row">
                     <label>* 专辑名</label>
@@ -5728,7 +5799,7 @@
                       <button id="btnAlbumTitleFmtMenu" type="button" class="btn btn-ghost btn-xs">✨ 格式规范化 ▾</button>
                       <div id="albumTitleFmtMenu" class="title-fmt-menu hidden">
                         <button type="button" class="title-fmt-opt" data-mode="title_all">① 所有单词首字母大写+保留部分全大写规则（Discogs规范）</button>
-                        <button type="button" class="title-fmt-opt" data-mode="title_rym">② 部分单词首字母大写（RYM规范）</button>
+                        <button type="button" class="title-fmt-opt" data-mode="title_rym">② 部分单词首字母大写+保留部分全大写规则（RYM规范）</button>
                         <button type="button" class="title-fmt-opt" data-mode="lower">③ 全部小写</button>
                         <button type="button" class="title-fmt-opt" data-mode="upper">④ 全部大写</button>
                         <button id="btnRestoreOrigAlbumTitle" type="button" class="title-fmt-opt restore hidden">↩ 恢复原始专辑名</button>
@@ -5760,6 +5831,8 @@
                   <input id="fDate" type="text" placeholder="例如 1992-11-09" />
                   <div id="fDateErr" class="field-err-hint hidden"></div>
                 </div>
+              </div>
+              <div class="form-grid-row2">
                 <div class="field">
                   <label>* 语种（可多选；纯音乐/未知/其他仅可单选）</label>
                   <div id="albumLangPicker" class="lang-picker">
@@ -5857,7 +5930,7 @@
                 <span class="title-format-label">✨ 格式规范化：</span>
                 <select id="trackTitleFormatSelect">
                   <option value="title_all">① 所有单词首字母大写+保留部分全大写规则（Discogs规范）</option>
-                  <option value="title_rym">② 部分单词首字母大写（RYM规范）</option>
+                  <option value="title_rym">② 部分单词首字母大写+保留部分全大写规则（RYM规范）</option>
                   <option value="lower">③ 全部小写</option>
                   <option value="upper">④ 全部大写</option>
                 </select>
@@ -5986,6 +6059,24 @@
       </div>
     </div>
 
+    <!-- No Reference Tracklist Import Warning Modal -->
+    <div id="noRefTracklistModal" class="modal hidden">
+      <div class="modal-shell" style="max-width:500px;">
+        <button type="button" class="modal-close-outer" id="closeNoRefTracklistModal">✕</button>
+        <div class="modal-content">
+          <div class="modal-header"><h3 style="color:#b45309;">⚠️ 未获取参考曲目列表</h3></div>
+          <p style="margin:0 0 8px;font-size:14px;font-weight:600;color:#1f2430;">未获取参考曲目列表，确定要直接导入文件夹吗？</p>
+          <p style="margin:0;font-size:12px;color:#64748b;line-height:1.55;">
+            如果继续直接导入，将直接依据本地音频的标签 / 文件名生成曲目表，匹配度一栏将显示为 <strong>无法匹配</strong>（仍会正常检测无损格式、支持格式与 500MB 上限；后续若在步骤 ① 补选资料来源，仍可自动重新智能匹配）。
+          </p>
+          <div style="margin-top:16px;display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap;">
+            <button id="btnCancelNoRefImport" type="button" class="btn btn-primary">返回先检索资料</button>
+            <button id="btnConfirmNoRefImport" type="button" class="btn btn-secondary">无视警告，直接导入文件夹</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Track Genre Modal -->
     <div id="trackGenreModal" class="modal hidden">
       <div class="modal-shell" style="max-width:560px;">
@@ -6073,7 +6164,7 @@
               <label>默认格式规范化规则</label>
               <select id="sDefaultTitleFormat">
                 <option value="title_all">① 所有单词首字母大写+保留部分全大写规则（Discogs规范）</option>
-                <option value="title_rym">② 部分单词首字母大写（RYM规范）</option>
+                <option value="title_rym">② 部分单词首字母大写+保留部分全大写规则（RYM规范）</option>
                 <option value="lower">③ 全部小写</option>
                 <option value="upper">④ 全部大写</option>
               </select>
@@ -6081,6 +6172,22 @@
             <div class="field">
               <label>格式规范化 · 自定义全大写词表（可选，逗号/空格分隔）</label>
               <input id="sCustomUpperWords" type="text" placeholder="如：UR, KMS, EPM, R&S, ACID" />
+            </div>
+            <div class="field">
+              <label>跨碟曲序编号方式</label>
+              <select id="sTrackNumberMode">
+                <option value="per_disc">跨碟重置为 1（推荐，与网易云分碟一致）</option>
+                <option value="continuous">跨碟连续递增（如 CD2 接续 CD1 编号）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>自动填表前匹配度警告阈值（弱规则，可无视）</label>
+              <select id="sMatchWarnThreshold">
+                <option value="90">低于 90% 警告</option>
+                <option value="95">低于 95% 警告（推荐）</option>
+                <option value="98">低于 98% 警告</option>
+                <option value="100">非 100% 即警告</option>
+              </select>
             </div>
             <div class="field"><label>Spotify Client ID（可选，填后支持关键词搜索；不填也可直链解析）</label><input id="sSpotifyId" type="text" placeholder="可选" /></div>
             <div class="field"><label>Spotify Client Secret（可选）</label><input id="sSpotifySecret" type="password" placeholder="可选" /></div>
@@ -6161,6 +6268,8 @@
       tracks: [],
       localFiles: [],
       hasScannedAudio: false,
+      hasReferenceTracklist: false,
+      expandedCandTracks: new Set(),
       webCovers: [],
       localCovers: [],
       selectedCover: null,
@@ -6902,6 +7011,7 @@
       try {
         const data = await aggregateMetadata(album, artist, state.settings);
         state.candidates = data.candidates;
+        state.expandedCandTracks.clear();
         state.platformStatuses = data.platform_statuses || [];
         state.webCovers = data.covers;
 
@@ -6979,14 +7089,18 @@
     }
 
     function applyTracksFromCandidate(c) {
-      let nextTracks = (c.tracks || []).map((t) => ({
-        ...t,
-        _orig_title: t.title || "",
-        language: null,
-        genres: null,
-        inherit_album_artists: !($("fIsVA").checked || c.is_various_artists),
-        artists: (t.artists || []).map((a) => bindArtistFromCache(a.name)),
-      }));
+      let nextTracks = renumberTracks(
+        (c.tracks || []).map((t) => ({
+          ...t,
+          _orig_title: t.title || "",
+          language: null,
+          genres: null,
+          inherit_album_artists: !($("fIsVA").checked || c.is_various_artists),
+          artists: (t.artists || []).map((a) => bindArtistFromCache(a.name)),
+        })),
+        state.settings.track_number_mode
+      );
+      state.hasReferenceTracklist = nextTracks.length > 0;
       if (state.localFiles && state.localFiles.length) {
         const rm = rematchLocalFilesToTracks(nextTracks, state.localFiles);
         nextTracks = rm.matchedTracks;
@@ -7096,7 +7210,11 @@
         const tr = document.createElement("tr");
         if (idx === state.selectedCandidateIdx) tr.classList.add("selected-row");
         const trackCount = (c.tracks || []).length;
+        const isExpanded = state.expandedCandTracks.has(idx);
         const normType = normalizeNcmAlbumType(c.release_type);
+        const tracksCellHtml = trackCount
+          ? `<div class="cand-cell nowrap"><span class="cand-cell-val cand-nowrap">${trackCount} 首</span><button type="button" class="field-use-btn${isExpanded ? " active" : ""}" data-toggle-tracks="${idx}" title="${isExpanded ? "收起曲目列表" : "展开查看曲目列表"}">${isExpanded ? "收起 ▴" : "展开 ▾"}</button><button type="button" class="field-use-btn" data-use="tracks" title="仅选用此版本的曲目列表">用</button></div>`
+          : `<span style="color:#94a3b8;">0 首</span>`;
         tr.innerHTML = `
           <td><strong>${escapeHtml(c.platform)}</strong><div style="font-size:11px;color:#667085">${escapeHtml(c.edition_note || "")}</div></td>
           <td>${cellWithUse(escapeHtml(c.title || "-"), "title", !!c.title)}</td>
@@ -7104,17 +7222,85 @@
           <td class="cand-nowrap">${cellWithUse(escapeHtml(c.release_date || "-"), "release_date", !!c.release_date, "用", "仅选用此字段", true)}</td>
           <td>${cellWithUse(escapeHtml(c.label || "-"), "label", !!c.label)}</td>
           <td class="cand-nowrap">${cellWithUse(`${escapeHtml(normType)} <span style="font-size:11px;color:#94a3b8">${escapeHtml(c.raw_type || "")}</span>`, "release_type", !!c.release_type, "用", "仅选用此字段", true)}</td>
-          <td class="cand-nowrap">${trackCount}</td>
+          <td class="cand-nowrap">${tracksCellHtml}</td>
           <td class="cand-nowrap">${cellWithUse(`<a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">查看</a>`, "url", !!c.url, "追加", "另起一行追加此链接到资料来源（不覆盖已有内容）", true)}</td>
           <td class="cand-nowrap"><button type="button" class="btn btn-secondary btn-xs" data-use-all="1">全选用</button></td>`;
         tr.querySelectorAll("button[data-use]").forEach((btn) => {
           btn.addEventListener("click", () => applyCandidateField(idx, btn.dataset.use, btn));
         });
+        const toggleBtn = tr.querySelector("button[data-toggle-tracks]");
+        if (toggleBtn) {
+          toggleBtn.addEventListener("click", () => {
+            if (state.expandedCandTracks.has(idx)) state.expandedCandTracks.delete(idx);
+            else state.expandedCandTracks.add(idx);
+            renderCandidates();
+          });
+        }
         tr.querySelector("button[data-use-all]").addEventListener("click", () => {
           applyCandidate(idx);
           $("searchStatus").textContent = `已一键全选用 ${c.platform}（${c.title}）的全部字段。`;
         });
         body.appendChild(tr);
+
+        if (isExpanded && trackCount > 0) {
+          const mode = state.settings.track_number_mode === "continuous" ? "continuous" : "per_disc";
+          const modeLabel = mode === "continuous" ? "跨碟连续递增" : "跨碟重置为 1";
+          const numbered = renumberTracks(c.tracks || [], mode);
+          const fallbackArt = (c.artists || []).join(", ") || "同专辑艺人";
+          const rowsHtml = numbered
+            .map((t) => {
+              const tArtNames = (t.artists || [])
+                .map((a) => (typeof a === "string" ? a : a && a.name ? a.name : ""))
+                .filter(Boolean);
+              const artHtml = tArtNames.length
+                ? escapeHtml(tArtNames.join(", "))
+                : `<span style="color:#94a3b8;">${escapeHtml(fallbackArt)}</span>`;
+              return `<tr>
+                <td class="cand-nowrap">${t.disc || 1}</td>
+                <td class="cand-nowrap">${t.track_number}</td>
+                <td>${artHtml}</td>
+                <td>${escapeHtml(t.title || "-")}</td>
+                <td class="cand-nowrap">${escapeHtml(fmtDuration(t.duration_sec))}</td>
+              </tr>`;
+            })
+            .join("");
+          const subTr = document.createElement("tr");
+          subTr.className = "cand-tracks-row";
+          subTr.innerHTML = `
+            <td colspan="9">
+              <div class="cand-tracks-box">
+                <div class="cand-tracks-head">
+                  <span>🎵 ${escapeHtml(c.platform)} 曲目列表（共 ${trackCount} 首 · 曲序模式：${modeLabel}）</span>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <button type="button" class="btn btn-secondary btn-xs" data-sub-use-tracks="1">采用此曲目列表</button>
+                    <button type="button" class="btn btn-secondary btn-xs" data-sub-collapse="1">收起 ▴</button>
+                  </div>
+                </div>
+                <div class="cand-tracks-scroll">
+                  <table class="cand-tracks-table">
+                    <thead>
+                      <tr>
+                        <th style="width:64px;">碟号</th>
+                        <th style="width:64px;">曲序</th>
+                        <th style="width:24%;">单曲艺人</th>
+                        <th>单曲名称</th>
+                        <th style="width:76px;">时长</th>
+                      </tr>
+                    </thead>
+                    <tbody>${rowsHtml}</tbody>
+                  </table>
+                </div>
+              </div>
+            </td>`;
+          subTr.querySelector("[data-sub-use-tracks]").addEventListener("click", (e) => {
+            applyCandidateField(idx, "tracks", e.currentTarget);
+          });
+          subTr.querySelector("[data-sub-collapse]").addEventListener("click", () => {
+            state.expandedCandTracks.delete(idx);
+            renderCandidates();
+          });
+          body.appendChild(subTr);
+        }
       });
     }
 
@@ -7156,6 +7342,33 @@
     function computeOverallMatch() {
       if (!state.hasScannedAudio || !state.tracks.length) return null;
       const issues = [];
+      const dupBindings = collectDuplicateAudioBindings(state.tracks);
+
+      if (!state.hasReferenceTracklist) {
+        state.tracks.forEach((t, idx) => {
+          const label = `Disc ${t.disc || 1} #${t.track_number || idx + 1}《${t.title || "未命名"}》`;
+          if (!t._file) {
+            issues.push(`${label}：未绑定本地音频`);
+            return;
+          }
+          const ti = [];
+          const fname = t.file_name || (t._file && t._file.name) || "";
+          if (fname && !isAudioFormatSupported(fname)) {
+            ti.push(`网易云不支持该格式（${getExt(fname)}），仅支持 FLAC / WAV / APE / MP3 / M4A`);
+          }
+          if (t.is_lossless === false) ti.push("非无损音频");
+          const sz = (t._file && typeof t._file.size === "number" ? t._file.size : t.file_size) || 0;
+          if (sz > MAX_AUDIO_SIZE_BYTES) {
+            ti.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(sz)}），请先剪切音频`);
+          }
+          if (ti.length) issues.push(`${label}：${ti.join("；")}`);
+        });
+        dupBindings.forEach((d) => {
+          issues.push(`同一本地音频被重复绑定到多首曲目：${d.file_name} → ${d.scopes.join("、")}`);
+        });
+        return { rate: null, unableToMatch: true, issues, dupBindings };
+      }
+
       let sum = 0;
       state.tracks.forEach((t, idx) => {
         const label = `Disc ${t.disc || 1} #${t.track_number || idx + 1}《${t.title || "未命名"}》`;
@@ -7178,6 +7391,9 @@
         if (ti.length) issues.push(`${label}：${ti.join("；")}`);
         else if (conf < 0.99) issues.push(`${label}：匹配度 ${Math.round(conf * 100)}%`);
       });
+      dupBindings.forEach((d) => {
+        issues.push(`同一本地音频被重复绑定到多首曲目：${d.file_name} → ${d.scopes.join("、")}`);
+      });
       const usedIds = new Set(state.tracks.map((t) => t.file_id).filter(Boolean));
       const pool = state.localFiles.some((f) => f.is_lossless)
         ? state.localFiles.filter((f) => f.is_lossless)
@@ -7186,7 +7402,7 @@
 
       let rate = Math.round((sum / state.tracks.length) * 1000) / 10;
       if (issues.length && rate >= 100) rate = 99;
-      return { rate, issues };
+      return { rate, unableToMatch: false, issues, dupBindings };
     }
 
     function renderOverallMatchBadge() {
@@ -7196,7 +7412,21 @@
         badge.classList.add("hidden");
         return;
       }
-      badge.classList.remove("hidden", "perfect", "imperfect");
+      badge.classList.remove("hidden", "perfect", "imperfect", "neutral");
+      if (info.unableToMatch) {
+        badge.classList.add(info.issues.length ? "imperfect" : "neutral");
+        badge.innerHTML = info.issues.length
+          ? `⚠️ 匹配度：无法匹配（存在 ${info.issues.length} 项提醒，悬停查看）
+            <div class="tooltip-box">
+              <div style="font-weight:700;margin-bottom:4px;">未获取参考曲目列表（以下为音频校验提醒）：</div>
+              ${info.issues.map((x) => `<div>• ${escapeHtml(x)}</div>`).join("")}
+            </div>`
+          : `ℹ️ 匹配度：无法匹配（未获取参考曲目列表）
+            <div class="tooltip-box">
+              <div>• 未选用资料来源的参考曲目列表，当前曲目由本地音频直接生成，无法计算匹配度；后续若在步骤 ① 选用曲目列表，将自动重新匹配。</div>
+            </div>`;
+        return;
+      }
       if (info.rate >= 100 && !info.issues.length) {
         badge.classList.add("perfect");
         badge.innerHTML = "✅ 整体匹配度：100%（全部无损）";
@@ -7253,13 +7483,42 @@
       const albumLangsText = state.albumLanguages.length ? state.albumLanguages.join("/") : "未设";
       const albumGenresText = state.albumGenres.length ? state.albumGenres.join("/") : "未设";
       const isVA = $("fIsVA").checked;
+      const dupFileIds = new Set();
+      const fileBindCounts = new Map();
+      state.tracks.forEach((tr) => {
+        if (tr.file_id) fileBindCounts.set(tr.file_id, (fileBindCounts.get(tr.file_id) || 0) + 1);
+      });
+      for (const [fid, cnt] of fileBindCounts.entries()) {
+        if (cnt > 1) dupFileIds.add(fid);
+      }
 
       body.innerHTML = "";
       state.tracks.forEach((t, idx) => {
         const tr = document.createElement("tr");
         let confHtml = "-";
         if (state.hasScannedAudio || t._file) {
-          if (!t._file) {
+          const isDup = !!(t.file_id && dupFileIds.has(t.file_id));
+          const dupTag = isDup ? `<span class="oversized-tag">重复绑定</span>` : "";
+          if (!state.hasReferenceTracklist) {
+            if (!t._file) {
+              confHtml = `<span class="tooltip-wrap conf-na">无法匹配 <span class="lossy-tag">未绑定</span><div class="tooltip-box">• 未获取参考曲目列表，且当前曲目未绑定本地音频</div></span>`;
+            } else {
+              const sz = (t._file && typeof t._file.size === "number" ? t._file.size : t.file_size) || 0;
+              const oversized = sz > MAX_AUDIO_SIZE_BYTES || !!t.is_oversized;
+              const fname = t.file_name || (t._file && t._file.name) || "";
+              const unsupported = !!(fname && !isAudioFormatSupported(fname));
+              const lossy = t.is_lossless === false ? `<span class="lossy-tag">有损</span>` : "";
+              const overTag = oversized ? `<span class="oversized-tag">超500M</span>` : "";
+              const unsupTag = unsupported ? `<span class="oversized-tag">不支持格式</span>` : "";
+              const iss = ["未获取参考曲目列表，无法计算匹配度"];
+              if (unsupported) iss.push(`网易云不支持该格式（${getExt(fname)}），仅支持 FLAC / WAV / APE / MP3 / M4A`);
+              if (t.is_lossless === false) iss.push("非无损音频");
+              if (oversized) iss.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(sz)}），请先剪切音频`);
+              if (isDup) iss.push("该本地音频已被重复绑定到多首曲目，请检查");
+              const cls = oversized || unsupported || isDup ? "conf-low" : "conf-na";
+              confHtml = `<span class="tooltip-wrap ${cls}">无法匹配 ${unsupTag}${overTag}${dupTag}${lossy}<div class="tooltip-box">${iss.map((x) => `<div>• ${escapeHtml(x)}</div>`).join("")}</div></span>`;
+            }
+          } else if (!t._file) {
             confHtml = `<span class="tooltip-wrap conf-low">0%<div class="tooltip-box">• 未匹配到本地音频文件</div></span>`;
           } else {
             const pct = Math.round((typeof t.match_confidence === "number" ? t.match_confidence : 1) * 100);
@@ -7267,7 +7526,7 @@
             const oversized = sz > MAX_AUDIO_SIZE_BYTES || !!t.is_oversized;
             const fname = t.file_name || (t._file && t._file.name) || "";
             const unsupported = !!(fname && !isAudioFormatSupported(fname));
-            const cls = oversized || unsupported ? "conf-low" : pct >= 95 ? "conf-high" : pct >= 60 ? "conf-mid" : "conf-low";
+            const cls = oversized || unsupported || isDup ? "conf-low" : pct >= 95 ? "conf-high" : pct >= 60 ? "conf-mid" : "conf-low";
             const lossy = t.is_lossless === false ? `<span class="lossy-tag">有损</span>` : "";
             const overTag = oversized ? `<span class="oversized-tag">超500M</span>` : "";
             const unsupTag = unsupported ? `<span class="oversized-tag">不支持格式</span>` : "";
@@ -7279,8 +7538,9 @@
             if (oversized && !iss.some((x) => x.includes("500MB"))) {
               iss.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(sz)}），请先剪切音频`);
             }
-            confHtml = pct < 100 || iss.length || oversized || unsupported
-              ? `<span class="tooltip-wrap ${cls}">${pct}% ${unsupTag}${overTag}${lossy}<div class="tooltip-box">${(iss.length ? iss : [`匹配度 ${pct}%`]).map((x) => `<div>• ${escapeHtml(x)}</div>`).join("")}</div></span>`
+            if (isDup) iss.push("该本地音频已被重复绑定到多首曲目，请检查");
+            confHtml = pct < 100 || iss.length || oversized || unsupported || isDup
+              ? `<span class="tooltip-wrap ${cls}">${pct}% ${unsupTag}${overTag}${dupTag}${lossy}<div class="tooltip-box">${(iss.length ? iss : [`匹配度 ${pct}%`]).map((x) => `<div>• ${escapeHtml(x)}</div>`).join("")}</div></span>`
               : `<span class="${cls}">100%</span>`;
           }
         }
@@ -7343,6 +7603,10 @@
           inp.addEventListener("change", () => {
             const k = inp.dataset.k;
             t[k] = k === "title" ? inp.value.replace(/[\r\n]+/g, " ").trim() : parseInt(inp.value, 10) || 1;
+            if (k === "track_number") {
+              t._disc_track_number = null;
+              t._global_track_number = null;
+            }
           });
         });
 
@@ -7393,6 +7657,7 @@
         tr.querySelector("[data-act='edit-tr-genre']").addEventListener("click", () => openTrackGenreModal(idx));
         tr.querySelector("[data-act='del']").addEventListener("click", () => {
           state.tracks.splice(idx, 1);
+          if (!state.tracks.length) state.hasReferenceTracklist = false;
           renderTracks();
         });
         body.appendChild(tr);
@@ -7462,13 +7727,15 @@
       }
 
       if (hint) {
-        const inheritingNote =
-          t && !t.genres && state.albumGenres.length
-            ? `（已含继承的专辑曲风：${state.albumGenres.join(" / ")}）`
-            : "";
+        const keptInherited = state.albumGenres.filter((g) => state.trackGenreTemp.includes(g));
+        const extraCustom = state.trackGenreTemp.filter((g) => !state.albumGenres.includes(g));
+        const parts = [];
+        if (keptInherited.length) parts.push(`继承自专辑：${keptInherited.join(" / ")}`);
+        if (extraCustom.length) parts.push(`单曲自选：${extraCustom.join(" / ")}`);
+        const detailNote = parts.length ? `（${parts.join("；")}）` : "";
         hint.textContent = isFull
-          ? `已选 ${count}/${MAX_NCM_GENRES}，已达网易云曲风上限${inheritingNote}；如需更换请先取消已选项。`
-          : `已选 ${count}/${MAX_NCM_GENRES}${inheritingNote}，还可再选 ${MAX_NCM_GENRES - count} 个（也可取消已选项后重选）。`;
+          ? `已选 ${count}/${MAX_NCM_GENRES}，已达网易云曲风上限${detailNote}；如需更换请先取消已选项。`
+          : `已选 ${count}/${MAX_NCM_GENRES}${detailNote}，还可再选 ${MAX_NCM_GENRES - count} 个（也可取消已选项后重选）。`;
         hint.style.color = isFull ? "#b91c1c" : "#64748b";
       }
       grid.innerHTML = NCM_GENRES.map((g) => {
@@ -7857,14 +8124,55 @@
         return;
       }
 
-      // Soft warnings (弹警告提醒，可返回修正或确认继续):
-      // 1) Lossy audio files (e.g. MP3 / AAC M4A)
-      // 2) Unlinked artists (plain text without NCM artist ID)
+      // Soft warnings (弱规则，弹警告提醒，可返回修正或确认继续):
+      // 1) Local audio matching issues (unable to match / below threshold / missing audio / duplicate bindings)
+      // 2) Lossy audio files (e.g. MP3 / AAC M4A)
+      // 3) Unlinked artists (plain text without NCM artist ID)
+      const matchInfo = state.hasScannedAudio ? computeOverallMatch() : null;
+      const matchThreshold = Number(state.settings.match_warn_threshold) || 95;
+      const dupBindings = collectDuplicateAudioBindings(payload.tracks);
+      const missingAudioTracks = state.hasScannedAudio ? payload.tracks.filter((t) => !t._file) : [];
+      const hasMatchWarn = !!(
+        state.hasScannedAudio &&
+        (
+          !state.hasReferenceTracklist ||
+          (matchInfo && matchInfo.rate !== null && matchInfo.rate < matchThreshold) ||
+          missingAudioTracks.length > 0 ||
+          dupBindings.length > 0
+        )
+      );
       const lossyTracks = collectLossyTracks(payload.tracks);
       const unlinkedWarnings = collectUnlinkedWarnings(payload);
-      if (lossyTracks.length || unlinkedWarnings.length) {
+      if (hasMatchWarn || lossyTracks.length || unlinkedWarnings.length) {
         state.pendingAutofillPayload = payload;
         const warnHtml = [];
+        if (hasMatchWarn) {
+          if (!state.hasReferenceTracklist) {
+            warnHtml.push(`<div class="modal-sec-title">🎯 未获取参考曲目列表（匹配度：无法匹配）</div>`);
+            warnHtml.push(`<div>• 当前曲目表由本地音频直接生成，未经过资料来源曲目核对，请确认曲目名、碟号与音频顺序无误。</div>`);
+            if (missingAudioTracks.length) {
+              warnHtml.push(`<div>• 有 <strong>${missingAudioTracks.length}</strong> 首曲目尚未绑定本地音频。</div>`);
+            }
+            dupBindings.forEach((d) => {
+              warnHtml.push(`<div>• <strong>重复绑定音频</strong>：${escapeHtml(d.file_name)} → ${escapeHtml(d.scopes.join("、"))}</div>`);
+            });
+          } else {
+            const rateTxt = matchInfo && matchInfo.rate !== null ? `${matchInfo.rate}%` : "-";
+            const reasonHead =
+              matchInfo && matchInfo.rate !== null && matchInfo.rate < matchThreshold
+                ? `整体匹配度 ${rateTxt} 低于警告阈值 ${matchThreshold}%`
+                : dupBindings.length
+                ? `检测到同一音频重复绑定（整体匹配度 ${rateTxt}）`
+                : `检测到 ${missingAudioTracks.length} 首曲目未匹配到本地音频（整体匹配度 ${rateTxt}）`;
+            warnHtml.push(`<div class="modal-sec-title">🎯 本地音频匹配提醒：${escapeHtml(reasonHead)}（可在⚙️设置调整阈值）</div>`);
+            const detailList = (matchInfo && matchInfo.issues && matchInfo.issues.length)
+              ? matchInfo.issues
+              : [`整体匹配度 ${rateTxt}，建议核对曲目与本地音频对应关系`];
+            detailList.forEach((msg) => {
+              warnHtml.push(`<div>• ${escapeHtml(msg)}</div>`);
+            });
+          }
+        }
         if (lossyTracks.length) {
           warnHtml.push(`<div class="modal-sec-title">🎧 检测到 ${lossyTracks.length} 首有损音频（FLAC / WAV / APE 为无损，MP3 为有损；建议优先更换无损音源）</div>`);
           lossyTracks.forEach((x) => {
@@ -7877,17 +8185,16 @@
             warnHtml.push(`<div>• <strong>${escapeHtml(w.scope)}</strong>：${escapeHtml(w.names.join("、"))}</div>`);
           });
         }
-        state.warnScrollTarget = lossyTracks.length ? "audio" : "artists";
-        $("autofillWarnTitle").textContent =
-          lossyTracks.length && unlinkedWarnings.length
-            ? "⚠️ 检测到有损音频与未关联艺人"
-            : lossyTracks.length
-            ? "⚠️ 检测到有损音频文件"
-            : "⚠️ 检测到未关联网易云链接的艺人";
+        state.warnScrollTarget = hasMatchWarn || lossyTracks.length ? "audio" : "artists";
+        const titleParts = [];
+        if (hasMatchWarn) titleParts.push(!state.hasReferenceTracklist ? "未核对曲目表" : "音频匹配度告警");
+        if (lossyTracks.length) titleParts.push("有损音频");
+        if (unlinkedWarnings.length) titleParts.push("未关联艺人");
+        $("autofillWarnTitle").textContent = `⚠️ 自动填表前提醒：${titleParts.join(" / ")}`;
         $("autofillWarnDesc").textContent =
-          lossyTracks.length && !unlinkedWarnings.length
+          lossyTracks.length && !unlinkedWarnings.length && !hasMatchWarn
             ? "网易云允许上传 MP3/FLAC/WAV/APE/M4A，但以下音频为有损格式，建议优先使用无损 FLAC 或 WAV："
-            : "自动填表前检测到以下需确认的问题，建议先返回修正：";
+            : "自动填表前检测到以下需确认的问题（弱规则，可返回修改或无视继续）：";
         $("unlinkedWarnList").innerHTML = warnHtml.join("");
         $("unlinkedWarnModal").classList.remove("hidden");
         return;
@@ -8001,6 +8308,9 @@
       populateSettingsDefaultLangSelect(isValidNcmLanguage(s.default_language) ? s.default_language : "纯音乐");
       $("sDefaultTitleFormat").value = s.default_title_format || "title_all";
       $("sCustomUpperWords").value = s.custom_uppercase_words || "";
+      $("sTrackNumberMode").value = s.track_number_mode === "continuous" ? "continuous" : "per_disc";
+      const curThr = Number(s.match_warn_threshold);
+      $("sMatchWarnThreshold").value = String([90, 95, 98, 100].includes(curThr) ? curThr : 95);
       $("sSpotifyId").value = s.spotify_client_id || "";
       $("sSpotifySecret").value = s.spotify_client_secret || "";
       state.settingsPriorityDraft = [...normalizeSourcePriority(s.source_priority)];
@@ -8239,7 +8549,24 @@
     $("btnAddArtist").addEventListener("click", triggerAddArtist);
     $("newArtistInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); triggerAddArtist(); } });
 
-    $("btnPickFolder").addEventListener("click", () => $("audioFolderInput").click());
+    $("btnPickFolder").addEventListener("click", () => {
+      if (!state.hasReferenceTracklist) {
+        $("noRefTracklistModal").classList.remove("hidden");
+        return;
+      }
+      $("audioFolderInput").click();
+    });
+    $("btnCancelNoRefImport").addEventListener("click", () => {
+      $("noRefTracklistModal").classList.add("hidden");
+      if ($("searchAlbum")) {
+        $("searchAlbum").scrollIntoView({ behavior: "smooth", block: "center" });
+        setTimeout(() => $("searchAlbum").focus(), 200);
+      }
+    });
+    $("btnConfirmNoRefImport").addEventListener("click", () => {
+      $("noRefTracklistModal").classList.add("hidden");
+      $("audioFolderInput").click();
+    });
     $("audioFolderInput").addEventListener("change", async (e) => {
       const files = e.target.files;
       if (!files || !files.length) return;
@@ -8247,18 +8574,24 @@
       $("pickedFolderLabel").textContent = `正在扫描 ${files.length} 个文件（解析 FLAC 标签与内嵌封面）...`;
       $("audioWarnings").classList.add("hidden");
       try {
-        const res = await scanLocalFolderFiles(files, state.tracks);
+        const res = await scanLocalFolderFiles(files, state.hasReferenceTracklist ? state.tracks : []);
         state.localFiles = res.files;
         state.hasScannedAudio = true;
-        state.tracks = res.matched_tracks.map((t) => ({
+        let nextTracks = res.matched_tracks.map((t) => ({
           ...t,
           inherit_album_artists: $("fIsVA").checked ? false : t.inherit_album_artists !== false,
           artists: (t.artists || []).map((a) => (a.ncm_id ? a : bindArtistFromCache(a.name))),
         }));
+        if (!state.hasReferenceTracklist) {
+          nextTracks = renumberTracks(nextTracks, state.settings.track_number_mode);
+        }
+        state.tracks = nextTracks;
         state.localCovers = res.local_covers;
         const firstRel = files[0].webkitRelativePath || files[0].name;
         const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : "已选目录";
-        $("pickedFolderLabel").textContent = `已导入「${folderName}」：${res.files.length} 个音频，${res.local_covers.length} 张本地/内嵌封面`;
+        $("pickedFolderLabel").textContent = `已导入「${folderName}」：${res.files.length} 个音频，${res.local_covers.length} 张本地/内嵌封面${
+          state.hasReferenceTracklist ? "" : "（无参考曲目表，匹配度显示为「无法匹配」）"
+        }`;
         if (res.warnings.length) {
           $("audioWarnings").innerHTML = res.warnings.map((w) => `<div>⚠️ ${escapeHtml(w)}</div>`).join("");
           $("audioWarnings").classList.remove("hidden");
@@ -8292,9 +8625,15 @@
     });
 
     $("btnAddTrack").addEventListener("click", () => {
+      const last = state.tracks.length ? state.tracks[state.tracks.length - 1] : null;
+      const nextDisc = last ? parseInt(last.disc || 1, 10) || 1 : 1;
+      const nextTrackNum =
+        state.settings.track_number_mode === "continuous"
+          ? state.tracks.length + 1
+          : state.tracks.filter((x) => (parseInt(x.disc || 1, 10) || 1) === nextDisc).length + 1;
       state.tracks.push({
-        disc: 1,
-        track_number: state.tracks.length + 1,
+        disc: nextDisc,
+        track_number: nextTrackNum,
         title: "",
         _orig_title: "",
         artists: [],
@@ -8317,6 +8656,7 @@
       renderSourcePriorityList();
     });
     $("btnSaveSettings").addEventListener("click", () => {
+      const prevTrackNumberMode = state.settings.track_number_mode || "per_disc";
       state.settings = saveSettingsStore({
         discogs_token: $("sDiscogsToken").value.trim(),
         spotify_client_id: $("sSpotifyId").value.trim(),
@@ -8328,6 +8668,8 @@
         default_language: isValidNcmLanguage($("sDefaultLang").value) ? $("sDefaultLang").value : "纯音乐",
         default_title_format: $("sDefaultTitleFormat").value || "title_all",
         custom_uppercase_words: $("sCustomUpperWords").value.trim(),
+        track_number_mode: $("sTrackNumberMode").value === "continuous" ? "continuous" : "per_disc",
+        match_warn_threshold: parseInt($("sMatchWarnThreshold").value, 10) || 95,
       });
       state.albumGenres = [state.settings.default_genre];
       renderAlbumGenrePicker();
@@ -8336,13 +8678,21 @@
       renderAlbumLangPicker();
       $("trackTitleFormatSelect").value = state.settings.default_title_format;
       updateSourcesLabel();
+      if (state.tracks.length && prevTrackNumberMode !== state.settings.track_number_mode) {
+        state.tracks = renumberTracks(state.tracks, state.settings.track_number_mode);
+      }
       if (state.candidates.length) {
         const prevSel = state.candidates[state.selectedCandidateIdx] || null;
+        const expandedObjs = new Set([...state.expandedCandTracks].map((i) => state.candidates[i]).filter(Boolean));
         sortCandidatesByPriority(state.candidates, state.settings.source_priority);
         if (prevSel) {
           const nextIdx = state.candidates.findIndex((c) => c.url === prevSel.url && c.platform === prevSel.platform);
           state.selectedCandidateIdx = nextIdx >= 0 ? nextIdx : 0;
         }
+        state.expandedCandTracks = new Set();
+        state.candidates.forEach((c, i) => {
+          if (expandedObjs.has(c)) state.expandedCandTracks.add(i);
+        });
         renderCandidates();
       }
       if (state.platformStatuses.length) {
@@ -8460,7 +8810,7 @@
       if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
     });
 
-    const modalIds = ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "langPickerModal", "subtitlePresetModal", "unlinkedWarnModal", "oversizedBlockModal"];
+    const modalIds = ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "langPickerModal", "subtitlePresetModal", "unlinkedWarnModal", "oversizedBlockModal", "noRefTracklistModal"];
     $("closeLightbox").addEventListener("click", () => $("lightboxModal").classList.add("hidden"));
     $("closeArtistModal").addEventListener("click", () => $("artistModal").classList.add("hidden"));
     $("closeSettingsModal").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
@@ -8469,6 +8819,7 @@
     $("closeSubtitlePresetModal").addEventListener("click", () => $("subtitlePresetModal").classList.add("hidden"));
     $("closeUnlinkedWarnModal").addEventListener("click", () => $("unlinkedWarnModal").classList.add("hidden"));
     $("closeOversizedBlockModal").addEventListener("click", () => $("oversizedBlockModal").classList.add("hidden"));
+    $("closeNoRefTracklistModal").addEventListener("click", () => $("noRefTracklistModal").classList.add("hidden"));
 
     modalIds.forEach((id) => {
       $(id).addEventListener("click", (e) => {
