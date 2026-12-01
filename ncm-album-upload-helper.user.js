@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.24
+// @version      2.0.25
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -334,8 +334,10 @@
     const thrCover = parseFloat(merged.cover_stretch_threshold);
     merged.cover_stretch_threshold = Number.isFinite(thrCover) && thrCover >= 1.0 && thrCover <= 2.0 ? thrCover : 1.15;
     merged.cover_min_size = 600;
-    merged.default_genre = NCM_GENRES.includes(merged.default_genre) ? merged.default_genre : "电子";
-    merged.default_language = isValidNcmLanguage(merged.default_language) ? String(merged.default_language).trim() : "纯音乐";
+    const rawGenre = rawObj && Object.prototype.hasOwnProperty.call(rawObj, "default_genre") ? rawObj.default_genre : DEFAULT_SETTINGS.default_genre;
+    merged.default_genre = rawGenre === "" ? "" : NCM_GENRES.includes(rawGenre) ? rawGenre : "电子";
+    const rawLang = rawObj && Object.prototype.hasOwnProperty.call(rawObj, "default_language") ? rawObj.default_language : DEFAULT_SETTINGS.default_language;
+    merged.default_language = rawLang === "" ? "" : isValidNcmLanguage(rawLang) ? String(rawLang).trim() : "纯音乐";
     merged.default_title_format = ["title_all", "title_rym", "lower", "upper"].includes(merged.default_title_format)
       ? merged.default_title_format
       : "title_all";
@@ -696,6 +698,9 @@
   function sortCandidatesByPriority(candidates, priorityList) {
     const pMap = getSourcePriorityMap(priorityList);
     return candidates.sort((a, b) => {
+      const ea = a._discogs_extra_best ? 1 : 0;
+      const eb = b._discogs_extra_best ? 1 : 0;
+      if (ea !== eb) return ea - eb;
       const pa = pMap[a.platform] ?? 99;
       const pb = pMap[b.platform] ?? 99;
       if (pa !== pb) return pa - pb;
@@ -1838,6 +1843,7 @@
 
         const det = fetched.detail;
         probeStats.probedCount += 1;
+        det._discogs_canonical_rank = entry.isCanonicalFirst ? 0 : (entry.canonicalIdx != null ? entry.canonicalIdx : 100 + i);
         det._local_eval = evaluateCandidateAgainstLocal(det, localContext.files, trackMode);
         if (isFirst) canonicalFirstObj = det;
         probed.push(det);
@@ -1866,33 +1872,35 @@
         }
       }
 
-      // Trim Discogs table display to at most maxResults (3):
-      // Always keep the best-matched Discogs version + canonical First Edition (if different) + runner-up
-      probed.sort((a, b) => {
+      // Keep standard canonical top maxResults (3) Discogs versions in normal order.
+      // If the overall best-matched Discogs version is a 4th+ version outside those top 3,
+      // flag it with `_discogs_extra_best = true` so aggregateMetadata appends it at the bottom of the table!
+      const byCanonical = probed
+        .slice()
+        .sort((a, b) => (a._discogs_canonical_rank ?? 999) - (b._discogs_canonical_rank ?? 999));
+      const finalDiscogs = [];
+      const keptIds = new Set();
+      for (const p of byCanonical) {
+        if (finalDiscogs.length >= maxResults) break;
+        if (keptIds.has(p.platform_id)) continue;
+        finalDiscogs.push(p);
+        keptIds.add(p.platform_id);
+      }
+
+      const byMatch = probed.slice().sort((a, b) => {
         const ea = (a._local_eval && a._local_eval.compositeScore) || -1;
         const eb = (b._local_eval && b._local_eval.compositeScore) || -1;
         if (Math.abs(eb - ea) > 0.35) return eb - ea;
         const da = (a._local_eval && a._local_eval.avgDurationDiffSec) ?? 999;
         const db = (b._local_eval && b._local_eval.avgDurationDiffSec) ?? 999;
         if (da !== db) return da - db;
-        return (b.is_first_release ? 1 : 0) - (a.is_first_release ? 1 : 0);
+        return (a._discogs_canonical_rank ?? 999) - (b._discogs_canonical_rank ?? 999);
       });
-
-      const finalDiscogs = [];
-      const keptIds = new Set();
-      if (probed.length) {
-        finalDiscogs.push(probed[0]);
-        keptIds.add(probed[0].platform_id);
-      }
-      if (canonicalFirstObj && !keptIds.has(canonicalFirstObj.platform_id) && finalDiscogs.length < maxResults) {
-        finalDiscogs.push(canonicalFirstObj);
-        keptIds.add(canonicalFirstObj.platform_id);
-      }
-      for (const p of probed) {
-        if (finalDiscogs.length >= maxResults) break;
-        if (keptIds.has(p.platform_id)) continue;
-        finalDiscogs.push(p);
-        keptIds.add(p.platform_id);
+      if (byMatch.length && !keptIds.has(byMatch[0].platform_id)) {
+        const extraBest = byMatch[0];
+        extraBest._discogs_extra_best = true;
+        extraBest.edition_note = ["深度比对追加", extraBest.edition_note].filter(Boolean).join(" · ");
+        finalDiscogs.push(extraBest);
       }
 
       return [finalDiscogs, null, probeStats];
@@ -3474,7 +3482,7 @@
 
   async function aggregateMetadata(album, artist, settings, localContext = null) {
     const query = `${artist} ${album}`.trim();
-    const rymUrl = `https://rateyourmusic.com/search?searchterm=${encodeURIComponent(query)}&searchtype=l`;
+    const rymUrl = `https://rateyourmusic.com/search?searchterm=${encodeURIComponent(query)}`;
     const bcUrl = `https://bandcamp.com/search?q=${encodeURIComponent(query)}`;
     const ytmUrl = `https://music.youtube.com/search?q=${encodeURIComponent(query)}`;
     const amUrl = `https://music.apple.com/us/search?term=${encodeURIComponent(query)}`;
@@ -3587,10 +3595,18 @@
         priorityOrder,
         localContext.trackNumberMode || settings.track_number_mode || "per_disc"
       );
+      // Only keep an extra 4th+ Discogs row at the bottom of the table when it actually won overall best match!
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        if (candidates[i]._discogs_extra_best && !candidates[i]._is_best_local_match) {
+          candidates.splice(i, 1);
+        }
+      }
+      if (bestLocalMatch && bestLocalMatch.bestCandidate) {
+        bestLocalMatch.bestIdx = candidates.indexOf(bestLocalMatch.bestCandidate);
+      }
     }
 
-    const anchorCand =
-      bestLocalMatch && bestLocalMatch.bestCandidate ? bestLocalMatch.bestCandidate : candidates[0] || null;
+    const anchorCand = candidates[0] || null;
     const dateRes = anchorCand ? resolveReleaseDate(anchorCand, candidates, priorityOrder) : null;
     const recSources = chooseRecommendedSources(candidates, priorityOrder);
     const covers = [];
@@ -3953,19 +3969,57 @@
     if (a === b) return 1;
     const m = a.length;
     const n = b.length;
-    const dp = new Array(n + 1);
-    for (let j = 0; j <= n; j++) dp[j] = j;
+    // Damerau-Levenshtein (OSA): adjacent character transpositions like "age" <-> "aeg" count as 1 edit instead of 2
+    const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+    for (let i = 0; i <= m; i++) dp[i][0] = i;
+    for (let j = 0; j <= n; j++) dp[0][j] = j;
     for (let i = 1; i <= m; i++) {
-      let prev = dp[0];
-      dp[0] = i;
       for (let j = 1; j <= n; j++) {
-        const tmp = dp[j];
-        if (a[i - 1] === b[j - 1]) dp[j] = prev;
-        else dp[j] = 1 + Math.min(prev, dp[j], dp[j - 1]);
-        prev = tmp;
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        let val = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+          val = Math.min(val, dp[i - 2][j - 2] + 1);
+        }
+        dp[i][j] = val;
       }
     }
-    return Math.max(0, 1 - dp[n] / Math.max(m, n));
+    return Math.max(0, 1 - dp[m][n] / Math.max(m, n));
+  }
+
+  function detectSwappedAudioPairs(tracks) {
+    const list = tracks || [];
+    const pairs = [];
+    const used = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (used.has(i) || !a || !a._file || !a.duration_sec || !a.file_duration_sec) continue;
+      const diffA = Math.abs(a.duration_sec - a.file_duration_sec);
+      if (diffA <= 20) continue;
+      for (let j = i + 1; j < list.length; j++) {
+        const b = list[j];
+        if (used.has(j) || !b || !b._file || !b.duration_sec || !b.file_duration_sec) continue;
+        const diffB = Math.abs(b.duration_sec - b.file_duration_sec);
+        if (diffB <= 20) continue;
+        const swappedDiffA = Math.abs(a.duration_sec - b.file_duration_sec);
+        const swappedDiffB = Math.abs(b.duration_sec - a.file_duration_sec);
+        if (swappedDiffA <= 10 && swappedDiffB <= 10) {
+          used.add(i);
+          used.add(j);
+          pairs.push({
+            idxA: i,
+            idxB: j,
+            labelA: `Disc ${a.disc || 1} #${a.track_number || i + 1}《${a.title || "未命名"}》`,
+            labelB: `Disc ${b.disc || 1} #${b.track_number || j + 1}《${b.title || "未命名"}》`,
+            curDiffA: diffA,
+            curDiffB: diffB,
+            swappedDiffA,
+            swappedDiffB,
+          });
+          break;
+        }
+      }
+    }
+    return pairs;
   }
 
   function inferDiscFromRelPath(relPath, fileName) {
@@ -4484,6 +4538,8 @@
     };
   }
 
+  const LOW_EDITION_MATCH_THRESHOLD = 75;
+
   function evaluateCandidateAgainstLocal(candidate, localFiles, trackNumberMode = "per_disc") {
     const allFiles = localFiles || [];
     const supportedLossless = allFiles.filter((f) => f.is_lossless && isAudioFormatSupported(f.ext || f.file_name));
@@ -4495,6 +4551,8 @@
         valid: false,
         compositeScore: -1,
         matchRate: 0,
+        contentMatchRate: 0,
+        isLowConfidence: true,
         matchedCount: 0,
         trackCount: rawTracks.length,
         localCount: pool.length,
@@ -4525,6 +4583,25 @@
     const coverageRatio = matchedCount / Math.max(1, denom);
     const matchRate = Math.round((confSum / Math.max(1, denom)) * 1000) / 10;
 
+    // Pure content/metadata match rate (excludes lossy/size format penalties so a 100%-matching MP3 album isn't falsely called wrong-edition!)
+    const poolById = new Map(pool.map((f) => [f.id, f]));
+    let contentSum = 0;
+    for (const t of matchedTracks) {
+      if (!t._file || !t.file_id) continue;
+      const af = poolById.get(t.file_id);
+      if (!af) continue;
+      const [cSc] = scoreAudioMatch(t, {
+        ...af,
+        is_lossless: true,
+        is_ncm_supported: true,
+        is_oversized: false,
+        file_size: 1024,
+      });
+      contentSum += cSc;
+    }
+    const contentMatchRate = Math.round((contentSum / Math.max(1, denom)) * 1000) / 10;
+    const isLowConfidence = contentMatchRate < LOW_EDITION_MATCH_THRESHOLD;
+
     const durDiffs = [];
     for (const t of matchedTracks) {
       if (t._file && t.duration_sec && t.file_duration_sec) {
@@ -4547,10 +4624,11 @@
       }
     }
 
+    const avgContentConf = contentSum / Math.max(1, trackCount);
     const compositeScore =
       Math.round(
         (coverageRatio * 0.45 +
-          avgTrackConf * 0.35 +
+          avgContentConf * 0.35 +
           durCloseness * 0.12 +
           (exactTrackCount ? 0.05 : 0) +
           (discCountMatch ? 0.03 : 0)) *
@@ -4561,6 +4639,8 @@
       valid: true,
       compositeScore,
       matchRate,
+      contentMatchRate,
+      isLowConfidence,
       matchedCount,
       trackCount,
       localCount,
@@ -4743,7 +4823,7 @@
       warnings.push(`检测到 ${unsupported.length} 个网易云不支持上传的音频格式（${exts}），网易云仅支持 FLAC / WAV / APE / MP3 / M4A，请先转码为 FLAC 或 WAV。`);
     }
     if (lossy.length && !supportedLossless.length) {
-      warnings.push(`⚠️ 未检测到可上传的无损音频（FLAC / WAV / APE），当前为 ${lossy.length} 个有损音频（如 MP3），建议优先更换无损音源。`);
+      warnings.push(`未检测到可上传的无损音频（FLAC / WAV / APE），当前为 ${lossy.length} 个有损音频（如 MP3），建议优先更换无损音源。`);
     } else if (lossy.length) {
       warnings.push(`目录中混有 ${lossy.length} 个有损音频文件，已优先使用 ${supportedLossless.length} 个无损文件匹配。`);
     }
@@ -6380,8 +6460,12 @@
       border-radius: 8px; font-size: 13px; color: #166534; line-height: 1.5;
     }
     .best-match-banner .bm-sub { font-size: 12px; color: #15803d; margin-top: 4px; }
+    .best-match-banner.low-warn {
+      background: #fff7ed; border-color: #fb923c; color: #9a3412;
+    }
+    .best-match-banner.low-warn .bm-sub { color: #b45309; font-weight: 600; }
     .pre-import-bar {
-      margin-top: 8px; padding: 8px 10px; border-radius: 8px; border: 1px dashed #cbd5e1;
+      margin-top: 0; margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; border: 1px dashed #cbd5e1;
       background: #f8fafc; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
     }
     .pre-import-bar.active { border-style: solid; border-color: #86efac; background: #f0fdf4; }
@@ -6392,6 +6476,7 @@
       display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 999px;
       background: #16a34a; color: #fff; font-size: 10px; font-weight: 700; white-space: nowrap;
     }
+    .best-match-tag.low { background: #d97706; color: #fff; }
     .cand-match-pill {
       display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
       font-size: 10px; font-weight: 700; white-space: nowrap; border: 1px solid transparent;
@@ -6415,8 +6500,16 @@
     .genre-picker { position: relative; }
     .genre-display {
       min-height: 36px; padding: 4px 10px; border: 1px solid #d0d5dd; border-radius: 7px;
-      background: #fff; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; cursor: pointer;
+      background: #fff; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      cursor: pointer; user-select: none;
     }
+    .genre-display:hover { border-color: #94a3b8; }
+    .genre-display-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; flex: 1; min-width: 0; }
+    .picker-caret {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 18px; height: 18px; color: #475569; flex-shrink: 0;
+    }
+    .picker-caret svg { width: 16px; height: 16px; display: block; }
     .genre-tag {
       display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
       background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; font-size: 12px; font-weight: 600;
@@ -6594,20 +6687,39 @@
     .match-summary-badge.perfect { background: #ecfdf3; color: #15803d; border: 1px solid #86efac; }
     .match-summary-badge.imperfect { background: #fff7ed; color: #c2410c; border: 1px solid #fdba74; cursor: help; }
     .match-summary-badge.neutral { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; cursor: help; }
-    .tooltip-wrap { position: relative; display: inline-flex; align-items: center; gap: 4px; cursor: help; }
+    .tooltip-wrap { position: relative; display: inline-flex; align-items: center; gap: 4px; cursor: help; white-space: nowrap; }
     .tooltip-box {
       display: none; position: absolute; bottom: calc(100% + 6px); right: 0; min-width: 240px; max-width: 360px;
       padding: 8px 10px; border-radius: 8px; background: #1e293b; color: #f8fafc; font-size: 12px; font-weight: 400;
       line-height: 1.45; white-space: normal; z-index: 60; box-shadow: 0 8px 20px rgba(15, 23, 42, 0.25); pointer-events: none;
     }
     .match-summary-badge .tooltip-box { left: 0; right: auto; bottom: auto; top: calc(100% + 6px); }
-    .tooltip-wrap:hover .tooltip-box, .match-summary-badge:hover .tooltip-box { display: block; }
-    .conf-high { color: #16a34a; font-weight: 700; }
-    .conf-mid { color: #d97706; font-weight: 700; }
-    .conf-low { color: #dc2626; font-weight: 700; }
+    .match-summary-badge:hover .tooltip-box { display: block; }
+    .floating-tip {
+      position: fixed; z-index: 2147483647; min-width: 220px; max-width: min(380px, calc(100vw - 24px));
+      padding: 8px 11px; border-radius: 8px; background: #1e293b; color: #f8fafc; font-size: 12px; font-weight: 400;
+      line-height: 1.5; white-space: normal; word-break: break-word;
+      box-shadow: 0 10px 26px rgba(15, 23, 42, 0.3); pointer-events: none;
+    }
+    .conf-high { color: #16a34a; font-weight: 700; white-space: nowrap; }
+    .conf-mid { color: #d97706; font-weight: 700; white-space: nowrap; }
+    .conf-low { color: #dc2626; font-weight: 700; white-space: nowrap; }
     .conf-na { color: #64748b; font-weight: 600; white-space: nowrap; }
-    .lossy-tag { display: inline-block; font-size: 10px; padding: 1px 4px; border-radius: 4px; background: #fee2e2; color: #b91c1c; font-weight: 700; }
-    .oversized-tag { display: inline-block; font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #dc2626; color: #fff; font-weight: 700; }
+    .lossy-tag { display: inline-block; font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #fee2e2; color: #b91c1c; font-weight: 700; white-space: nowrap; }
+    .oversized-tag { display: inline-block; font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #dc2626; color: #fff; font-weight: 700; white-space: nowrap; }
+    .tracklist-source-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      margin-bottom: 10px; padding: 7px 10px; border-radius: 8px;
+      background: #f8fafc; border: 1px solid #e2e8f0; font-size: 12px; color: #334155;
+    }
+    .tracklist-source-bar.ref-active { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
+    .tracklist-source-bar.local-active { background: #f0fdf4; border-color: #bbf7d0; color: #166534; }
+    .swap-suggest-banner {
+      margin-top: 10px; padding: 9px 12px; border-radius: 8px;
+      background: #eef2ff; border: 1px solid #a5b4fc; font-size: 12px; color: #3730a3; line-height: 1.5;
+    }
+    .swap-suggest-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+    .swap-suggest-row:first-child { margin-top: 0; }
 
     .cover-layout { display: grid; grid-template-columns: 1.5fr 1fr; gap: 18px; }
     @media (max-width: 900px) { .cover-layout { grid-template-columns: 1fr; } }
@@ -6717,6 +6829,7 @@
   `;
 
   const WORKBENCH_HTML = `
+    <div id="wbFloatingTip" class="floating-tip hidden"></div>
     <button id="fabOpenWorkbench" class="fab-btn" type="button">🎵 专辑上传助手</button>
 
     <div id="miniProgress" class="mini-progress-bar hidden">
@@ -6762,15 +6875,15 @@
                   </div>
                 </div>
               </div>
-              <div class="search-bar">
-                <input id="searchAlbum" type="text" placeholder="输入专辑名（必填）" />
-                <input id="searchArtist" type="text" placeholder="艺人名（可选，填了更精准）" />
-                <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
-              </div>
               <div id="preImportBar" class="pre-import-bar">
                 <button id="btnPrePickFolder" type="button" class="btn btn-secondary btn-sm">📁 提前导入本地音频文件夹（智能寻版）</button>
                 <span id="preImportHint" class="pre-import-hint">可选：提前导入后检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 无需重复导入</span>
                 <button id="btnClearPreImport" type="button" class="btn btn-ghost btn-xs hidden">✕ 清除本地参考</button>
+              </div>
+              <div class="search-bar">
+                <input id="searchAlbum" type="text" placeholder="输入专辑名（必填）" />
+                <input id="searchArtist" type="text" placeholder="艺人名（可选，填了更精准）" />
+                <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
               </div>
               <div class="direct-url-bar">
                 <input id="directReleaseUrl" type="text" placeholder="（可选）直接粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz 专辑网址解析补充..." />
@@ -6797,7 +6910,7 @@
               <div class="divider"></div>
               <div class="label-row" style="margin-bottom:8px;height:auto;">
                 <h3 class="sub-title" style="margin:0;">最终定稿信息（可自由混搭修改）</h3>
-                <button id="btnClearFinalMeta" type="button" class="btn btn-secondary btn-xs">🧹 一键清空</button>
+                <button id="btnClearFinalMeta" type="button" class="btn btn-secondary btn-sm">🧹 一键清空</button>
               </div>
               <div class="form-grid-row1">
                 <div class="field">
@@ -6851,7 +6964,6 @@
                       <div id="albumLangChinesePane" class="lang-chinese-pane hidden">
                         <div class="lang-chinese-head">
                           <span>华语二级语种 / 方言 (23)</span>
-                          <button id="btnCloseChineseSub" type="button" class="btn btn-secondary btn-xs">收起</button>
                         </div>
                         <div id="albumLangChineseGrid" class="lang-chinese-grid"></div>
                       </div>
@@ -6929,8 +7041,11 @@
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <button id="btnAddTrack" type="button" class="btn btn-secondary btn-sm">+ 手动加一首</button>
-                  <button id="btnClearStep2" type="button" class="btn btn-secondary btn-sm">🧹 一键清空</button>
+                  <button id="btnToggleTracklistMode" type="button" class="btn btn-secondary btn-sm hidden">📁 使用本地曲目列表</button>
                 </div>
+              </div>
+              <div id="tracklistSourceBar" class="tracklist-source-bar">
+                <span id="tracklistSourceText">📋 当前曲目来源：尚未选中参考曲目列表</span>
               </div>
               <div class="search-bar">
                 <input id="audioFolderInput" type="file" webkitdirectory multiple class="hidden" />
@@ -6950,6 +7065,7 @@
               </div>
               <div id="audioWarnings" class="warn-box hidden"></div>
               <div id="oversizedAudioBanner" class="danger-box hidden"></div>
+              <div id="swapSuggestBanner" class="swap-suggest-banner hidden"></div>
 
               <div class="table-wrap" style="margin-top:12px;">
                 <table class="data-table">
@@ -6963,7 +7079,7 @@
                       <th style="min-width:124px;">语种</th>
                       <th style="min-width:140px;">曲风</th>
                       <th style="min-width:175px;">匹配的本地音频文件</th>
-                      <th style="width:72px;">匹配度</th>
+                      <th style="width:98px;">匹配度</th>
                       <th style="width:42px;">删</th>
                     </tr>
                   </thead>
@@ -7296,6 +7412,7 @@
       pendingFolderPickOrigin: "step2",
       hasScannedAudio: false,
       hasReferenceTracklist: false,
+      referenceTracklistInfo: null, // { label, candidate, tracks }
       expandedCandTracks: new Set(),
       webCovers: [],
       localCovers: [],
@@ -7329,6 +7446,58 @@
       el.style.height = `${Math.max(el.scrollHeight, 34)}px`;
     }
 
+    const CARET_SVG_HTML = `<span class="picker-caret" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 8 10 13 15 8"></polyline></svg></span>`;
+
+    function hideFloatingTip() {
+      const tip = $("wbFloatingTip");
+      if (tip) tip.classList.add("hidden");
+    }
+
+    function showFloatingTipFor(anchorEl, htmlContent) {
+      const tip = $("wbFloatingTip");
+      if (!tip || !anchorEl || !htmlContent) return;
+      tip.innerHTML = htmlContent;
+      tip.classList.remove("hidden");
+      const rect = anchorEl.getBoundingClientRect();
+      const tipRect = tip.getBoundingClientRect();
+      const vw = uiWin.innerWidth || window.innerWidth || 1280;
+      const vh = uiWin.innerHeight || window.innerHeight || 800;
+      let left = rect.right - tipRect.width;
+      if (left < 10) left = Math.max(10, Math.min(rect.left, vw - tipRect.width - 10));
+      if (left + tipRect.width > vw - 10) left = Math.max(10, vw - tipRect.width - 10);
+      // Show above if plenty of room, otherwise flip smoothly below so top rows NEVER get clipped!
+      let top = rect.top - tipRect.height - 8;
+      if (top < 12) {
+        top = rect.bottom + 8;
+      }
+      if (top + tipRect.height > vh - 10) {
+        top = Math.max(10, vh - tipRect.height - 10);
+      }
+      tip.style.left = `${Math.round(left)}px`;
+      tip.style.top = `${Math.round(top)}px`;
+    }
+
+    function bindFloatingTips(rootEl) {
+      if (!rootEl) return;
+      rootEl.querySelectorAll(".tooltip-wrap").forEach((wrap) => {
+        const box = wrap.querySelector(".tooltip-box");
+        if (!box) return;
+        const html = box.innerHTML;
+        wrap.addEventListener("mouseenter", () => showFloatingTipFor(wrap, html));
+        wrap.addEventListener("mouseleave", hideFloatingTip);
+      });
+    }
+
+    function populateSettingsDefaultGenreSelect(selectedGenre) {
+      const sel = $("sDefaultGenre");
+      if (!sel) return;
+      const val = selectedGenre === "" ? "" : NCM_GENRES.includes(selectedGenre) ? selectedGenre : "电子";
+      sel.innerHTML =
+        `<option value="">（不选择默认选项）</option>` +
+        NCM_GENRES.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join("");
+      sel.value = val;
+    }
+
     function populateSelect(sel, items) {
       sel.innerHTML = items.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join("");
     }
@@ -7355,11 +7524,12 @@
       if (lbl) lbl.textContent = `曲风（最多选 ${MAX_NCM_GENRES} 个 · 已选 ${count}/${MAX_NCM_GENRES}）`;
 
       if (!count) {
-        disp.innerHTML = `<span class="genre-placeholder">点击选择曲风（最多选 ${MAX_NCM_GENRES} 个）...</span>`;
+        disp.innerHTML = `<span class="genre-placeholder">点击选择曲风（最多选 ${MAX_NCM_GENRES} 个）...</span>${CARET_SVG_HTML}`;
       } else {
-        disp.innerHTML = state.albumGenres
+        const chipsHtml = state.albumGenres
           .map((g) => `<span class="genre-tag">${escapeHtml(g)}<button type="button" data-rm="${escapeHtml(g)}">✕</button></span>`)
           .join("");
+        disp.innerHTML = `<span class="genre-display-tags">${chipsHtml}</span>${CARET_SVG_HTML}`;
         disp.querySelectorAll("button[data-rm]").forEach((btn) => {
           btn.addEventListener("click", (e) => {
             e.stopPropagation();
@@ -7408,9 +7578,11 @@
     function populateSettingsDefaultLangSelect(selectedLang) {
       const sel = $("sDefaultLang");
       if (!sel) return;
-      const val = isValidNcmLanguage(selectedLang) ? String(selectedLang).trim() : "纯音乐";
-      const opts = NCM_LANGUAGES.map((l) => `<option value="${escapeHtml(l)}">${escapeHtml(l)}</option>`);
-      if (!NCM_LANGUAGES.includes(val)) {
+      const val = selectedLang === "" ? "" : isValidNcmLanguage(selectedLang) ? String(selectedLang).trim() : "纯音乐";
+      const opts = [`<option value="">（不选择默认选项）</option>`].concat(
+        NCM_LANGUAGES.map((l) => `<option value="${escapeHtml(l)}">${escapeHtml(l)}</option>`)
+      );
+      if (val && !NCM_LANGUAGES.includes(val)) {
         const tag = NCM_CHINESE_SUB_SET.has(val) ? "（华语二级）" : "（小语种）";
         opts.push(`<option value="${escapeHtml(val)}">${escapeHtml(val)}${tag}</option>`);
       }
@@ -7434,7 +7606,7 @@
       const activeEx = curList.find((x) => NCM_EXCLUSIVE_LANGUAGES.has(x));
 
       if (!curList.length) {
-        disp.innerHTML = `<span class="genre-placeholder">点击选择语种（可多选）...</span><span class="lang-caret">▾</span>`;
+        disp.innerHTML = `<span class="genre-placeholder">点击选择语种（可多选）...</span>${CARET_SVG_HTML}`;
       } else {
         const chipsHtml = curList
           .map((lang) => {
@@ -7443,7 +7615,7 @@
             return `<span class="lang-chip${isEx ? " exclusive" : ""}">${escapeHtml(lang)}${subTag}<button type="button" data-rm-lang="${escapeHtml(lang)}">✕</button></span>`;
           })
           .join("");
-        disp.innerHTML = `<span class="lang-display-tags">${chipsHtml}</span><span class="lang-caret">▾</span>`;
+        disp.innerHTML = `<span class="lang-display-tags">${chipsHtml}</span>${CARET_SVG_HTML}`;
         disp.querySelectorAll("button[data-rm-lang]").forEach((btn) => {
           btn.addEventListener("click", (e) => {
             e.stopPropagation();
@@ -7783,7 +7955,7 @@
       const urlMap = {
         Discogs: { url: `https://www.discogs.com/search/?q=${enc}&type=release`, note: "检索发行版" },
         Bandcamp: { url: `https://bandcamp.com/search?q=${enc}`, note: "检索全部分类" },
-        Spotify: { url: `https://open.spotify.com/search/${enc}/albums`, note: "检索专辑" },
+        Spotify: { url: `https://open.spotify.com/search/${enc}`, note: "检索全部" },
         "YouTube Music": { url: `https://music.youtube.com/search?q=${enc}`, note: "检索专辑" },
         "Apple Music": { url: `https://music.apple.com/us/search?term=${enc}`, note: "检索专辑" },
         Deezer: { url: `https://www.deezer.com/search/${enc}/album`, note: "检索专辑" },
@@ -7805,11 +7977,11 @@
       if (!q) return [];
       const enc = encodeURIComponent(q);
       return [
-        { platform: "RateYourMusic", url: `https://rateyourmusic.com/search?searchterm=${enc}&searchtype=l`, note: "核对分类 / 风格 / 首版" },
+        { platform: "RateYourMusic", url: `https://rateyourmusic.com/search?searchterm=${enc}`, note: "检索全部（分类 / 风格 / 首版）" },
         { platform: "AOTY", url: `https://www.albumoftheyear.org/search/albums/?q=${enc}`, note: "Album of The Year" },
         { platform: "Beatport", url: `https://www.beatport.com/search?q=${enc}`, note: "俱乐部电子 / 厂牌" },
         { platform: "Bleep", url: `https://bleep.com/search/query?q=${enc}`, note: "地下电子 / 实体版" },
-        { platform: "Juno", url: `https://www.junodownload.com/search/?q%5Ball%5D%5B%5D=${enc}`, note: "电子发行 / 黑胶数字" },
+        { platform: "Juno", url: `https://www.juno.co.uk/search/?q%5Ball%5D%5B%5D=${enc}`, note: "Juno Records 黑胶 / 实体" },
       ];
     }
 
@@ -7995,8 +8167,15 @@
         ? `${ev.matchedCount}/${ev.localCount} 曲完全吻合`
         : `${ev.matchedCount}/${ev.localCount} 曲对应（官方 ${ev.trackCount} 首 vs 本地 ${ev.localCount} 首）`;
       const isCurrent = bestRes.bestIdx === state.selectedCandidateIdx && !state.bestMatchModified;
+      const isLow = !!ev.isLowConfidence;
+      box.classList.toggle("low-warn", isLow);
 
       const subParts = [];
+      if (isLow) {
+        subParts.push(
+          "⛔ 不建议直接选用当前最佳匹配版本的信息，目前所有已获取的信息来源与本地文件匹配度均过低，建议仔细核对本地文件是否有误或自行搜索更多可靠信息来源。"
+        );
+      }
       if (discogsStats && discogsStats.enabled && discogsStats.probedCount > 0) {
         const stopTxt = discogsStats.earlyStopped
           ? "（高分命中已早停）"
@@ -8004,25 +8183,30 @@
           ? "（触发限流安全线已提前收束）"
           : "";
         subParts.push(
-          `Discogs 索引 ${discogsStats.indexedVersions}/${discogsStats.totalVersions} 个版本，防风控深度比对 ${discogsStats.probedCount} 版${stopTxt}，列表仅展示前 3 条优选。`
+          `Discogs 索引 ${discogsStats.indexedVersions}/${discogsStats.totalVersions} 个版本，防风控深度比对 ${discogsStats.probedCount} 版${stopTxt}（标准展示前 3 版；若最佳版本在第 3 版之后，已额外追加至表格末尾）。`
         );
       }
-      if (!c.is_first_release && state.candidates.some((x) => x.is_first_release)) {
+      if (!isLow && !c.is_first_release && state.candidates.some((x) => x.is_first_release)) {
         subParts.push("💡 当前最匹配版本并非首版；如需沿用首版发行日期或厂牌，可在上方「首版」行单点对应字段旁的「用」混搭。");
       }
+
+      const contentNote =
+        ev.contentMatchRate !== ev.matchRate
+          ? `（曲目内容匹配 ${ev.contentMatchRate}%，含无损/格式扣分后 ${ev.matchRate}%；${countTag}${durTxt}）`
+          : `（${countTag}${durTxt}）`;
 
       box.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <div>
-            <strong>🏆 智能寻版最佳推荐：</strong>${escapeHtml(c.platform)}${c.edition_note ? `（${escapeHtml(c.edition_note)}）` : ""}
-            &nbsp;—&nbsp; 匹配度 <strong>${ev.matchRate}%</strong>（${escapeHtml(countTag)}${escapeHtml(durTxt)}）
+            <strong>${isLow ? "⚠️ 智能寻版最高匹配偏低：" : "🏆 智能寻版最佳推荐："}</strong>${escapeHtml(c.platform)}${c.edition_note ? `（${escapeHtml(c.edition_note)}）` : ""}
+            &nbsp;—&nbsp; 匹配度 <strong>${ev.contentMatchRate}%</strong>${escapeHtml(contentNote)}
           </div>
           ${
             isCurrent
               ? `<span style="font-size:12px;font-weight:700;color:#15803d;">✓ 当前已采用</span>`
               : `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <span style="font-size:12px;font-weight:700;color:#b45309;">⚠️ 未采用或有更改</span>
-                  <button type="button" class="btn btn-success btn-xs" id="btnSwitchBestMatch">✨ 切换为最佳匹配版本</button>
+                  <button type="button" class="btn ${isLow ? "btn-secondary" : "btn-success"} btn-xs" id="btnSwitchBestMatch">${isLow ? "仍选用此版本" : "✨ 选用此最佳版本"}</button>
                 </div>`
           }
         </div>
@@ -8032,7 +8216,7 @@
       if (swBtn) {
         swBtn.addEventListener("click", () => {
           applyCandidate(bestRes.bestIdx);
-          $("searchStatus").textContent = `已切换为本地音频最佳匹配版本：${c.platform}（匹配度 ${ev.matchRate}%）。`;
+          $("searchStatus").textContent = `已选用版本：${c.platform}（曲目内容匹配度 ${ev.contentMatchRate}%）。`;
         });
       }
     }
@@ -8210,6 +8394,7 @@
         state.expandedCandTracks.clear();
         state.platformStatuses = data.platform_statuses || [];
         state.webCovers = data.covers;
+        if (localCtx) state.referenceTracklistInfo = null;
 
         renderExtCheckMenu();
         renderPlatformStatuses();
@@ -8230,17 +8415,15 @@
           const bestLocal = data.best_local_match;
           if (localCtx && bestLocal && bestLocal.bestIdx >= 0) {
             const bestCand = state.candidates[bestLocal.bestIdx];
-            applyCandidate(bestLocal.bestIdx, data.date_resolution?.final_date);
-            if (bestCand && bestCand.url) {
-              const srcList = [bestCand.url];
-              (data.recommended_sources || []).forEach((u) => {
-                if (u && !srcList.includes(u)) srcList.push(u);
-              });
-              $("fSources").value = srcList.join("\n");
-            }
+            // Do NOT auto-overwrite final form/tracks; only annotate the best match in table & banner so user stays in full control!
+            state.selectedCandidateIdx = -1;
+            state.bestMatchModified = true;
+            renderCandidates();
             renderBestMatchBanner(bestLocal, state.discogsProbeStats);
             renderPreImportBar();
-            $("searchStatus").textContent = `共找到 ${state.candidates.length} 个候选版本，已结合本地音频自动采用最佳匹配：${bestCand.platform}（匹配度 ${bestLocal.bestEval.matchRate}%）。`;
+            $("searchStatus").textContent = bestLocal.bestEval.isLowConfidence
+              ? `共找到 ${state.candidates.length} 个候选版本，但所有版本与本地音频匹配度均过低（最高仅 ${bestLocal.bestEval.contentMatchRate}%），请谨慎核对后再手动选用。`
+              : `共找到 ${state.candidates.length} 个候选版本，已在列表中标注最佳匹配：${bestCand.platform}（曲目内容匹配 ${bestLocal.bestEval.contentMatchRate}%），请按需点「全选用」或单字段「用」。`;
           } else {
             applyCandidate(0, data.date_resolution?.final_date);
             renderBestMatchBanner(null, null);
@@ -8306,6 +8489,50 @@
       }, 900);
     }
 
+    function buildLocalSynthesizedTracks(audioFiles) {
+      const allFiles = audioFiles || [];
+      const supportedLossless = allFiles.filter((f) => f.is_lossless && isAudioFormatSupported(f.ext || f.file_name));
+      const supportedAny = allFiles.filter((f) => isAudioFormatSupported(f.ext || f.file_name));
+      const pool = supportedLossless.length ? supportedLossless : supportedAny.length ? supportedAny : allFiles;
+      const isVA = $("fIsVA").checked;
+      const discCounters = {};
+      const syn = pool.map((f) => {
+        discCounters[f.disc] = (discCounters[f.disc] || 0) + 1;
+        const tNum = f.track_number || discCounters[f.disc];
+        const fallbackTitle = getStem(f.file_name)
+          .replace(/^\s*(?:cd\d+[-_\s.]*)?\d{1,3}\s*[-._\s]+\s*/, "")
+          .replace(/_/g, " ")
+          .trim();
+        const title = f.tag_title || fallbackTitle || getStem(f.file_name);
+        const synIssues = [];
+        if (f.is_ncm_supported === false) synIssues.push(`网易云不支持该格式（${f.ext}），仅支持 FLAC / WAV / APE / MP3 / M4A`);
+        if (!f.is_lossless) synIssues.push(`非无损音频（${f.ext}）`);
+        if (f.is_oversized) synIssues.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(f.file_size)}），请先剪切音频`);
+        return {
+          disc: f.disc,
+          track_number: tNum,
+          title,
+          _orig_title: title,
+          duration_sec: f.duration_sec,
+          artists: f.tag_artist ? [bindArtistFromCache(f.tag_artist)] : [],
+          inherit_album_artists: !isVA,
+          language: null,
+          genres: null,
+          file_id: f.id,
+          file_path: f.file_path,
+          file_name: f.file_name,
+          file_size: f.file_size || 0,
+          is_oversized: !!f.is_oversized,
+          file_duration_sec: f.duration_sec,
+          _file: f.file,
+          is_lossless: f.is_lossless,
+          match_confidence: f.is_oversized ? 0.5 : f.is_lossless ? 1.0 : 0.6,
+          match_issues: synIssues,
+        };
+      });
+      return renumberTracks(syn, state.settings.track_number_mode);
+    }
+
     function applyTracksFromCandidate(c) {
       let nextTracks = renumberTracks(
         (c.tracks || []).map((t) => ({
@@ -8319,12 +8546,20 @@
         state.settings.track_number_mode
       );
       state.hasReferenceTracklist = nextTracks.length > 0;
+      if (nextTracks.length > 0) {
+        const subDesc = c.edition_note ? ` · ${c.edition_note}` : c.release_date ? ` · ${c.release_date}` : "";
+        state.referenceTracklistInfo = {
+          label: `${c.platform}${subDesc}（${nextTracks.length} 首）`,
+          candidate: c,
+        };
+      }
       if (state.localFiles && state.localFiles.length) {
         const rm = rematchLocalFilesToTracks(nextTracks, state.localFiles);
         nextTracks = rm.matchedTracks;
       }
       state.tracks = nextTracks;
       $("btnRestoreOrigTitles").classList.add("hidden");
+      renderPreImportBar();
       renderTracks();
     }
 
@@ -8440,9 +8675,12 @@
         if (c._local_eval && c._local_eval.valid) {
           const ev = c._local_eval;
           const durTxt = ev.avgDurationDiffSec !== null ? ` · Δ${ev.avgDurationDiffSec}s` : "";
+          const shownRate = ev.contentMatchRate != null ? ev.contentMatchRate : ev.matchRate;
           const badgeHtml = c._is_best_local_match
-            ? `<span class="best-match-tag">🏆 最佳匹配 ${ev.matchRate}%</span>`
-            : `<span class="cand-match-pill ${ev.matchRate >= 95 ? "high" : ev.matchRate >= 75 ? "mid" : "low"}">匹配 ${ev.matchRate}%</span>`;
+            ? ev.isLowConfidence
+              ? `<span class="best-match-tag low">⚠️ 相对最高 ${shownRate}%（偏低）</span>`
+              : `<span class="best-match-tag">🏆 最佳匹配 ${shownRate}%</span>`
+            : `<span class="cand-match-pill ${shownRate >= 95 ? "high" : shownRate >= 75 ? "mid" : "low"}">匹配 ${shownRate}%</span>`;
           matchRowHtml = `<div class="cand-match-row">${badgeHtml}<span class="cand-match-detail">${ev.matchedCount}/${ev.localCount}曲${durTxt}</span></div>`;
         }
         tr.innerHTML = `
@@ -8694,9 +8932,103 @@
       banner.classList.remove("hidden");
     }
 
+    function renderTracklistSourceBar() {
+      const bar = $("tracklistSourceBar");
+      const txt = $("tracklistSourceText");
+      const btn = $("btnToggleTracklistMode");
+      if (!bar || !txt || !btn) return;
+      bar.classList.remove("ref-active", "local-active");
+
+      if (state.hasReferenceTracklist && state.referenceTracklistInfo) {
+        bar.classList.add("ref-active");
+        txt.textContent = `📋 当前选中参考曲目列表：${state.referenceTracklistInfo.label} · 模式：与已选中的参考曲目列表智能匹配`;
+        if (state.localFiles.length) {
+          btn.textContent = "📁 切换为使用本地曲目列表";
+          btn.title = "改为直接采用本地音频的标签/文件名作为曲目列表（可随时切回参考曲目智能匹配）";
+          btn.classList.remove("hidden");
+        } else {
+          btn.classList.add("hidden");
+        }
+      } else if (state.localFiles.length) {
+        bar.classList.add("local-active");
+        const refSuffix = state.referenceTracklistInfo ? `（已保留参考：${state.referenceTracklistInfo.label}）` : "（尚未选用参考曲目列表）";
+        txt.textContent = `📁 当前模式：使用本地曲目列表（${state.localFolderName || "已选目录"}）${refSuffix}`;
+        if (state.referenceTracklistInfo) {
+          btn.textContent = "🔗 与已选中的参考曲目列表智能匹配";
+          btn.title = `切回 ${state.referenceTracklistInfo.label} 并自动智能匹配本地音频`;
+          btn.classList.remove("hidden");
+        } else {
+          btn.classList.add("hidden");
+        }
+      } else {
+        txt.textContent = "📋 当前曲目来源：尚未选中参考曲目列表（请在步骤 ① 选用版本或直接导入本地音频文件夹）";
+        btn.classList.add("hidden");
+      }
+    }
+
+    function renderSwapSuggestBanner() {
+      const box = $("swapSuggestBanner");
+      if (!box) return;
+      if (!state.hasReferenceTracklist || !state.hasScannedAudio || !state.tracks.length) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+      }
+      const pairs = detectSwappedAudioPairs(state.tracks);
+      if (!pairs.length) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+      }
+      box.innerHTML =
+        `<div style="font-weight:700;margin-bottom:4px;">🔀 检测到疑似本地音频命名/曲序互换（时长交叉吻合，建议试听确认）：</div>` +
+        pairs
+          .map(
+            (p, pi) => `
+          <div class="swap-suggest-row">
+            <span>• ${escapeHtml(p.labelA)} ↔ ${escapeHtml(p.labelB)}（当前时长差 ${p.curDiffA}s / ${p.curDiffB}s，互换音频后变为 ${p.swappedDiffA}s / ${p.swappedDiffB}s）</span>
+            <button type="button" class="btn btn-secondary btn-xs" data-swap-pair="${pi}">🔀 一键互换这两首音频</button>
+          </div>`
+          )
+          .join("");
+      box.querySelectorAll("button[data-swap-pair]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const p = pairs[parseInt(btn.dataset.swapPair, 10)];
+          if (!p) return;
+          const tA = state.tracks[p.idxA];
+          const tB = state.tracks[p.idxB];
+          if (!tA || !tB) return;
+          const afA = state.localFiles.find((f) => f.id === tA.file_id);
+          const afB = state.localFiles.find((f) => f.id === tB.file_id);
+          const bindAf = (trk, af) => {
+            if (!af) return;
+            const [sc, iss] = scoreAudioMatch(trk, af);
+            trk.file_id = af.id;
+            trk.file_path = af.file_path;
+            trk.file_name = af.file_name;
+            trk.file_size = af.file_size || (af.file && af.file.size) || 0;
+            trk.is_oversized = !!af.is_oversized || isAudioOversized(trk.file_size);
+            trk.file_duration_sec = af.duration_sec;
+            trk._file = af.file;
+            trk.is_lossless = af.is_lossless;
+            trk.match_confidence = sc;
+            trk.match_issues = iss;
+          };
+          bindAf(tA, afB);
+          bindAf(tB, afA);
+          markBestMatchModified();
+          renderTracks();
+        });
+      });
+      box.classList.remove("hidden");
+    }
+
     function renderTracks() {
+      hideFloatingTip();
+      renderTracklistSourceBar();
       renderOverallMatchBadge();
       renderOversizedBanner();
+      renderSwapSuggestBanner();
       const body = $("tracksBody");
       if (!state.tracks.length) {
         body.innerHTML = `<tr><td colspan="10" class="empty-cell">暂无曲目</td></tr>`;
@@ -8886,6 +9218,7 @@
         });
         body.appendChild(tr);
       });
+      bindFloatingTips(body);
     }
 
     function openTrackGenreModal(trackIdx) {
@@ -9276,7 +9609,7 @@
       if (!title) { alert("请先填写专辑名"); return; }
       const albumLangs = normalizeLanguageList(state.albumLanguages, []);
       if (!albumLangs.length) { alert("请至少选择一个专辑语种"); return; }
-      const albumGenres = (state.albumGenres.length ? [...state.albumGenres] : ["电子"]).slice(0, MAX_NCM_GENRES);
+      const albumGenres = state.albumGenres.slice(0, MAX_NCM_GENRES);
       const isVA = $("fIsVA").checked;
       const payload = {
         title,
@@ -9536,8 +9869,8 @@
       $("sDiscogsToken").type = "password";
       $("sDiscogsToken").value = s.discogs_token || "";
       $("sThreshold").value = s.cover_stretch_threshold || 1.15;
-      $("sDefaultGenre").value = NCM_GENRES.includes(s.default_genre) ? s.default_genre : "电子";
-      populateSettingsDefaultLangSelect(isValidNcmLanguage(s.default_language) ? s.default_language : "纯音乐");
+      populateSettingsDefaultGenreSelect(s.default_genre === "" ? "" : NCM_GENRES.includes(s.default_genre) ? s.default_genre : "电子");
+      populateSettingsDefaultLangSelect(s.default_language === "" ? "" : isValidNcmLanguage(s.default_language) ? s.default_language : "纯音乐");
       $("sDefaultTitleFormat").value = s.default_title_format || "title_all";
       $("sCustomUpperWords").value = s.custom_uppercase_words || "";
       updateCustomUpperWordsCount();
@@ -9551,6 +9884,8 @@
     }
 
     function collectSettingsFromModal() {
+      const gVal = $("sDefaultGenre").value;
+      const lVal = $("sDefaultLang").value;
       return normalizeSettingsObject({
         discogs_token: $("sDiscogsToken").value.trim(),
         spotify_client_id: $("sSpotifyId").value.trim(),
@@ -9558,8 +9893,8 @@
         source_priority: [...state.settingsPriorityDraft],
         cover_stretch_threshold: parseFloat($("sThreshold").value) || 1.15,
         cover_min_size: 600,
-        default_genre: $("sDefaultGenre").value || "电子",
-        default_language: isValidNcmLanguage($("sDefaultLang").value) ? $("sDefaultLang").value : "纯音乐",
+        default_genre: gVal === "" ? "" : NCM_GENRES.includes(gVal) ? gVal : "电子",
+        default_language: lVal === "" ? "" : isValidNcmLanguage(lVal) ? lVal : "纯音乐",
         default_title_format: $("sDefaultTitleFormat").value || "title_all",
         custom_uppercase_words: $("sCustomUpperWords").value.trim(),
         track_number_mode: $("sTrackNumberMode").value === "continuous" ? "continuous" : "per_disc",
@@ -9568,9 +9903,9 @@
     }
 
     function applySettingsToWorkbench(prevTrackNumberMode) {
-      state.albumGenres = [state.settings.default_genre];
+      state.albumGenres = state.settings.default_genre ? [state.settings.default_genre] : [];
       renderAlbumGenrePicker();
-      state.albumLanguages = [state.settings.default_language];
+      state.albumLanguages = state.settings.default_language ? [state.settings.default_language] : [];
       $("fLanguage").value = state.albumLanguages.join(",");
       renderAlbumLangPicker();
       $("trackTitleFormatSelect").value = state.settings.default_title_format;
@@ -9615,17 +9950,18 @@
     }
 
     // --- Init Defaults & Event Wiring ---
-    populateSettingsDefaultLangSelect(isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐");
-    populateSelect($("sDefaultGenre"), NCM_GENRES);
+    populateSettingsDefaultLangSelect(state.settings.default_language === "" ? "" : isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐");
+    populateSettingsDefaultGenreSelect(state.settings.default_genre === "" ? "" : NCM_GENRES.includes(state.settings.default_genre) ? state.settings.default_genre : "电子");
 
-    state.albumLanguages = [isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐"];
+    state.albumLanguages = state.settings.default_language ? [state.settings.default_language] : [];
     $("fLanguage").value = state.albumLanguages.join(",");
-    state.albumGenres = NCM_GENRES.includes(state.settings.default_genre) ? [state.settings.default_genre] : ["电子"];
+    state.albumGenres = state.settings.default_genre ? [state.settings.default_genre] : [];
     $("trackTitleFormatSelect").value = state.settings.default_title_format || "title_all";
     updateSourcesLabel();
     renderAlbumLangPicker();
     renderAlbumGenrePicker();
     renderAlbumArtists();
+    renderTracklistSourceBar();
 
     $("fabOpenWorkbench").addEventListener("click", () => {
       $("wbOverlay").classList.remove("hidden");
@@ -9677,12 +10013,12 @@
       $("fDate").classList.remove("input-invalid");
       $("fDateErr").classList.add("hidden");
       $("fDateErr").textContent = "";
-      state.albumLanguages = [isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐"];
+      state.albumLanguages = state.settings.default_language ? [state.settings.default_language] : [];
       $("fLanguage").value = state.albumLanguages.join(",");
       state.albumLangChineseOpen = false;
       state.albumLangWarnMsg = "";
       renderAlbumLangPicker();
-      state.albumGenres = NCM_GENRES.includes(state.settings.default_genre) ? [state.settings.default_genre] : ["电子"];
+      state.albumGenres = state.settings.default_genre ? [state.settings.default_genre] : [];
       renderAlbumGenrePicker();
       state.albumArtists = [];
       $("newArtistInput").value = "";
@@ -9696,6 +10032,7 @@
       // Step 2: tracks & local audio
       state.tracks = [];
       state.hasReferenceTracklist = false;
+      state.referenceTracklistInfo = null;
       state.localFiles = [];
       state.localFolderName = "";
       state.localProfile = null;
@@ -9704,6 +10041,8 @@
       $("audioWarnings").innerHTML = "";
       $("oversizedAudioBanner").classList.add("hidden");
       $("oversizedAudioBanner").innerHTML = "";
+      $("swapSuggestBanner").classList.add("hidden");
+      $("swapSuggestBanner").innerHTML = "";
       $("btnRestoreOrigTitles").classList.add("hidden");
       renderPreImportBar();
       renderTracks();
@@ -9794,11 +10133,6 @@
       }
       pop.classList.toggle("hidden");
     });
-    $("btnCloseChineseSub").addEventListener("click", (e) => {
-      e.stopPropagation();
-      state.albumLangChineseOpen = false;
-      renderAlbumLangPicker();
-    });
     $("langPickerSearch").addEventListener("input", renderLangPickerGrid);
     $("langPickerTabs").querySelectorAll("button[data-lang-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -9846,7 +10180,7 @@
     });
     $("sDefaultLang").addEventListener("change", (e) => {
       if (e.target.value === "__MORE_LANG__") {
-        const prev = isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐";
+        const prev = state.settings.default_language === "" ? "" : isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐";
         populateSettingsDefaultLangSelect(prev);
         openLangPickerModal({ type: "settings" }, "all");
       }
@@ -10040,16 +10374,34 @@
         }
 
         if (res.warnings.length) {
-          $("audioWarnings").innerHTML = res.warnings.map((w) => `<div>⚠️ ${escapeHtml(w)}</div>`).join("");
+          $("audioWarnings").innerHTML = res.warnings
+            .map((w) => `<div>⚠️ ${escapeHtml(String(w || "").replace(/^\s*⚠️\s*/, ""))}</div>`)
+            .join("");
           $("audioWarnings").classList.remove("hidden");
         }
 
         if (origin === "step1" && state.candidates.length) {
-          // Existing candidates already fetched: immediately score all and switch to the best match!
-          const bestRes = refreshLocalCandidateMatching(true);
+          // Existing candidates already fetched: annotate all candidates without overwriting user's form!
+          const bestRes = refreshLocalCandidateMatching(false);
           if (bestRes && bestRes.bestCandidate && bestRes.bestEval) {
-            $("searchStatus").textContent = `已导入本地参考「${folderName}」，并自动切换至最匹配版本：${bestRes.bestCandidate.platform}（匹配度 ${bestRes.bestEval.matchRate}%）。`;
+            $("searchStatus").textContent = bestRes.bestEval.isLowConfidence
+              ? `已导入本地参考「${folderName}」，但各候选版本匹配度均过低（最高仅 ${bestRes.bestEval.contentMatchRate}%），请谨慎核对。`
+              : `已导入本地参考「${folderName}」，已在列表中标注最佳匹配：${bestRes.bestCandidate.platform}（曲目内容匹配 ${bestRes.bestEval.contentMatchRate}%），可按需点选。`;
           }
+          if (state.hasReferenceTracklist && state.tracks.length) {
+            const rm = rematchLocalFilesToTracks(state.tracks, state.localFiles);
+            state.tracks = rm.matchedTracks;
+          } else {
+            state.tracks = renumberTracks(
+              res.matched_tracks.map((t) => ({
+                ...t,
+                inherit_album_artists: $("fIsVA").checked ? false : t.inherit_album_artists !== false,
+                artists: (t.artists || []).map((a) => (a.ncm_id ? a : bindArtistFromCache(a.name))),
+              })),
+              state.settings.track_number_mode
+            );
+          }
+          renderTracks();
         } else {
           let nextTracks = res.matched_tracks.map((t) => ({
             ...t,
@@ -10157,34 +10509,24 @@
       $("searchStatus").textContent = "已一键清空最终定稿信息。";
     });
 
-    $("btnClearStep2").addEventListener("click", () => {
-      const hadLocalSelected =
-        state.selectedCover && state.localCovers.some((c) => c.id === state.selectedCover.id);
-      state.tracks = [];
-      state.hasReferenceTracklist = false;
-      state.localFiles = [];
-      state.localFolderName = "";
-      state.localProfile = null;
-      state.localCovers = [];
-      state.hasScannedAudio = false;
-      state.discogsProbeStats = null;
-      $("audioWarnings").classList.add("hidden");
-      $("audioWarnings").innerHTML = "";
-      $("oversizedAudioBanner").classList.add("hidden");
-      $("oversizedAudioBanner").innerHTML = "";
-      $("btnRestoreOrigTitles").classList.add("hidden");
-      if (hadLocalSelected) {
-        state.selectedCover = null;
-        state.processedCover = null;
-        $("processedCoverBox").innerHTML = `<span class="empty-cell">请在左侧点选一张封面</span>`;
-        $("coverModeBtns").classList.add("hidden");
-        $("coverMetaInfo").textContent = "";
+    $("btnToggleTracklistMode").addEventListener("click", () => {
+      if (state.hasReferenceTracklist) {
+        // Switch to local synthesized tracklist while keeping referenceTracklistInfo preserved!
+        if (!state.localFiles.length) return;
+        state.hasReferenceTracklist = false;
+        state.tracks = buildLocalSynthesizedTracks(state.localFiles);
+        $("btnRestoreOrigTitles").classList.add("hidden");
+        markBestMatchModified();
+        renderPreImportBar();
+        renderTracks();
+      } else if (state.referenceTracklistInfo && state.referenceTracklistInfo.candidate) {
+        // Switch back to selected reference tracklist & smart-match local audio!
+        applyTracksFromCandidate(state.referenceTracklistInfo.candidate);
       }
-      refreshLocalCandidateMatching(false);
-      renderPreImportBar();
-      renderTracks();
-      renderCoverPool();
     });
+
+    const wbBodyEl = shadow.querySelector(".wb-body");
+    if (wbBodyEl) wbBodyEl.addEventListener("scroll", hideFloatingTip, { passive: true });
 
     $("btnToggleDiscogsToken").addEventListener("click", () => {
       const inp = $("sDiscogsToken");
