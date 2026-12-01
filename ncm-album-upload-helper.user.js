@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.17
+// @version      2.0.18
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -134,10 +134,65 @@
   ];
   const NCM_ALL_LANGUAGES = [...NCM_LANGUAGES, ...NCM_CHINESE_SUB_LANGUAGES, ...NCM_OTHER_LANGUAGES];
   const NCM_ALL_LANGUAGES_SET = new Set(NCM_ALL_LANGUAGES);
+  const NCM_EXCLUSIVE_LANGUAGES = new Set(["纯音乐", "未知", "其他"]); // 网易云规则：三者只能单独存在，不可与其他语种共存
   const MAX_NCM_GENRES = 3;
 
   function isValidNcmLanguage(lang) {
     return NCM_ALL_LANGUAGES_SET.has(String(lang || "").trim());
+  }
+
+  function normalizeLanguageList(raw, fallback = ["纯音乐"]) {
+    const items = Array.isArray(raw)
+      ? raw
+      : typeof raw === "string"
+      ? raw.split(/[,，/]+/)
+      : [];
+    const out = [];
+    for (const item of items) {
+      const s = String(item || "").trim();
+      if (s && isValidNcmLanguage(s) && !out.includes(s)) out.push(s);
+    }
+    if (!out.length) return Array.isArray(fallback) ? [...fallback] : [];
+    const ex = out.find((x) => NCM_EXCLUSIVE_LANGUAGES.has(x));
+    if (ex && out.length > 1) return [out[0]];
+    return out;
+  }
+
+  function isLanguageLockedByExclusive(currentList, candidateLang) {
+    const arr = Array.isArray(currentList) ? currentList : [];
+    if (arr.includes(candidateLang)) return false;
+    if (!arr.length) return false;
+    const hasExclusive = arr.some((x) => NCM_EXCLUSIVE_LANGUAGES.has(x));
+    if (hasExclusive) return true;
+    return NCM_EXCLUSIVE_LANGUAGES.has(candidateLang);
+  }
+
+  function toggleLanguageSelection(currentList, lang) {
+    const arr = Array.isArray(currentList) ? [...currentList] : [];
+    const clean = String(lang || "").trim();
+    if (!isValidNcmLanguage(clean)) {
+      return { list: arr, blocked: true, reason: `无效的网易云语种：${clean}` };
+    }
+    if (arr.includes(clean)) {
+      return { list: arr.filter((x) => x !== clean), blocked: false, reason: "" };
+    }
+    const existingEx = arr.find((x) => NCM_EXCLUSIVE_LANGUAGES.has(x));
+    if (existingEx) {
+      return {
+        list: arr,
+        blocked: true,
+        reason: `「${existingEx}」只能单独存在，不允许与其他语种同时勾选！请先取消「${existingEx}」。`,
+      };
+    }
+    if (NCM_EXCLUSIVE_LANGUAGES.has(clean) && arr.length > 0) {
+      return {
+        list: arr,
+        blocked: true,
+        reason: `「${clean}」只能单独存在，不允许与其他语种同时勾选！请先取消已选语种。`,
+      };
+    }
+    arr.push(clean);
+    return { list: arr, blocked: false, reason: "" };
   }
 
   function filterNcmLanguages(query = "", category = "all") {
@@ -204,7 +259,7 @@
     "朋克",
   ];
 
-  const DEFAULT_SOURCE_PRIORITY = ["Discogs", "Bandcamp", "Spotify", "YouTube Music", "Apple Music", "Deezer", "MusicBrainz"];
+  const DEFAULT_SOURCE_PRIORITY = ["Discogs", "Bandcamp", "Spotify", "Apple Music", "YouTube Music", "Deezer", "MusicBrainz"];
 
   function normalizeSourcePriority(raw) {
     const valid = new Set(DEFAULT_SOURCE_PRIORITY);
@@ -215,10 +270,11 @@
       }
     }
     const origSet = new Set(out);
-    // When migrating a user's saved list that already contains Apple Music & MusicBrainz (missing newly added Deezer),
-    // insert Deezer right after Apple Music; append any other missing platforms in default order.
-    if (origSet.has("Apple Music") && origSet.has("MusicBrainz") && !out.includes("Deezer")) {
-      out.splice(out.indexOf("Apple Music") + 1, 0, "Deezer");
+    // When migrating a user's saved list that already contains YouTube Music & MusicBrainz (missing newly added Deezer),
+    // insert Deezer right after YouTube Music (or Apple Music if YTM absent); append other missing platforms in default order.
+    if (origSet.has("MusicBrainz") && !out.includes("Deezer")) {
+      const anchor = origSet.has("YouTube Music") ? "YouTube Music" : origSet.has("Apple Music") ? "Apple Music" : null;
+      if (anchor) out.splice(out.indexOf(anchor) + 1, 0, "Deezer");
     }
     for (const p of DEFAULT_SOURCE_PRIORITY) {
       if (!out.includes(p)) out.push(p);
@@ -906,12 +962,42 @@
         note: "各平台均未获取到有效发行年份，请手动填写 YYYY-MM-DD",
       };
     }
-    if (mo && d) {
+    const isStreamingPlaceholderPlat = (p) => p === "Apple Music" || p === "Spotify" || p === "Deezer";
+    const isBaseStreamingJan1 = mo === "01" && d === "01" && isStreamingPlaceholderPlat(base.platform);
+
+    if (mo && d && !isBaseStreamingJan1) {
       return {
         final_date: `${y}-${mo}-${d}`,
         base_source: base.platform,
         base_raw_date: base.release_date,
         note: `直接采用 ${base.platform} 完整日期`,
+      };
+    }
+
+    if (isBaseStreamingJan1) {
+      // Base platform itself is Spotify / Apple Music / Deezer with YYYY-01-01 (likely default placeholder):
+      // Prefer any same-year non-placeholder concrete date from other platforms (even lower priority)!
+      for (const plat of fillOrder) {
+        if (plat === base.platform) continue;
+        for (const cand of allCandidates) {
+          if (cand.platform !== plat) continue;
+          const [cy, cmo, cd] = parseDateParts(cand.release_date);
+          if (cy !== y || !cmo) continue;
+          if (cmo === "01" && cd === "01" && isStreamingPlaceholderPlat(plat)) continue;
+          const finalD = cd || "01";
+          return {
+            final_date: `${y}-${cmo}-${finalD}`,
+            base_source: base.platform,
+            base_raw_date: base.release_date,
+            note: `${base.platform} 为 ${base.release_date}（疑似 01-01 默认占位），已优先采用同年份 ${plat} 具体日期 (${cand.release_date})`,
+          };
+        }
+      }
+      return {
+        final_date: `${y}-01-01`,
+        base_source: base.platform,
+        base_raw_date: base.release_date,
+        note: `采用 ${base.platform} (${base.release_date})（同年份无其他非 01-01 具体日期，请留意是否为默认占位）`,
       };
     }
 
@@ -4855,15 +4941,18 @@
             }
           }
 
-          // Optional per-track custom language (clear inherited tag first to avoid "纯音乐只能单独存在" conflict)
-          if (t._custom_language && t.language) {
+          // Optional per-track custom languages (multi-select; clear inherited tags first to avoid "纯音乐只能单独存在" conflict)
+          const customLangs = normalizeLanguageList(t.languages || t.language, []);
+          if (t._custom_language && customLangs.length) {
             const lField = findFormFieldByLabel("语种", ["language"], modal);
             if (lField) {
               const lBox = lField.closest(".ant-select") || lField;
-              clearAntSelectTags(lBox);
+              await clearAntSelectTagsAsync(lBox);
               await sleep(150);
             }
-            await selectNcmDropdown("语种", t.language, ["language"], logFn, modal);
+            for (const lang of customLangs) {
+              await selectNcmDropdown("语种", lang, ["language"], logFn, modal);
+            }
             safeDismissDropdown(modal);
             await sleep(150);
           }
@@ -4987,9 +5076,20 @@
       log(`发行时间: ${normalizedDate} (${okDt ? "OK" : "需人工核对"})`, 44);
     }
 
-    if (payload.language) {
-      const okLang = await selectNcmDropdown("语种", payload.language, ["language"], log);
-      log(`语种: ${payload.language} (${okLang ? "OK" : "需人工核对"})`, 52);
+    const albumLangs = normalizeLanguageList(payload.languages || payload.language, ["纯音乐"]);
+    if (albumLangs.length) {
+      const langTarget = findFormFieldByLabel("语种", ["language"]);
+      if (langTarget) {
+        await clearAntSelectTagsAsync(langTarget.closest(".ant-select") || langTarget);
+      }
+      let okLangAll = true;
+      for (const lang of albumLangs) {
+        const ok = await selectNcmDropdown("语种", lang, ["language"], log);
+        if (!ok) okLangAll = false;
+      }
+      safeDismissDropdown();
+      await sleep(150);
+      log(`语种: ${albumLangs.join(", ")} (${okLangAll ? "OK" : "需人工核对"})`, 52);
     }
 
     for (const g of payload.genres || []) {
@@ -5279,25 +5379,35 @@
 
     .lang-picker { position: relative; }
     .lang-display {
-      min-height: 36px; padding: 6px 10px; border: 1px solid #d0d5dd; border-radius: 7px;
-      background: #fff; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      min-height: 36px; padding: 4px 10px; border: 1px solid #d0d5dd; border-radius: 7px;
+      background: #fff; display: flex; align-items: center; justify-content: space-between; gap: 6px;
       cursor: pointer; font-size: 13px; color: #1f2430; user-select: none;
     }
     .lang-display:hover { border-color: #94a3b8; }
-    .lang-display-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
-    .lang-display-tag {
-      font-size: 10px; padding: 1px 6px; border-radius: 999px; background: #eff6ff; color: #1d4ed8;
-      border: 1px solid #bfdbfe; font-weight: 600; flex-shrink: 0;
+    .lang-display-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; flex: 1; min-width: 0; }
+    .lang-chip {
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+      background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; font-size: 12px; font-weight: 600;
     }
+    .lang-chip.exclusive { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+    .lang-chip button { border: none; background: transparent; color: inherit; cursor: pointer; padding: 0 2px; font-size: 11px; }
     .lang-caret { font-size: 11px; color: #64748b; flex-shrink: 0; }
     .lang-popover {
       position: absolute; top: calc(100% + 4px); left: 0; z-index: 48;
       display: flex; align-items: flex-start; gap: 6px;
     }
     .lang-main-pane {
-      width: 215px; background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
+      width: 235px; background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
       box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16); padding: 6px;
-      display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 2px; max-height: 340px; overflow-y: auto;
+    }
+    .lang-rule-hint {
+      font-size: 11px; line-height: 1.4; padding: 4px 6px 6px; margin-bottom: 2px;
+      border-bottom: 1px solid #f1f5f9; color: #64748b;
+    }
+    .lang-rule-hint.warn {
+      background: #fef2f2; color: #b91c1c; font-weight: 600; border-radius: 5px;
+      border: 1px solid #fecaca; margin-bottom: 4px; padding: 5px 7px;
     }
     .lang-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
     .lang-opt-btn {
@@ -5306,6 +5416,10 @@
     }
     .lang-opt-btn:hover { background: #f1f5f9; }
     .lang-opt-btn.selected { background: #fef2f2; color: #b91c1c; font-weight: 700; }
+    .lang-opt-btn.exclusive-locked, .genre-opt.exclusive-locked {
+      opacity: 0.42; background: #f1f5f9 !important; color: #94a3b8 !important;
+      border-color: #e2e8f0 !important; cursor: not-allowed;
+    }
     .lang-sub-toggle {
       flex-shrink: 0; padding: 3px 7px; border: 1px solid #cbd5e1; border-radius: 5px;
       background: #f8fafc; color: #334155; font-size: 11px; font-weight: 600; cursor: pointer; font-family: inherit;
@@ -5330,10 +5444,15 @@
       display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px;
       max-height: 260px; overflow-y: auto;
     }
+    .lang-modal-selected {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      margin-bottom: 8px; min-height: 28px; padding: 5px 8px;
+      background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; font-size: 12px;
+    }
     .lang-modal-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
     .lang-modal-grid {
       display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px;
-      max-height: 320px; overflow-y: auto; padding-right: 2px;
+      max-height: 300px; overflow-y: auto; padding-right: 2px;
     }
     .subtitle-preset-menu {
       position: absolute; top: calc(100% + 4px); right: 0; left: auto; z-index: 45;
@@ -5617,7 +5736,7 @@
                   <div id="fDateErr" class="field-err-hint hidden"></div>
                 </div>
                 <div class="field">
-                  <label>* 语种</label>
+                  <label>* 语种（可多选；纯音乐/未知/其他仅可单选）</label>
                   <div id="albumLangPicker" class="lang-picker">
                     <input id="fLanguage" type="hidden" value="纯音乐" />
                     <div id="albumLangDisplay" class="lang-display" tabindex="0"></div>
@@ -5858,12 +5977,14 @@
       </div>
     </div>
 
-    <!-- Language Picker Modal (All 222 Official NCM Languages) -->
+    <!-- Language Picker Modal (All 222 Official NCM Languages, Multi-Select with Exclusivity Guard) -->
     <div id="langPickerModal" class="modal hidden">
-      <div class="modal-shell" style="max-width:640px;">
+      <div class="modal-shell" style="max-width:650px;">
         <button type="button" class="modal-close-outer" id="closeLangPickerModal">✕</button>
         <div class="modal-content">
           <div class="modal-header"><h3 id="langPickerModalTitle">选择网易云官方语种 / 方言</h3></div>
+          <div id="langPickerSelectedBar" class="lang-modal-selected hidden"></div>
+          <div id="langPickerRuleHint" class="lang-rule-hint" style="margin-bottom:8px;">支持多选；「纯音乐 / 未知 / 其他」只能单独存在，不可与其他语种同时勾选。</div>
           <div class="cache-toolbar">
             <input id="langPickerSearch" type="search" placeholder="🔍 搜索网易云全部 222 个官方语种或华语方言（如：国语、粤语、冰岛语、阿拉伯语）" />
           </div>
@@ -5874,6 +5995,13 @@
             <button type="button" class="btn btn-secondary btn-xs" data-lang-tab="other">其他小语种 (184)</button>
           </div>
           <div id="langPickerGrid" class="lang-modal-grid"></div>
+          <div id="langPickerFooter" class="hidden" style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <button id="btnLangPickerInherit" type="button" class="btn btn-secondary btn-sm hidden">恢复继承专辑语种</button>
+            <div style="margin-left:auto;display:flex;gap:8px;">
+              <button id="btnLangPickerCancel" type="button" class="btn btn-secondary btn-sm">取消</button>
+              <button id="btnLangPickerConfirm" type="button" class="btn btn-primary btn-sm">确定</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -6001,6 +6129,7 @@
       lastSearchQuery: { album: "", artist: "" },
       selectedCandidateIdx: 0,
       albumArtists: [],
+      albumLanguages: ["纯音乐"],
       albumGenres: ["电子"],
       tracks: [],
       localFiles: [],
@@ -6019,8 +6148,11 @@
       hardBlockScrollTarget: "audio",
       warnScrollTarget: "artists",
       albumLangChineseOpen: false,
+      albumLangWarnMsg: "",
       langPickerTarget: null,
       langPickerTab: "all",
+      langPickerTemp: [],
+      langPickerWarnMsg: "",
       subtitlePresetKind: null,
       trackGenreTargetIdx: null,
       trackGenreTemp: [],
@@ -6101,10 +6233,11 @@
       });
     }
 
-    // --- Language Pickers (Clean 15 Common + Dedicated 华语 Secondary Sub-Panel + 222 Official NCM Modal) ---
-    function setAlbumLanguage(lang) {
-      const val = isValidNcmLanguage(lang) ? String(lang).trim() : "纯音乐";
-      $("fLanguage").value = val;
+    // --- Multi-Select Language Pickers (15 Common + Dedicated 华语 Secondary Sub-Panel + 222 Official NCM Modal) ---
+    function setAlbumLanguages(langs) {
+      state.albumLanguages = normalizeLanguageList(langs, []);
+      $("fLanguage").value = state.albumLanguages.join(",");
+      state.albumLangWarnMsg = "";
       renderAlbumLangPicker();
       renderTracks();
     }
@@ -6124,43 +6257,86 @@
     }
 
     function renderAlbumLangPicker() {
-      const cur = isValidNcmLanguage($("fLanguage").value) ? $("fLanguage").value : "纯音乐";
-      $("fLanguage").value = cur;
+      const curList = normalizeLanguageList(state.albumLanguages, []);
+      state.albumLanguages = curList;
+      $("fLanguage").value = curList.join(",");
+
       const disp = $("albumLangDisplay");
       const mainPane = $("albumLangMainPane");
       const cnPane = $("albumLangChinesePane");
       const cnGrid = $("albumLangChineseGrid");
       if (!disp || !mainPane || !cnPane || !cnGrid) return;
 
-      const isCnSub = NCM_CHINESE_SUB_SET.has(cur);
-      const isMinority = !NCM_LANGUAGES.includes(cur) && !isCnSub;
-      const badge = isCnSub
-        ? `<span class="lang-display-tag">华语二级</span>`
-        : isMinority
-        ? `<span class="lang-display-tag">小语种</span>`
-        : "";
-      disp.innerHTML = `<span class="lang-display-left"><span>${escapeHtml(cur)}</span>${badge}</span><span class="lang-caret">▾</span>`;
+      const hasCnSub = curList.some((x) => NCM_CHINESE_SUB_SET.has(x));
+      const activeEx = curList.find((x) => NCM_EXCLUSIVE_LANGUAGES.has(x));
+
+      if (!curList.length) {
+        disp.innerHTML = `<span class="genre-placeholder">点击选择语种（可多选）...</span><span class="lang-caret">▾</span>`;
+      } else {
+        const chipsHtml = curList
+          .map((lang) => {
+            const isEx = NCM_EXCLUSIVE_LANGUAGES.has(lang);
+            const subTag = NCM_CHINESE_SUB_SET.has(lang) ? " (华语)" : "";
+            return `<span class="lang-chip${isEx ? " exclusive" : ""}">${escapeHtml(lang)}${subTag}<button type="button" data-rm-lang="${escapeHtml(lang)}">✕</button></span>`;
+          })
+          .join("");
+        disp.innerHTML = `<span class="lang-display-tags">${chipsHtml}</span><span class="lang-caret">▾</span>`;
+        disp.querySelectorAll("button[data-rm-lang]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.albumLanguages = state.albumLanguages.filter((x) => x !== btn.dataset.rmLang);
+            state.albumLangWarnMsg = "";
+            renderAlbumLangPicker();
+            renderTracks();
+          });
+        });
+      }
+
+      const handleAlbumLangToggle = (lang) => {
+        const res = toggleLanguageSelection(state.albumLanguages, lang);
+        if (res.blocked) {
+          state.albumLangWarnMsg = res.reason;
+          renderAlbumLangPicker();
+          return;
+        }
+        state.albumLanguages = res.list;
+        state.albumLangWarnMsg = "";
+        renderAlbumLangPicker();
+        renderTracks();
+      };
 
       mainPane.innerHTML = "";
+      const ruleEl = document.createElement("div");
+      ruleEl.className = `lang-rule-hint${state.albumLangWarnMsg ? " warn" : ""}`;
+      if (state.albumLangWarnMsg) {
+        ruleEl.textContent = `⚠️ ${state.albumLangWarnMsg}`;
+      } else if (activeEx) {
+        ruleEl.textContent = `已选「${activeEx}」（仅可单独存在，取消后可多选其他语种）`;
+      } else {
+        ruleEl.textContent = "可多选；「纯音乐/未知/其他」仅可单选";
+      }
+      mainPane.appendChild(ruleEl);
+
       NCM_LANGUAGES.forEach((lang) => {
         const row = document.createElement("div");
         row.className = "lang-row";
+        const isSel = curList.includes(lang);
+        const isLocked = isLanguageLockedByExclusive(curList, lang);
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = `lang-opt-btn${cur === lang ? " selected" : ""}`;
-        btn.textContent = lang;
+        btn.className = `lang-opt-btn${isSel ? " selected" : ""}${isLocked ? " exclusive-locked" : ""}`;
+        btn.textContent = isSel ? `✓ ${lang}` : lang;
+        if (isLocked) btn.title = "纯音乐 / 未知 / 其他只能单独存在，不可与其他语种同时勾选";
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
-          state.albumLangChineseOpen = false;
-          $("albumLangPopover").classList.add("hidden");
-          setAlbumLanguage(lang);
+          handleAlbumLangToggle(lang);
         });
         row.appendChild(btn);
 
         if (lang === "华语") {
           const toggle = document.createElement("button");
           toggle.type = "button";
-          toggle.className = `lang-sub-toggle${state.albumLangChineseOpen || isCnSub ? " open" : ""}`;
+          toggle.className = `lang-sub-toggle${state.albumLangChineseOpen || hasCnSub ? " open" : ""}`;
           toggle.textContent = state.albumLangChineseOpen ? "收起 ▾" : "二级 ▸";
           toggle.title = "展开或收起华语下的 23 个二级语种 / 方言";
           toggle.addEventListener("click", (e) => {
@@ -6186,16 +6362,17 @@
       mainPane.appendChild(moreBtn);
 
       cnPane.classList.toggle("hidden", !state.albumLangChineseOpen);
-      cnGrid.innerHTML = NCM_CHINESE_SUB_LANGUAGES.map(
-        (sub) =>
-          `<button type="button" class="genre-opt ${cur === sub ? "selected" : ""}" data-sub-lang="${escapeHtml(sub)}">${escapeHtml(sub)}</button>`
-      ).join("");
+      cnGrid.innerHTML = NCM_CHINESE_SUB_LANGUAGES.map((sub) => {
+        const isSel = curList.includes(sub);
+        const isLocked = isLanguageLockedByExclusive(curList, sub);
+        return `<button type="button" class="genre-opt${isSel ? " selected" : ""}${isLocked ? " exclusive-locked" : ""}" data-sub-lang="${escapeHtml(sub)}"${
+          isLocked ? ' title="纯音乐 / 未知 / 其他只能单独存在，不可与其他语种同时勾选"' : ""
+        }>${escapeHtml(sub)}</button>`;
+      }).join("");
       cnGrid.querySelectorAll("button[data-sub-lang]").forEach((b) => {
         b.addEventListener("click", (e) => {
           e.stopPropagation();
-          state.albumLangChineseOpen = false;
-          $("albumLangPopover").classList.add("hidden");
-          setAlbumLanguage(b.dataset.subLang);
+          handleAlbumLangToggle(b.dataset.subLang);
         });
       });
     }
@@ -6203,16 +6380,25 @@
     function openLangPickerModal(target, initialTab = "all") {
       state.langPickerTarget = target;
       state.langPickerTab = initialTab;
-      const titleMap = {
-        album: "选择专辑语种（网易云官方 222 项）",
-        settings: "选择默认语种（网易云官方 222 项）",
-      };
-      let title = titleMap[target.type] || "选择单曲语种（网易云官方 222 项）";
-      if (target.type === "track") {
+      state.langPickerWarnMsg = "";
+      const isSingle = target.type === "settings";
+      if (target.type === "album") {
+        state.langPickerTemp = [...state.albumLanguages];
+        $("langPickerModalTitle").textContent = "选择专辑语种（支持多选 · 网易云官方 222 项）";
+      } else if (target.type === "track") {
         const t = state.tracks[target.trackIndex];
-        title = `单曲语种：${(t && t.title) || `第 ${target.trackIndex + 1} 首`}（网易云官方 222 项）`;
+        const cur = t && t.languages && t.languages.length ? t.languages : state.albumLanguages;
+        state.langPickerTemp = [...cur];
+        $("langPickerModalTitle").textContent = `单曲语种：${(t && t.title) || `第 ${target.trackIndex + 1} 首`}（支持多选）`;
+      } else {
+        const cur = $("sDefaultLang").value;
+        state.langPickerTemp = isValidNcmLanguage(cur) ? [cur] : ["纯音乐"];
+        $("langPickerModalTitle").textContent = "选择默认语种（网易云官方 222 项）";
       }
-      $("langPickerModalTitle").textContent = title;
+
+      $("langPickerSelectedBar").classList.toggle("hidden", isSingle);
+      $("langPickerFooter").classList.toggle("hidden", isSingle);
+      $("btnLangPickerInherit").classList.toggle("hidden", target.type !== "track");
       $("langPickerSearch").value = "";
       renderLangPickerGrid();
       $("langPickerModal").classList.remove("hidden");
@@ -6220,6 +6406,8 @@
     }
 
     function renderLangPickerGrid() {
+      const target = state.langPickerTarget;
+      const isSingle = target && target.type === "settings";
       const q = $("langPickerSearch").value.trim();
       const tab = q ? "all" : state.langPickerTab;
       $("langPickerTabs")
@@ -6228,13 +6416,45 @@
           btn.classList.toggle("btn-active", btn.dataset.langTab === tab);
         });
 
-      let currentVal = "";
-      if (state.langPickerTarget) {
-        if (state.langPickerTarget.type === "album") currentVal = $("fLanguage").value;
-        else if (state.langPickerTarget.type === "settings") currentVal = $("sDefaultLang").value;
-        else if (state.langPickerTarget.type === "track") {
-          const t = state.tracks[state.langPickerTarget.trackIndex];
-          currentVal = (t && t.language) || "";
+      const curList = state.langPickerTemp || [];
+      const activeEx = curList.find((x) => NCM_EXCLUSIVE_LANGUAGES.has(x));
+
+      const selBar = $("langPickerSelectedBar");
+      if (!isSingle && selBar) {
+        if (!curList.length) {
+          selBar.innerHTML = `<span style="color:#94a3b8;">尚未选择语种（请从下方点击勾选）</span>`;
+        } else {
+          selBar.innerHTML =
+            `<span style="color:#64748b;font-weight:600;">已选：</span>` +
+            curList
+              .map((lang) => {
+                const isEx = NCM_EXCLUSIVE_LANGUAGES.has(lang);
+                return `<span class="lang-chip${isEx ? " exclusive" : ""}">${escapeHtml(lang)}<button type="button" data-rm-mlang="${escapeHtml(lang)}">✕</button></span>`;
+              })
+              .join("");
+          selBar.querySelectorAll("button[data-rm-mlang]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              state.langPickerTemp = state.langPickerTemp.filter((x) => x !== btn.dataset.rmMlang);
+              state.langPickerWarnMsg = "";
+              renderLangPickerGrid();
+            });
+          });
+        }
+      }
+
+      const ruleEl = $("langPickerRuleHint");
+      if (ruleEl) {
+        ruleEl.classList.toggle("warn", !!state.langPickerWarnMsg);
+        if (isSingle) {
+          ruleEl.textContent = "点击下方任意语种即可设为默认语种。";
+        } else if (state.langPickerWarnMsg) {
+          ruleEl.textContent = `⚠️ ${state.langPickerWarnMsg}`;
+        } else if (activeEx) {
+          ruleEl.textContent = `当前已选「${activeEx}」（只能单独存在，其余语种已置灰；先取消「${activeEx}」后可多选其他语种）。`;
+        } else if (curList.length) {
+          ruleEl.textContent = "可继续多选其他语种；「纯音乐 / 未知 / 其他」已置灰（不可与其他语种同时勾选）。";
+        } else {
+          ruleEl.textContent = "支持多选；「纯音乐 / 未知 / 其他」只能单独存在，不可与其他语种同时勾选。";
         }
       }
 
@@ -6246,28 +6466,34 @@
       }
       grid.innerHTML = items
         .map((lang) => {
-          const sel = lang === currentVal;
-          const hint = NCM_CHINESE_SUB_SET.has(lang) ? ` title="华语二级语种"` : "";
-          return `<button type="button" class="genre-opt ${sel ? "selected" : ""}" data-pick-lang="${escapeHtml(lang)}"${hint}>${escapeHtml(lang)}</button>`;
+          const sel = curList.includes(lang);
+          const locked = !isSingle && isLanguageLockedByExclusive(curList, lang);
+          const hint = locked
+            ? ` title="纯音乐 / 未知 / 其他只能单独存在，不可与其他语种同时勾选"`
+            : NCM_CHINESE_SUB_SET.has(lang)
+            ? ` title="华语二级语种"`
+            : "";
+          return `<button type="button" class="genre-opt${sel ? " selected" : ""}${locked ? " exclusive-locked" : ""}" data-pick-lang="${escapeHtml(lang)}"${hint}>${escapeHtml(lang)}</button>`;
         })
         .join("");
       grid.querySelectorAll("button[data-pick-lang]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const picked = btn.dataset.pickLang;
-          const target = state.langPickerTarget;
-          $("langPickerModal").classList.add("hidden");
           if (!target) return;
-          if (target.type === "album") {
-            setAlbumLanguage(picked);
-          } else if (target.type === "settings") {
+          if (isSingle) {
+            $("langPickerModal").classList.add("hidden");
             populateSettingsDefaultLangSelect(picked);
-          } else if (target.type === "track") {
-            const t = state.tracks[target.trackIndex];
-            if (t) {
-              t.language = picked === $("fLanguage").value ? null : picked;
-              renderTracks();
-            }
+            return;
           }
+          const res = toggleLanguageSelection(state.langPickerTemp, picked);
+          if (res.blocked) {
+            state.langPickerWarnMsg = res.reason;
+            renderLangPickerGrid();
+            return;
+          }
+          state.langPickerTemp = res.list;
+          state.langPickerWarnMsg = "";
+          renderLangPickerGrid();
         });
       });
     }
@@ -6947,7 +7173,7 @@
         body.innerHTML = `<tr><td colspan="10" class="empty-cell">暂无曲目</td></tr>`;
         return;
       }
-      const albumLang = $("fLanguage").value || "纯音乐";
+      const albumLangsText = state.albumLanguages.length ? state.albumLanguages.join("/") : "未设";
       const albumGenresText = state.albumGenres.length ? state.albumGenres.join("/") : "未设";
       const isVA = $("fIsVA").checked;
 
@@ -6990,15 +7216,9 @@
           })
           .join("");
 
-        const customTrackLangOpt =
-          t.language && !NCM_LANGUAGES.includes(t.language) && isValidNcmLanguage(t.language)
-            ? [`<option value="${escapeHtml(t.language)}" selected>${escapeHtml(t.language)}${NCM_CHINESE_SUB_SET.has(t.language) ? "（华语二级）" : ""}</option>`]
-            : [];
-        const langOpts = [`<option value="" ${!t.language ? "selected" : ""}>继承(${escapeHtml(albumLang)})</option>`]
-          .concat(NCM_LANGUAGES.map((l) => `<option value="${escapeHtml(l)}" ${t.language === l ? "selected" : ""}>${escapeHtml(l)}</option>`))
-          .concat(customTrackLangOpt)
-          .concat([`<option value="__MORE_LANG__">🌐 更多语种 / 华语二级…</option>`])
-          .join("");
+        const trLangs = t.languages && t.languages.length ? t.languages : t.language ? normalizeLanguageList(t.language, []) : null;
+        const trLangLabel = trLangs && trLangs.length ? trLangs.join("/") : `继承(${albumLangsText})`;
+        const trLangCustom = !!(trLangs && trLangs.length);
 
         const trGenreLabel = t.genres && t.genres.length ? t.genres.join("/") : `继承(${albumGenresText})`;
         const trGenreCustom = !!(t.genres && t.genres.length);
@@ -7028,7 +7248,7 @@
               ${pills ? `<div class="track-artist-pills">${pills}</div>` : ""}
             </div>
           </td>
-          <td><select data-k="language" style="font-size:12px;padding:5px;min-width:112px;">${langOpts}</select></td>
+          <td><button type="button" class="btn ${trLangCustom ? "btn-ghost" : "btn-secondary"} btn-xs track-genre-btn" data-act="edit-tr-lang">${escapeHtml(trLangLabel)}</button></td>
           <td><button type="button" class="btn ${trGenreCustom ? "btn-ghost" : "btn-secondary"} btn-xs track-genre-btn" data-act="edit-tr-genre">${escapeHtml(trGenreLabel)}</button></td>
           <td>${state.localFiles.length ? `<select data-k="file_id" style="font-size:12px;padding:5px;">${fileOpts}</select>` : `<span style="font-size:12px;color:#94a3b8">未导入本地音频</span>`}</td>
           <td>${confHtml}</td>
@@ -7052,13 +7272,8 @@
         tr.querySelector("[data-act='toggle-inherit']").addEventListener("change", (e) => {
           t.inherit_album_artists = e.target.checked;
         });
-        tr.querySelector("select[data-k='language']").addEventListener("change", (e) => {
-          if (e.target.value === "__MORE_LANG__") {
-            e.target.value = t.language || "";
-            openLangPickerModal({ type: "track", trackIndex: idx }, "all");
-            return;
-          }
-          t.language = e.target.value || null;
+        tr.querySelector("[data-act='edit-tr-lang']").addEventListener("click", () => {
+          openLangPickerModal({ type: "track", trackIndex: idx }, "common");
         });
         const fSel = tr.querySelector("select[data-k='file_id']");
         if (fSel) {
@@ -7445,7 +7660,8 @@
     function startAutofill() {
       const title = $("fTitle").value.replace(/[\r\n]+/g, " ").trim();
       if (!title) { alert("请先填写专辑名"); return; }
-      const albumLang = $("fLanguage").value || "纯音乐";
+      const albumLangs = normalizeLanguageList(state.albumLanguages, []);
+      if (!albumLangs.length) { alert("请至少选择一个专辑语种"); return; }
       const albumGenres = (state.albumGenres.length ? [...state.albumGenres] : ["电子"]).slice(0, MAX_NCM_GENRES);
       const isVA = $("fIsVA").checked;
       const payload = {
@@ -7456,21 +7672,29 @@
         artists: state.albumArtists,
         company: $("fCompany").value.trim(),
         release_date: $("fDate").value.trim(),
-        language: albumLang,
+        language: albumLangs[0],
+        languages: albumLangs,
         genres: albumGenres,
         description: $("fDesc").value.trim(),
         coverFile: state.processedCover ? state.processedCover.file : null,
         tracks: state.tracks.map((t) => {
           const mergedArt = mergeTrackArtists(t, isVA);
-          const trLang = t.language || albumLang;
+          const customLangList =
+            t.languages && t.languages.length
+              ? normalizeLanguageList(t.languages, [])
+              : t.language
+              ? normalizeLanguageList(t.language, [])
+              : null;
+          const trLangs = customLangList && customLangList.length ? customLangList : [...albumLangs];
           const trGenres = (t.genres && t.genres.length ? [...t.genres] : [...albumGenres]).slice(0, MAX_NCM_GENRES);
           return {
             ...t,
             artists: mergedArt,
-            language: trLang,
+            language: trLangs[0],
+            languages: trLangs,
             genres: trGenres,
             _custom_artists: isVA ? mergedArt.length > 0 : !artistListsEqual(mergedArt, state.albumArtists),
-            _custom_language: !!(t.language && t.language !== albumLang),
+            _custom_language: !!(customLangList && customLangList.length && !stringListsEqual(customLangList, albumLangs)),
             _custom_genres: !!(t.genres && t.genres.length && !stringListsEqual(t.genres, albumGenres)),
           };
         }),
@@ -7668,7 +7892,8 @@
     populateSettingsDefaultLangSelect(isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐");
     populateSelect($("sDefaultGenre"), NCM_GENRES);
 
-    $("fLanguage").value = isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐";
+    state.albumLanguages = [isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐"];
+    $("fLanguage").value = state.albumLanguages.join(",");
     state.albumGenres = NCM_GENRES.includes(state.settings.default_genre) ? [state.settings.default_genre] : ["电子"];
     $("trackTitleFormatSelect").value = state.settings.default_title_format || "title_all";
     updateSourcesLabel();
@@ -7738,7 +7963,8 @@
       const pop = $("albumLangPopover");
       const opening = pop.classList.contains("hidden");
       if (opening) {
-        state.albumLangChineseOpen = NCM_CHINESE_SUB_SET.has($("fLanguage").value);
+        state.albumLangWarnMsg = "";
+        state.albumLangChineseOpen = state.albumLanguages.some((l) => NCM_CHINESE_SUB_SET.has(l));
         renderAlbumLangPicker();
       }
       pop.classList.toggle("hidden");
@@ -7755,6 +7981,43 @@
         if ($("langPickerSearch").value.trim()) $("langPickerSearch").value = "";
         renderLangPickerGrid();
       });
+    });
+    $("btnLangPickerInherit").addEventListener("click", () => {
+      const target = state.langPickerTarget;
+      if (target && target.type === "track") {
+        const t = state.tracks[target.trackIndex];
+        if (t) {
+          t.languages = null;
+          t.language = null;
+        }
+        renderTracks();
+      }
+      $("langPickerModal").classList.add("hidden");
+    });
+    $("btnLangPickerCancel").addEventListener("click", () => $("langPickerModal").classList.add("hidden"));
+    $("btnLangPickerConfirm").addEventListener("click", () => {
+      const target = state.langPickerTarget;
+      const picked = normalizeLanguageList(state.langPickerTemp, []);
+      if (!target) {
+        $("langPickerModal").classList.add("hidden");
+        return;
+      }
+      if (target.type === "album") {
+        if (!picked.length) {
+          state.langPickerWarnMsg = "请至少选择一个专辑语种";
+          renderLangPickerGrid();
+          return;
+        }
+        setAlbumLanguages(picked);
+      } else if (target.type === "track") {
+        const t = state.tracks[target.trackIndex];
+        if (t) {
+          t.language = null;
+          t.languages = !picked.length || stringListsEqual(picked, state.albumLanguages) ? null : picked;
+        }
+        renderTracks();
+      }
+      $("langPickerModal").classList.add("hidden");
     });
     $("sDefaultLang").addEventListener("change", (e) => {
       if (e.target.value === "__MORE_LANG__") {
@@ -7945,7 +8208,8 @@
       });
       state.albumGenres = [state.settings.default_genre];
       renderAlbumGenrePicker();
-      $("fLanguage").value = state.settings.default_language;
+      state.albumLanguages = [state.settings.default_language];
+      $("fLanguage").value = state.albumLanguages.join(",");
       renderAlbumLangPicker();
       $("trackTitleFormatSelect").value = state.settings.default_title_format;
       updateSourcesLabel();
