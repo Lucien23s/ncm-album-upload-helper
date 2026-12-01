@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.8
+// @version      2.0.9
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -152,6 +152,7 @@
     default_genre: "电子",
     default_language: "纯音乐",
     default_title_format: "title_all", // title_all / title_rym / lower / upper
+    custom_uppercase_words: "",
   };
 
   function storeGet(key, fallback) {
@@ -3176,7 +3177,7 @@
   }
 
   // =========================================================================
-  // 8. Standard Track Title Formatter (4 Modes: Discogs / RYM / Lower / Upper)
+  // 8. Standard Track Title Formatter (4 Modes: Discogs+Acronyms / RYM / Lower / Upper)
   // =========================================================================
   const RYM_MINOR_WORDS = new Set([
     "a", "an", "the",
@@ -3185,24 +3186,167 @@
     "vs", "vs.", "v.", "versus", "etc", "etc.", "o'", "'n'", "n'", "'n",
   ]);
   const RYM_ALWAYS_LOWER_EVEN_AT_END = new Set(["etc", "etc."]);
-  const RYM_KNOWN_ACRONYMS = new Set([
-    "DJ", "EP", "LP", "UK", "USA", "NYC", "VIP", "BPM", "OST",
-    "IDM", "EDM", "DIY", "AKA", "TV", "FM", "CD", "VHS", "VR",
-    "WAV", "FLAC", "MP3", "MIDI", "BBQ", "UFO", "FBI", "CIA", "NASA",
+  const CONSONANT_NON_ACRONYMS = new Set([
+    "shh", "hmm", "tsk", "brr", "nth", "psst", "pfft",
+    "vs", "ft", "pt", "mr", "ms", "mrs", "dr", "jr", "sr", "st", "nd", "rd", "th",
+  ]);
+  const KNOWN_UPPERCASE_ACRONYMS = new Set([
+    // Music / audio / electronic (collision-free)
+    "DJ", "MC", "EP", "LP", "CD", "DVD", "VHS", "OST", "VIP", "BPM",
+    "IDM", "EDM", "EBM", "DNB", "UKG", "MIDI", "WAV", "FLAC", "MP3", "AAC",
+    "EQ", "FX", "SFX", "FM", "TV", "DIY", "AKA", "R&B", "B2B",
+    // Geo / general acronyms (collision-free; ambiguous words like AM/US/LA/AI/RIP stay preserved in mixed-case via Layer 4)
+    "UK", "USA", "NYC", "SF", "LDN", "FFM", "JP", "CN",
+    "VR", "HD", "HQ", "3D", "4K", "UFO", "FBI", "CIA", "NASA",
+    "CPU", "GPU", "SOS", "POV", "RPG", "SCP", "BBQ",
+  ]);
+  const COMMON_NON_ACRONYM_WORDS = new Set([
+    "in", "on", "of", "to", "at", "by", "or", "an", "as", "is", "it", "be", "do", "go", "no", "so", "up", "we", "me", "my", "he", "if", "pt", "op",
+    "the", "and", "for", "but", "nor", "yet", "you", "are", "not", "all", "one", "two", "out", "now", "new", "old", "day", "way", "man", "red", "big",
+    "mix", "dub", "end", "god", "war", "sun", "run", "fly", "sky", "cry", "dry", "try", "why", "hot", "top", "low", "raw", "wet", "bad", "mad", "sad",
+    "fun", "pop", "rap", "hip", "hop", "hit", "cut", "set", "get", "let", "put", "say", "see", "vol", "sub", "pre", "non", "off", "own", "our", "her",
+    "his", "she", "who", "how", "can", "may", "did", "had", "has", "was", "too", "yes", "far", "few", "boy", "car", "cat", "dog", "eye", "sea", "air",
+    "live", "edit", "part", "side", "disc", "full", "dark", "deep", "hard", "acid", "bass", "beat", "club", "love", "life", "time", "mind", "soul",
+    "blue", "gold", "fire", "rain", "star", "moon", "slow", "fast", "loud", "soft", "high", "long", "last", "next", "free", "pure", "real", "true",
+    "zero", "dead", "cold", "warm", "wild", "lost", "back", "down", "over", "into", "from", "with", "this", "that", "your", "they", "them", "what",
+    "when", "will", "just", "more", "than", "then", "some", "very", "here", "only", "ever", "even", "much", "such", "also", "like", "make", "made",
+    "take", "come", "came", "know", "knew", "feel", "felt", "good", "best", "home", "city", "night", "song", "tune", "tape", "demo", "solo", "trio",
+    "band", "rock", "jazz", "folk", "punk", "funk", "tech", "acid", "rave", "loop", "echo", "wave", "flow", "glow", "fade", "drop", "ride", "move",
   ]);
   const ROMAN_NUMERAL_RE = /^(?:I{2,3}|IV|VI{1,3}|IX|XI{1,3}|XII|XIV|XV|XVI|XVII|XVIII|XIX|XX)$/i;
   const DOTTED_ACRONYM_RE = /^(?:[A-Za-z]\.){2,}[A-Za-z]?$/;
   const FILE_EXT_RE = /^(.+)\.(wav|flac|mp3|aiff|ogg|m4a|zip|exe|txt|jpg|png|gif|mov|mp4|pdf)$/i;
+  const ORDINAL_RE = /^\d+(?:st|nd|rd|th)$/i;
+  const UNIT_MEASURE_RE = /^\d+(?:ms|s|sec|min|hr|hrs|hz|khz|mhz|ghz|kb|mb|gb|tb|db|bpm|fps|px|mm|cm|m|km|in|ft|lb|oz|kg|g|ml|l|w|v|a|x)$/i;
+
+  function parseCustomUppercaseSet(raw) {
+    const set = new Set();
+    if (raw instanceof Set) {
+      raw.forEach((v) => {
+        const s = String(v || "").trim().toUpperCase();
+        if (s) set.add(s);
+      });
+      return set;
+    }
+    const items = Array.isArray(raw) ? raw : String(raw || "").split(/[\s,，;；、]+/);
+    for (const it of items) {
+      const s = String(it || "").trim().toUpperCase();
+      if (s) set.add(s);
+    }
+    return set;
+  }
 
   function capFirstLetter(word) {
     return word.toLowerCase().replace(/[a-zA-Z\u00C0-\u024F]/, (ch) => ch.toUpperCase());
   }
 
-  function formatWordTitleAll(word) {
-    return word ? word.split("-").map((p) => capFirstLetter(p)).join("-") : word;
+  function shouldKeepWordUppercase(core, origCore, opts) {
+    const { sourceIsUniformCase, customSet, pairedWithDigits } = opts || {};
+    const lower = core.toLowerCase();
+    const upper = core.toUpperCase();
+
+    // Layer 5: User custom uppercase wordlist (unconditional)
+    if (customSet && customSet.has(upper)) return true;
+
+    // Layer 2: Dotted acronyms, Roman numerals, single-letter & pairs (R&B, R&S), built-in music/general dictionary
+    if (DOTTED_ACRONYM_RE.test(core)) return true;
+    if (ROMAN_NUMERAL_RE.test(core)) return true;
+    if (/^[a-z]&[a-z]$/i.test(core)) return true;
+    if (KNOWN_UPPERCASE_ACRONYMS.has(upper)) return true;
+
+    // Layer 1: Consonant-only acronyms (2-5 chars, no A/E/I/O/U/Y -> hits DJ, FFM, SCP, KMS, BPM, VHS, DNB, SFX, etc.)
+    if (/^[bcdfghjklmnpqrstvwxz]{2,5}$/i.test(core) && !CONSONANT_NON_ACRONYMS.has(lower)) return true;
+
+    // Layer 3: Alphanumeric synth / hardware / version codes (DX7, TB-303, TR-808, MPC2000, SP-404, MK2, B2B, 3D, 4K)
+    if (ORDINAL_RE.test(core) || UNIT_MEASURE_RE.test(core)) return false;
+    if (/^[a-z0-9]+$/i.test(core) && /[a-z]/i.test(core) && /\d/.test(core)) {
+      const letterCount = (core.match(/[a-z]/gi) || []).length;
+      if (letterCount >= 1 && letterCount <= 3) return true;
+    }
+    if (pairedWithDigits && /^[a-z]{2,3}$/i.test(core) && !COMMON_NON_ACRONYM_WORDS.has(lower)) {
+      return true;
+    }
+
+    // Layer 4: Mixed-case source intentional 2-4 letter ALL-CAPS (excluding common English words)
+    if (
+      !sourceIsUniformCase &&
+      /^[A-Z]{2,4}$/.test(origCore || core) &&
+      !COMMON_NON_ACRONYM_WORDS.has(lower) &&
+      !RYM_MINOR_WORDS.has(lower)
+    ) {
+      return true;
+    }
+    return false;
   }
 
-  function formatRymSegment(seg, sourceIsUniformCase) {
+  function formatSingleTitlePart(part, opts) {
+    if (!part) return part;
+    const { isRym, forceCap, sourceIsUniformCase, customSet, pairedWithDigits } = opts;
+    const m = part.match(/^([^a-zA-Z0-9\u00C0-\u024F']*)(.*?)([^a-zA-Z0-9\u00C0-\u024F'.]*)$/);
+    if (!m) return part;
+    const [, lead, core, trail] = m;
+    if (!core) return part;
+    const lower = core.toLowerCase();
+    const upper = core.toUpperCase();
+
+    // Preserve file extensions (e.g. track01.wav -> Track01.wav)
+    const extM = core.match(FILE_EXT_RE);
+    if (extM) {
+      const stem = !isRym || forceCap ? capFirstLetter(extM[1]) : extM[1].toLowerCase();
+      return lead + stem + "." + extM[2].toLowerCase() + trail;
+    }
+
+    // Ordinals & measurement units stay lowercase (1st, 2nd, 3rd, 12in, 100ms)
+    if (ORDINAL_RE.test(core) || UNIT_MEASURE_RE.test(core)) {
+      return lead + lower + trail;
+    }
+
+    // RYM always-lowercase words (etc.) and minor words (vs., etc.) check before dotted acronyms
+    if (isRym && RYM_ALWAYS_LOWER_EVEN_AT_END.has(lower)) return lead + lower + trail;
+    if (isRym && !forceCap && RYM_MINOR_WORDS.has(lower) && !(customSet && customSet.has(upper))) {
+      return lead + lower + trail;
+    }
+
+    // Preserve intentional CamelCase (iPhone, dBridge, McCartney) when source isn't uniform case
+    if (!sourceIsUniformCase && /[a-z][A-Z]/.test(core) && !(customSet && customSet.has(upper))) {
+      return lead + core + trail;
+    }
+
+    // 5-layer uppercase preservation check
+    if (shouldKeepWordUppercase(core, core, { sourceIsUniformCase, customSet, pairedWithDigits })) {
+      return lead + upper + trail;
+    }
+
+    if (core.startsWith("'") && core.length > 1) return lead + "'" + capFirstLetter(core.slice(1)) + trail;
+    return lead + capFirstLetter(core) + trail;
+  }
+
+  function formatWordToken(tok, opts) {
+    if (!tok || !/[a-zA-Z0-9\u00C0-\u024F]/.test(tok)) return tok;
+    if (tok.includes("-")) {
+      const parts = tok.split("-");
+      return parts
+        .map((p, pi) => {
+          const nextIsDigits = pi + 1 < parts.length && /^\d+[a-z]?$/i.test(parts[pi + 1].replace(/[^a-zA-Z0-9]/g, ""));
+          const forcePartCap = opts.isRym
+            ? (opts.isFirst && pi === 0) || (opts.isLast && pi === parts.length - 1)
+            : true;
+          return formatSingleTitlePart(p, {
+            ...opts,
+            forceCap: forcePartCap,
+            pairedWithDigits: nextIsDigits,
+          });
+        })
+        .join("-");
+    }
+    return formatSingleTitlePart(tok, {
+      ...opts,
+      forceCap: opts.isRym ? opts.isFirst || opts.isLast : true,
+      pairedWithDigits: false,
+    });
+  }
+
+  function formatRymSegment(seg, sourceIsUniformCase, customSet) {
     const rawTokens = seg.split(/(\s+)/);
     const wordIndices = [];
     rawTokens.forEach((tok, i) => {
@@ -3212,65 +3356,41 @@
     const firstIdx = wordIndices[0];
     const lastIdx = wordIndices[wordIndices.length - 1];
 
-    const transformSingle = (part, forceCap, origPart) => {
-      if (!part) return part;
-      const m = part.match(/^([^a-zA-Z0-9\u00C0-\u024F']*)(.*?)([^a-zA-Z0-9\u00C0-\u024F'.]*)$/);
-      if (!m) return part;
-      const [, lead, core, trail] = m;
-      if (!core) return part;
-      const lower = core.toLowerCase();
-      const upper = core.toUpperCase();
-
-      const extM = core.match(FILE_EXT_RE);
-      if (extM) {
-        return lead + (forceCap ? capFirstLetter(extM[1]) : extM[1].toLowerCase()) + "." + extM[2].toLowerCase() + trail;
-      }
-      if (RYM_ALWAYS_LOWER_EVEN_AT_END.has(lower)) return lead + lower + trail;
-      if (DOTTED_ACRONYM_RE.test(core)) return lead + upper + trail;
-      if (ROMAN_NUMERAL_RE.test(core)) return lead + upper + trail;
-      if (!sourceIsUniformCase && /[a-z][A-Z]/.test(origPart || core)) return lead + (origPart || core) + trail;
-      if (RYM_KNOWN_ACRONYMS.has(upper)) return lead + upper + trail;
-      if (!sourceIsUniformCase && /^[A-Z]{2,4}$/.test(origPart || core) && !RYM_MINOR_WORDS.has(lower)) {
-        return lead + upper + trail;
-      }
-      if (!forceCap && RYM_MINOR_WORDS.has(lower)) return lead + lower + trail;
-      if (core.startsWith("'") && core.length > 1) return lead + "'" + capFirstLetter(core.slice(1)) + trail;
-      return lead + capFirstLetter(core) + trail;
-    };
-
     for (const idx of wordIndices) {
-      const tok = rawTokens[idx];
-      const isFirst = idx === firstIdx;
-      const isLast = idx === lastIdx;
-      if (tok.includes("-")) {
-        const parts = tok.split("-");
-        rawTokens[idx] = parts
-          .map((p, pi) => transformSingle(p, (isFirst && pi === 0) || (isLast && pi === parts.length - 1), p))
-          .join("-");
-      } else {
-        rawTokens[idx] = transformSingle(tok, isFirst || isLast, tok);
-      }
+      rawTokens[idx] = formatWordToken(rawTokens[idx], {
+        isRym: true,
+        isFirst: idx === firstIdx,
+        isLast: idx === lastIdx,
+        sourceIsUniformCase,
+        customSet,
+      });
     }
     return rawTokens.join("");
   }
 
-  function formatTrackTitle(rawTitle, mode) {
+  function formatTrackTitle(rawTitle, mode, customUppercaseRaw = "") {
     const text = String(rawTitle || "");
     if (!text.trim()) return text;
     if (mode === "lower") return text.toLowerCase();
     if (mode === "upper") return text.toUpperCase();
+    const letters = text.replace(/[^a-zA-Z]/g, "");
+    const uniform = !letters || letters === letters.toUpperCase() || letters === letters.toLowerCase();
+    const customSet = parseCustomUppercaseSet(customUppercaseRaw);
+
     if (mode === "title_all") {
       return text
         .split(/(\s+|[:?!()[\]"—–/])/)
-        .map((p) => (/[a-zA-Z\u00C0-\u024F]/.test(p) ? formatWordTitleAll(p) : p))
+        .map((p) =>
+          /[a-zA-Z0-9\u00C0-\u024F]/.test(p)
+            ? formatWordToken(p, { isRym: false, isFirst: true, isLast: true, sourceIsUniformCase: uniform, customSet })
+            : p
+        )
         .join("");
     }
     if (mode === "title_rym") {
-      const letters = text.replace(/[^a-zA-Z]/g, "");
-      const uniform = !letters || letters === letters.toUpperCase() || letters === letters.toLowerCase();
       return text
         .split(/([:?!()[\]"—–/]|\s+-\s+)/)
-        .map((p, i) => (i % 2 === 1 ? p : formatRymSegment(p, uniform)))
+        .map((p, i) => (i % 2 === 1 ? p : formatRymSegment(p, uniform, customSet)))
         .join("");
     }
     return text;
@@ -4269,7 +4389,7 @@
     .title-fmt-wrap { position: relative; display: inline-flex; align-items: center; gap: 4px; }
     .title-fmt-menu {
       position: absolute; top: calc(100% + 4px); right: 0; z-index: 45;
-      min-width: 280px; background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
+      min-width: 355px; background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
       box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16); padding: 6px;
       display: flex; flex-direction: column; gap: 4px;
     }
@@ -4368,7 +4488,7 @@
       background: #f8fafc; border: 1px solid #e5e8f0; border-radius: 8px; flex-wrap: wrap;
     }
     .title-format-label { font-size: 12px; font-weight: 600; color: #475467; white-space: nowrap; }
-    .title-format-bar select { width: auto; min-width: 285px; max-width: 100%; padding: 5px 10px; font-size: 13px; }
+    .title-format-bar select { width: auto; min-width: 365px; max-width: 100%; padding: 5px 10px; font-size: 13px; }
 
     .track-artist-cell { display: flex; flex-direction: column; gap: 6px; }
     .track-artist-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -4554,8 +4674,8 @@
                     <div id="albumTitleFmtWrap" class="title-fmt-wrap">
                       <button id="btnAlbumTitleFmtMenu" type="button" class="btn btn-ghost btn-xs">✨ 格式规范化 ▾</button>
                       <div id="albumTitleFmtMenu" class="title-fmt-menu hidden">
-                        <button type="button" class="title-fmt-opt" data-mode="title_all">① 所有单词首字母大写，其他小写（Discogs 规范）</button>
-                        <button type="button" class="title-fmt-opt" data-mode="title_rym">② 部分单词首字母大写，其他小写（RYM 规范）</button>
+                        <button type="button" class="title-fmt-opt" data-mode="title_all">① 所有单词首字母大写+保留部分全大写规则（Discogs规范）</button>
+                        <button type="button" class="title-fmt-opt" data-mode="title_rym">② 部分单词首字母大写（RYM规范）</button>
                         <button type="button" class="title-fmt-opt" data-mode="lower">③ 全部小写</button>
                         <button type="button" class="title-fmt-opt" data-mode="upper">④ 全部大写</button>
                         <button id="btnRestoreOrigAlbumTitle" type="button" class="title-fmt-opt restore hidden">↩ 恢复原始专辑名</button>
@@ -4654,8 +4774,8 @@
               <div class="title-format-bar">
                 <span class="title-format-label">✨ 格式规范化：</span>
                 <select id="trackTitleFormatSelect">
-                  <option value="title_all">① 所有单词首字母大写，其他小写（Discogs 规范）</option>
-                  <option value="title_rym">② 部分单词首字母大写，其他小写（RYM 规范）</option>
+                  <option value="title_all">① 所有单词首字母大写+保留部分全大写规则（Discogs规范）</option>
+                  <option value="title_rym">② 部分单词首字母大写（RYM规范）</option>
                   <option value="lower">③ 全部小写</option>
                   <option value="upper">④ 全部大写</option>
                 </select>
@@ -4817,13 +4937,17 @@
             <div class="field"><label>默认曲风</label><select id="sDefaultGenre"></select></div>
             <div class="field"><label>默认语种</label><select id="sDefaultLang"></select></div>
             <div class="field">
-              <label>默认标准曲目名格式</label>
+              <label>默认格式规范化规则</label>
               <select id="sDefaultTitleFormat">
-                <option value="title_all">① 所有单词首字母大写，其他小写（Discogs 规范）</option>
-                <option value="title_rym">② 部分单词首字母大写，其他小写（RYM 规范）</option>
+                <option value="title_all">① 所有单词首字母大写+保留部分全大写规则（Discogs规范）</option>
+                <option value="title_rym">② 部分单词首字母大写（RYM规范）</option>
                 <option value="lower">③ 全部小写</option>
                 <option value="upper">④ 全部大写</option>
               </select>
+            </div>
+            <div class="field">
+              <label>格式规范化 · 自定义全大写词表（可选，逗号/空格分隔）</label>
+              <input id="sCustomUpperWords" type="text" placeholder="如：UR, KMS, EPM, R&S, ACID" />
             </div>
             <div class="field"><label>Spotify Client ID（可选，填后支持关键词搜索；不填也可直链解析）</label><input id="sSpotifyId" type="text" placeholder="可选" /></div>
             <div class="field"><label>Spotify Client Secret（可选）</label><input id="sSpotifySecret" type="password" placeholder="可选" /></div>
@@ -6081,6 +6205,7 @@
       $("sDefaultGenre").value = NCM_GENRES.includes(s.default_genre) ? s.default_genre : "电子";
       $("sDefaultLang").value = NCM_LANGUAGES.includes(s.default_language) ? s.default_language : "纯音乐";
       $("sDefaultTitleFormat").value = s.default_title_format || "title_all";
+      $("sCustomUpperWords").value = s.custom_uppercase_words || "";
       $("sSpotifyId").value = s.spotify_client_id || "";
       $("sSpotifySecret").value = s.spotify_client_secret || "";
       state.settingsPriorityDraft = [...normalizeSourcePriority(s.source_priority)];
@@ -6123,7 +6248,7 @@
       const cur = $("fTitle").value.replace(/[\r\n]+/g, " ").trim();
       if (!cur) return;
       if (state.origAlbumTitle === null) state.origAlbumTitle = cur;
-      $("fTitle").value = formatTrackTitle(state.origAlbumTitle, mode);
+      $("fTitle").value = formatTrackTitle(state.origAlbumTitle, mode, state.settings.custom_uppercase_words);
       autoResize($("fTitle"));
       $("btnRestoreOrigAlbumTitle").classList.remove("hidden");
     }
@@ -6214,7 +6339,7 @@
       const mode = $("trackTitleFormatSelect").value || "title_all";
       state.tracks.forEach((t) => {
         if (typeof t._orig_title !== "string") t._orig_title = t.title || "";
-        t.title = formatTrackTitle(t._orig_title, mode);
+        t.title = formatTrackTitle(t._orig_title, mode, state.settings.custom_uppercase_words);
       });
       $("btnRestoreOrigTitles").classList.remove("hidden");
       renderTracks();
@@ -6263,6 +6388,7 @@
         default_genre: $("sDefaultGenre").value || "电子",
         default_language: $("sDefaultLang").value || "纯音乐",
         default_title_format: $("sDefaultTitleFormat").value || "title_all",
+        custom_uppercase_words: $("sCustomUpperWords").value.trim(),
       });
       state.albumGenres = [state.settings.default_genre];
       renderAlbumGenrePicker();
