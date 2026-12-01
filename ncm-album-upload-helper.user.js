@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.7
+// @version      2.0.8
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -2492,6 +2492,32 @@
   const LOSSLESS_EXTS = new Set([".flac", ".wav"]);
   const LOSSY_EXTS = new Set([".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma"]);
   const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp"]);
+  const MAX_AUDIO_SIZE_BYTES = 500 * 1024 * 1024; // 网易云单首音频硬性上限 500MB
+
+  function fmtFileSizeMB(bytes) {
+    return `${(Number(bytes || 0) / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function isAudioOversized(fileOrSize) {
+    const sz = typeof fileOrSize === "number" ? fileOrSize : Number((fileOrSize && fileOrSize.size) || 0);
+    return sz > MAX_AUDIO_SIZE_BYTES;
+  }
+
+  function collectOversizedTracks(tracks) {
+    const list = [];
+    (tracks || []).forEach((t, idx) => {
+      const sz = (t._file && typeof t._file.size === "number" ? t._file.size : t.file_size) || 0;
+      if ((t._file || t.file_id) && sz > MAX_AUDIO_SIZE_BYTES) {
+        list.push({
+          scope: `Disc ${t.disc || 1} #${t.track_number || idx + 1}《${t.title || "未命名"}》`,
+          file_name: t.file_name || (t._file && t._file.name) || "未知音频",
+          size_bytes: sz,
+          size_text: fmtFileSizeMB(sz),
+        });
+      }
+    });
+    return list;
+  }
 
   function getExt(filename) {
     const idx = filename.lastIndexOf(".");
@@ -2764,6 +2790,13 @@
       issues.push(`非无损音频（${af.ext}）`);
     }
 
+    const afOversized = af.is_oversized || isAudioOversized(af.file_size || (af.file && af.file.size) || 0);
+    if (afOversized) {
+      const sz = af.file_size || (af.file && af.file.size) || 0;
+      score = Math.min(score, 0.5);
+      issues.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(sz)}），请先剪切音频`);
+    }
+
     let finalScore = Math.round(Math.max(0, Math.min(1, score)) * 1000) / 1000;
     if (!issues.length && finalScore >= 0.95) finalScore = 1.0;
     return [finalScore, issues];
@@ -2777,6 +2810,8 @@
       file_id: null,
       file_path: null,
       file_name: null,
+      file_size: 0,
+      is_oversized: false,
       file_duration_sec: null,
       _file: null,
       is_lossless: null,
@@ -2802,6 +2837,8 @@
       matchedTracks[p.ti].file_id = af.id;
       matchedTracks[p.ti].file_path = af.file_path;
       matchedTracks[p.ti].file_name = af.file_name;
+      matchedTracks[p.ti].file_size = af.file_size || (af.file && af.file.size) || 0;
+      matchedTracks[p.ti].is_oversized = !!af.is_oversized || isAudioOversized(matchedTracks[p.ti].file_size);
       matchedTracks[p.ti].file_duration_sec = af.duration_sec;
       matchedTracks[p.ti]._file = af.file;
       matchedTracks[p.ti].is_lossless = af.is_lossless;
@@ -2852,11 +2889,14 @@
           durSec = await probeAudioElementDuration(file);
         }
 
+        const fileSize = file.size || 0;
         audioFiles.push({
           id: `af_${audioFiles.length}_${Date.now()}`,
           file,
           file_path: relPath,
           file_name: file.name,
+          file_size: fileSize,
+          is_oversized: isAudioOversized(fileSize),
           ext,
           disc,
           track_number: trkNum,
@@ -2890,6 +2930,13 @@
     if (cueFiles.length && lossless.length <= cueFiles.length) {
       warnings.push("检测到 .cue 文件且无损文件数量很少，疑似整轨音频（未分轨），请先分轨后再上传！");
     }
+    const oversizedFiles = audioFiles.filter((f) => f.is_oversized);
+    if (oversizedFiles.length) {
+      const desc = oversizedFiles.map((f) => `${f.file_name}（${fmtFileSizeMB(f.file_size)}）`).join("、");
+      warnings.push(
+        `检测到 ${oversizedFiles.length} 个单音频超过网易云 500MB 上限：${desc}。请先剪切或压缩音频后重新导入（若未处理将禁止自动填表）！`
+      );
+    }
 
     const pool = lossless.length ? lossless : audioFiles;
 
@@ -2903,6 +2950,9 @@
           .replace(/_/g, " ")
           .trim();
         const title = f.tag_title || fallbackTitle || getStem(f.file_name);
+        const synIssues = [];
+        if (!f.is_lossless) synIssues.push(`非无损音频（${f.ext}）`);
+        if (f.is_oversized) synIssues.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(f.file_size)}），请先剪切音频`);
         return {
           disc: f.disc,
           track_number: tNum,
@@ -2916,11 +2966,13 @@
           file_id: f.id,
           file_path: f.file_path,
           file_name: f.file_name,
+          file_size: f.file_size || 0,
+          is_oversized: !!f.is_oversized,
           file_duration_sec: f.duration_sec,
           _file: f.file,
           is_lossless: f.is_lossless,
-          match_confidence: f.is_lossless ? 1.0 : 0.6,
-          match_issues: f.is_lossless ? [] : [`非无损音频（${f.ext}）`],
+          match_confidence: f.is_oversized ? 0.5 : f.is_lossless ? 1.0 : 0.6,
+          match_issues: synIssues,
         };
       });
       return { files: audioFiles, matched_tracks: synthesized, local_covers: localCovers, warnings };
@@ -2931,6 +2983,8 @@
       file_id: null,
       file_path: null,
       file_name: null,
+      file_size: 0,
+      is_oversized: false,
       file_duration_sec: null,
       _file: null,
       is_lossless: null,
@@ -2955,6 +3009,8 @@
       matchedTracks[p.ti].file_id = af.id;
       matchedTracks[p.ti].file_path = af.file_path;
       matchedTracks[p.ti].file_name = af.file_name;
+      matchedTracks[p.ti].file_size = af.file_size || 0;
+      matchedTracks[p.ti].is_oversized = !!af.is_oversized;
       matchedTracks[p.ti].file_duration_sec = af.duration_sec;
       matchedTracks[p.ti]._file = af.file;
       matchedTracks[p.ti].is_lossless = af.is_lossless;
@@ -4249,6 +4305,7 @@
     .plat-pill.unconfigured:hover { background: #e2e8f0; color: #334155; }
     .plat-pill.loading { background: #eff6ff; border-color: #93c5fd; color: #1d4ed8; }
     .warn-box { margin-top: 10px; padding: 10px 12px; background: #fff8e6; border: 1px solid #f5c242; border-radius: 8px; font-size: 13px; color: #854d0e; }
+    .danger-box { margin-top: 10px; padding: 10px 12px; background: #fef2f2; border: 1.5px solid #ef4444; border-radius: 8px; font-size: 13px; color: #b91c1c; font-weight: 600; }
     .info-banner { margin-top: 12px; padding: 10px 12px; background: #eef6ff; border: 1px solid #93c5fd; border-radius: 8px; font-size: 13px; color: #1e40af; }
 
     .table-wrap { margin-top: 12px; overflow-x: auto; border: 1px solid #e5e8f0; border-radius: 8px; }
@@ -4339,20 +4396,26 @@
     .conf-mid { color: #d97706; font-weight: 700; }
     .conf-low { color: #dc2626; font-weight: 700; }
     .lossy-tag { display: inline-block; font-size: 10px; padding: 1px 4px; border-radius: 4px; background: #fee2e2; color: #b91c1c; font-weight: 700; }
+    .oversized-tag { display: inline-block; font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #dc2626; color: #fff; font-weight: 700; }
 
     .cover-layout { display: grid; grid-template-columns: 1.5fr 1fr; gap: 18px; }
     @media (max-width: 900px) { .cover-layout { grid-template-columns: 1fr; } }
     .cover-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px; }
-    .cover-item { border: 2px solid #e5e8f0; border-radius: 8px; overflow: hidden; background: #fff; cursor: pointer; }
-    .cover-item.active { border-color: #e60026; box-shadow: 0 0 0 3px rgba(230, 0, 38, 0.12); }
-    .cover-thumb-wrap { position: relative; aspect-ratio: 1/1; background: #f1f5f9; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+    .cover-item { border: 2px solid #c7d2fe; border-radius: 8px; overflow: hidden; background: #fff; cursor: pointer; }
+    .cover-item.active { border-color: #e60026; box-shadow: 0 0 0 3px rgba(230, 0, 38, 0.14); }
+    .cover-thumb-wrap { position: relative; aspect-ratio: 1/1; background: #e0e7ff; border-bottom: 1px solid #c7d2fe; display: flex; align-items: center; justify-content: center; overflow: hidden; }
     .cover-thumb-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; }
     .zoom-btn { position: absolute; right: 6px; bottom: 6px; background: rgba(0,0,0,0.65); color: #fff; border: none; border-radius: 5px; padding: 2px 6px; font-size: 11px; cursor: pointer; }
     .cover-info { padding: 6px 8px; font-size: 11px; }
     .cover-source { font-weight: 700; }
     .cover-dims { color: #667085; }
     .cover-warn { color: #dc2626; font-weight: 600; margin-top: 2px; }
-    .processed-box { width: 100%; max-width: 300px; aspect-ratio: 1/1; border: 1px solid #e5e8f0; border-radius: 8px; background: #f8fafc; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+    .processed-box {
+      width: 100%; max-width: 300px; aspect-ratio: 1/1;
+      border: 3px solid #3b82f6; border-radius: 10px; background: #dbeafe;
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
+      display: flex; align-items: center; justify-content: center; overflow: hidden;
+    }
     .processed-box img { width: 100%; height: 100%; object-fit: contain; }
     .mode-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
     .cover-meta-info { margin-top: 8px; font-size: 12px; color: #475467; }
@@ -4394,6 +4457,7 @@
     .page-jump-wrap input { width: 52px; padding: 3px 6px; font-size: 12px; text-align: center; }
 
     .unlinked-warn-list { max-height: 260px; overflow-y: auto; border: 1px solid #fed7aa; background: #fff7ed; border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #9a3412; display: flex; flex-direction: column; gap: 6px; }
+    .oversized-block-list { max-height: 260px; overflow-y: auto; border: 1.5px solid #fca5a5; background: #fef2f2; border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #991b1b; display: flex; flex-direction: column; gap: 6px; }
     .cache-list { display: flex; flex-direction: column; gap: 6px; max-height: 200px; overflow-y: auto; }
     .cache-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: #f8fafc; border-radius: 6px; font-size: 12px; }
     .priority-list { display: flex; flex-direction: column; gap: 6px; }
@@ -4488,7 +4552,7 @@
                   <div class="label-row">
                     <label>* 专辑名</label>
                     <div id="albumTitleFmtWrap" class="title-fmt-wrap">
-                      <button id="btnAlbumTitleFmtMenu" type="button" class="btn btn-ghost btn-xs">✨ 规范化 ▾</button>
+                      <button id="btnAlbumTitleFmtMenu" type="button" class="btn btn-ghost btn-xs">✨ 格式规范化 ▾</button>
                       <div id="albumTitleFmtMenu" class="title-fmt-menu hidden">
                         <button type="button" class="title-fmt-opt" data-mode="title_all">① 所有单词首字母大写，其他小写（Discogs 规范）</button>
                         <button type="button" class="title-fmt-opt" data-mode="title_rym">② 部分单词首字母大写，其他小写（RYM 规范）</button>
@@ -4588,7 +4652,7 @@
                 <span id="pickedFolderLabel" class="sub-hint" style="margin:0;">直接弹出系统资源管理器选择文件夹，自动识别分碟 / FLAC 标签 / 内嵌封面与无损校验</span>
               </div>
               <div class="title-format-bar">
-                <span class="title-format-label">✨ 使用标准命名格式：</span>
+                <span class="title-format-label">✨ 格式规范化：</span>
                 <select id="trackTitleFormatSelect">
                   <option value="title_all">① 所有单词首字母大写，其他小写（Discogs 规范）</option>
                   <option value="title_rym">② 部分单词首字母大写，其他小写（RYM 规范）</option>
@@ -4596,10 +4660,10 @@
                   <option value="upper">④ 全部大写</option>
                 </select>
                 <button id="btnApplyTitleFormat" type="button" class="btn btn-secondary btn-sm">✨ 批量应用到曲目</button>
-                <button id="btnApplyTitleFormatBoth" type="button" class="btn btn-secondary btn-sm">✨ 同时应用到专辑名+曲目</button>
                 <button id="btnRestoreOrigTitles" type="button" class="btn btn-ghost btn-sm hidden">↩ 恢复原始曲目名</button>
               </div>
               <div id="audioWarnings" class="warn-box hidden"></div>
+              <div id="oversizedAudioBanner" class="danger-box hidden"></div>
 
               <div class="table-wrap" style="margin-top:12px;">
                 <table class="data-table">
@@ -4700,6 +4764,21 @@
           <div style="margin-top:16px;display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap;">
             <button id="btnCancelAutofillUnlinked" type="button" class="btn btn-primary">返回重新关联</button>
             <button id="btnConfirmAutofillUnlinked" type="button" class="btn btn-secondary">无视警告，继续填表</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Oversized Audio Hard Block Modal (>500MB) -->
+    <div id="oversizedBlockModal" class="modal hidden">
+      <div class="modal-shell" style="max-width:560px;">
+        <button type="button" class="modal-close-outer" id="closeOversizedBlockModal">✕</button>
+        <div class="modal-content">
+          <div class="modal-header"><h3 style="color:#dc2626;">⛔ 禁止自动填表：存在超过 500MB 的单音频</h3></div>
+          <p style="margin:0 0 10px;font-size:13px;color:#475467;">网易云音乐不允许上传超过 <strong>500MB</strong> 的单首音频。请先剪切、分轨或适当压缩以下音频后再重新导入，未处理前无法执行自动填表：</p>
+          <div id="oversizedBlockList" class="oversized-block-list"></div>
+          <div style="margin-top:16px;display:flex;justify-content:flex-end;">
+            <button id="btnCloseOversizedBlock" type="button" class="btn btn-primary">返回处理音频</button>
           </div>
         </div>
       </div>
@@ -5342,6 +5421,10 @@
         sum += conf;
         const ti = [...(t.match_issues || [])];
         if (t.is_lossless === false && !ti.some((x) => x.includes("无损"))) ti.push("非无损音频");
+        const sz = (t._file && typeof t._file.size === "number" ? t._file.size : t.file_size) || 0;
+        if (sz > MAX_AUDIO_SIZE_BYTES && !ti.some((x) => x.includes("500MB"))) {
+          ti.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(sz)}），请先剪切音频`);
+        }
         if (ti.length) issues.push(`${label}：${ti.join("；")}`);
         else if (conf < 0.99) issues.push(`${label}：匹配度 ${Math.round(conf * 100)}%`);
       });
@@ -5378,8 +5461,26 @@
       }
     }
 
+    function renderOversizedBanner() {
+      const banner = $("oversizedAudioBanner");
+      if (!banner) return;
+      const oversized = collectOversizedTracks(state.tracks);
+      if (!oversized.length) {
+        banner.classList.add("hidden");
+        banner.innerHTML = "";
+        return;
+      }
+      banner.innerHTML =
+        `<div>⛔ 检测到 ${oversized.length} 首曲目绑定的单音频超过网易云 500MB 硬性限制，请先剪切音频后重新导入（未处理前禁止自动填表）：</div>` +
+        oversized
+          .map((x) => `<div style="font-weight:500;margin-top:3px;">• ${escapeHtml(x.scope)} — ${escapeHtml(x.file_name)}（${escapeHtml(x.size_text)} &gt; 500 MB）</div>`)
+          .join("");
+      banner.classList.remove("hidden");
+    }
+
     function renderTracks() {
       renderOverallMatchBadge();
+      renderOversizedBanner();
       const body = $("tracksBody");
       if (!state.tracks.length) {
         body.innerHTML = `<tr><td colspan="10" class="empty-cell">暂无曲目</td></tr>`;
@@ -5398,12 +5499,18 @@
             confHtml = `<span class="tooltip-wrap conf-low">0%<div class="tooltip-box">• 未匹配到本地音频文件</div></span>`;
           } else {
             const pct = Math.round((typeof t.match_confidence === "number" ? t.match_confidence : 1) * 100);
-            const cls = pct >= 95 ? "conf-high" : pct >= 60 ? "conf-mid" : "conf-low";
+            const sz = (t._file && typeof t._file.size === "number" ? t._file.size : t.file_size) || 0;
+            const oversized = sz > MAX_AUDIO_SIZE_BYTES || !!t.is_oversized;
+            const cls = oversized ? "conf-low" : pct >= 95 ? "conf-high" : pct >= 60 ? "conf-mid" : "conf-low";
             const lossy = t.is_lossless === false ? `<span class="lossy-tag">有损</span>` : "";
+            const overTag = oversized ? `<span class="oversized-tag">超500M</span>` : "";
             const iss = [...(t.match_issues || [])];
             if (t.is_lossless === false && !iss.some((x) => x.includes("无损"))) iss.push("非无损音频");
-            confHtml = pct < 100 || iss.length
-              ? `<span class="tooltip-wrap ${cls}">${pct}% ${lossy}<div class="tooltip-box">${(iss.length ? iss : [`匹配度 ${pct}%`]).map((x) => `<div>• ${escapeHtml(x)}</div>`).join("")}</div></span>`
+            if (oversized && !iss.some((x) => x.includes("500MB"))) {
+              iss.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(sz)}），请先剪切音频`);
+            }
+            confHtml = pct < 100 || iss.length || oversized
+              ? `<span class="tooltip-wrap ${cls}">${pct}% ${overTag}${lossy}<div class="tooltip-box">${(iss.length ? iss : [`匹配度 ${pct}%`]).map((x) => `<div>• ${escapeHtml(x)}</div>`).join("")}</div></span>`
               : `<span class="${cls}">100%</span>`;
           }
         }
@@ -5426,7 +5533,7 @@
         const fileOpts = [`<option value="">-- 未绑定音频 --</option>`]
           .concat(
             state.localFiles.map(
-              (f) => `<option value="${escapeHtml(f.id)}" ${t.file_id === f.id ? "selected" : ""}>D${f.disc} ${escapeHtml(f.file_name)}${f.is_lossless ? "" : " [有损]"} (${fmtDuration(f.duration_sec)})</option>`
+              (f) => `<option value="${escapeHtml(f.id)}" ${t.file_id === f.id ? "selected" : ""}>D${f.disc} ${escapeHtml(f.file_name)}${f.is_oversized ? ` [超500M · ${fmtFileSizeMB(f.file_size)}]` : ""}${f.is_lossless ? "" : " [有损]"} (${fmtDuration(f.duration_sec)})</option>`
             )
           )
           .join("");
@@ -5482,11 +5589,20 @@
             t.file_id = found ? found.id : null;
             t.file_path = found ? found.file_path : null;
             t.file_name = found ? found.file_name : null;
+            t.file_size = found ? found.file_size || (found.file && found.file.size) || 0 : 0;
+            t.is_oversized = found ? !!found.is_oversized || isAudioOversized(t.file_size) : false;
             t.file_duration_sec = found ? found.duration_sec : null;
             t._file = found ? found.file : null;
             t.is_lossless = found ? found.is_lossless : null;
-            t.match_confidence = !found ? 0 : found.is_lossless ? 1 : 0.6;
-            t.match_issues = !found ? ["未匹配到本地音频"] : found.is_lossless ? [] : [`非无损音频（${found.ext}）`];
+            const issues = [];
+            if (!found) {
+              issues.push("未匹配到本地音频");
+            } else {
+              if (!found.is_lossless) issues.push(`非无损音频（${found.ext}）`);
+              if (t.is_oversized) issues.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(t.file_size)}），请先剪切音频`);
+            }
+            t.match_confidence = !found ? 0 : t.is_oversized ? 0.5 : found.is_lossless ? 1 : 0.6;
+            t.match_issues = issues;
             renderTracks();
           });
         }
@@ -5866,6 +5982,16 @@
         is_various_artists: isVA,
       };
 
+      // Hard block: NetEase strictly forbids any single audio file > 500MB
+      const oversized = collectOversizedTracks(payload.tracks);
+      if (oversized.length) {
+        $("oversizedBlockList").innerHTML = oversized
+          .map((x) => `<div>• <strong>${escapeHtml(x.scope)}</strong>：${escapeHtml(x.file_name)}（<strong>${escapeHtml(x.size_text)}</strong> &gt; 500 MB）</div>`)
+          .join("");
+        $("oversizedBlockModal").classList.remove("hidden");
+        return;
+      }
+
       const warnings = collectUnlinkedWarnings(payload);
       if (warnings.length) {
         state.pendingAutofillPayload = payload;
@@ -6093,18 +6219,6 @@
       $("btnRestoreOrigTitles").classList.remove("hidden");
       renderTracks();
     });
-    $("btnApplyTitleFormatBoth").addEventListener("click", () => {
-      const mode = $("trackTitleFormatSelect").value || "title_all";
-      if ($("fTitle").value.trim()) formatAlbumTitleNow(mode);
-      if (state.tracks.length) {
-        state.tracks.forEach((t) => {
-          if (typeof t._orig_title !== "string") t._orig_title = t.title || "";
-          t.title = formatTrackTitle(t._orig_title, mode);
-        });
-        $("btnRestoreOrigTitles").classList.remove("hidden");
-        renderTracks();
-      }
-    });
     $("btnRestoreOrigTitles").addEventListener("click", () => {
       state.tracks.forEach((t) => {
         if (typeof t._orig_title === "string") t.title = t._orig_title;
@@ -6203,12 +6317,21 @@
       }
     });
 
-    const modalIds = ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "unlinkedWarnModal"];
+    $("btnCloseOversizedBlock").addEventListener("click", () => {
+      $("oversizedBlockModal").classList.add("hidden");
+      const target = $("oversizedAudioBanner") && !$("oversizedAudioBanner").classList.contains("hidden")
+        ? $("oversizedAudioBanner")
+        : $("tracksBody");
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+
+    const modalIds = ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "unlinkedWarnModal", "oversizedBlockModal"];
     $("closeLightbox").addEventListener("click", () => $("lightboxModal").classList.add("hidden"));
     $("closeArtistModal").addEventListener("click", () => $("artistModal").classList.add("hidden"));
     $("closeSettingsModal").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
     $("closeTrackGenreModal").addEventListener("click", () => $("trackGenreModal").classList.add("hidden"));
     $("closeUnlinkedWarnModal").addEventListener("click", () => $("unlinkedWarnModal").classList.add("hidden"));
+    $("closeOversizedBlockModal").addEventListener("click", () => $("oversizedBlockModal").classList.add("hidden"));
 
     modalIds.forEach((id) => {
       $(id).addEventListener("click", (e) => {
