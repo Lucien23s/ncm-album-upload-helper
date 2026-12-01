@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.12
+// @version      2.0.13
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -2552,7 +2552,7 @@
   async function aggregateMetadata(album, artist, settings) {
     const query = `${artist} ${album}`.trim();
     const rymUrl = `https://rateyourmusic.com/search?searchterm=${encodeURIComponent(query)}&searchtype=l`;
-    const bcUrl = `https://bandcamp.com/search?q=${encodeURIComponent(query)}&item_type=a`;
+    const bcUrl = `https://bandcamp.com/search?q=${encodeURIComponent(query)}`;
     const ytmUrl = `https://music.youtube.com/search?q=${encodeURIComponent(query)}`;
     const amUrl = `https://music.apple.com/us/search?term=${encodeURIComponent(query)}`;
 
@@ -5398,19 +5398,20 @@
             <button id="btnSaveSettings" type="button" class="btn btn-primary">💾 保存设置</button>
           </div>
           <div class="divider"></div>
-          <div class="label-row" style="margin-bottom:8px;flex-wrap:wrap;gap:8px;">
-            <h4 class="sub-title" style="margin:0;display:flex;align-items:center;gap:6px;">
-              已记忆的艺人映射（别名 → 网易云 ID）
+          <div class="label-row" style="margin-bottom:4px;flex-wrap:wrap;gap:8px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <h4 class="sub-title" style="margin:0;">已记忆的艺人映射</h4>
               <span id="artistCacheCount" class="cache-count-badge">0 条</span>
-            </h4>
+            </div>
             <div style="display:flex;gap:6px;align-items:center;">
               <button id="btnExportArtistCache" type="button" class="btn btn-secondary btn-xs">📤 导出备份</button>
               <button id="btnImportArtistCache" type="button" class="btn btn-secondary btn-xs">📥 导入备份</button>
               <input id="artistCacheImportInput" type="file" accept=".json,application/json" style="display:none;" />
             </div>
           </div>
+          <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【按艺人名字典序排列，映射方式：搜索关键词 → 网易云数据库中艺人名 (ID: XXX)】</div>
           <div class="cache-toolbar">
-            <input id="artistCacheSearch" type="search" placeholder="🔍 搜索已记忆的艺人别名、网易云艺人名或 ID（按艺人名字典序排列）..." />
+            <input id="artistCacheSearch" type="search" placeholder="🔍 搜索已记忆的艺人别名、网易云艺人名或 ID" />
           </div>
           <div id="artistCacheFeedback" class="cache-feedback hidden"></div>
           <div id="artistCacheList" class="cache-list"></div>
@@ -5604,7 +5605,7 @@
       const enc = encodeURIComponent(q);
       const urlMap = {
         Discogs: { url: `https://www.discogs.com/search/?q=${enc}&type=release`, note: "检索发行版" },
-        Bandcamp: { url: `https://bandcamp.com/search?q=${enc}&item_type=a`, note: "检索数字版" },
+        Bandcamp: { url: `https://bandcamp.com/search?q=${enc}`, note: "检索全部分类" },
         Spotify: { url: `https://open.spotify.com/search/${enc}/albums`, note: "检索专辑" },
         "YouTube Music": { url: `https://music.youtube.com/search?q=${enc}`, note: "检索专辑" },
         "Apple Music": { url: `https://music.apple.com/us/search?term=${enc}`, note: "检索专辑" },
@@ -6987,15 +6988,17 @@
       const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
       const filename = `ncm-artist-cache-${stamp}.json`;
       const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
-      const blobUrl = URL.createObjectURL(blob);
+      const urlApi = (uiWin && uiWin.URL) || URL;
+      const blobUrl = urlApi.createObjectURL(blob);
       const a = uiDoc.createElement("a");
       a.href = blobUrl;
       a.download = filename;
-      a.style.display = "none";
-      uiDoc.body.appendChild(a);
+      a.rel = "noopener";
+      a.addEventListener("click", (ev) => ev.stopPropagation());
+      // Keep <a> detached from document.body so NetEase's top-level SPA click router
+      // never intercepts it into /#blob:... (404).
       a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+      setTimeout(() => urlApi.revokeObjectURL(blobUrl), 10000);
       showArtistCacheFeedback(`已导出 ${sorted.length} 条艺人映射备份：${filename}`, false);
     });
 
