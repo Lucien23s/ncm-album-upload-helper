@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.23
+// @version      2.0.24
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1188,7 +1188,12 @@
 
   // --- 4.1 Discogs ---
   function cleanDiscogsArtist(name) {
-    return String(name || "").replace(/\s*\(\d+\)\s*$/, "").trim();
+    // Strip Discogs disambiguation suffixes like "World (2)" and trailing ANV markers like "L.T.J. Bukem*"
+    return String(name || "")
+      .replace(/\s*\(\d+\)\s*$/, "")
+      .replace(/\*+\s*$/, "")
+      .replace(/\s*\(\d+\)\s*$/, "")
+      .trim();
   }
 
   function parseMinSec(durStr) {
@@ -1259,9 +1264,15 @@
       return abortOn429 ? { detail: null, status: resp.status, rateRemaining } : null;
     }
 
-    let artists = (data.artists || [])
-      .map((a) => cleanDiscogsArtist(a.name))
-      .filter(Boolean);
+    const artistMeta = (data.artists || [])
+      .map((a) => ({
+        name: cleanDiscogsArtist(a.name),
+        raw_name: String(a.name || "").trim(),
+        anv: cleanDiscogsArtist(a.anv || ""),
+        discogs_id: a.id ? String(a.id) : null,
+      }))
+      .filter((x) => x.name);
+    let artists = artistMeta.map((x) => x.name);
     const isVA = artists.some((a) => /^(various|various artists)$/i.test(a));
     if (isVA) artists = ["Various Artists"];
 
@@ -1291,9 +1302,16 @@
       let [dNum, tNum] = parseDiscogsPos(item.position, trkCounter);
       if (dNum === 1 && currentDisc > 1) dNum = currentDisc;
       const tArtists = (item.artists || [])
-        .map((a) => cleanDiscogsArtist(a.name))
-        .filter(Boolean)
-        .map((name) => ({ name, ncm_id: null, ncm_name: null, unlinked: true }));
+        .map((a) => ({
+          name: cleanDiscogsArtist(a.name),
+          ncm_id: null,
+          ncm_name: null,
+          unlinked: true,
+          _raw_name: String(a.name || "").trim(),
+          _anv: cleanDiscogsArtist(a.anv || ""),
+          _discogs_id: a.id ? String(a.id) : null,
+        }))
+        .filter((x) => x.name);
       tracks.push({
         disc: dNum,
         track_number: tNum,
@@ -1312,6 +1330,7 @@
       url: data.uri || `https://www.discogs.com/release/${releaseId}`,
       title: String(data.title || "").trim(),
       artists,
+      _artist_meta: artistMeta,
       release_date: relDate,
       label,
       normalized_label: normalizeLabel(label),
@@ -6723,7 +6742,7 @@
             </div>
             <div class="topbar-actions">
               <button id="btnOpenSettings" type="button" class="btn btn-secondary btn-sm">⚙️ 设置与记忆库</button>
-              <button id="btnMinimizeWb" type="button" class="btn btn-secondary btn-sm">收起到右下角</button>
+              <button id="btnResetAllWorkbench" type="button" class="btn btn-secondary btn-sm">🧹 清空所有内容</button>
             </div>
           </header>
 
@@ -7143,9 +7162,9 @@
           <div class="modal-header settings-sticky-head">
             <h3>设置与艺人记忆库</h3>
             <div class="settings-head-actions">
-              <button id="btnExportBackup" type="button" class="btn btn-secondary btn-xs" title="导出全部设置、自定义全大写词表、优先级排序与艺人记忆库">📤 导出备份</button>
-              <button id="btnImportBackup" type="button" class="btn btn-secondary btn-xs" title="导入全量设置与记忆库备份（向下兼容旧版仅艺人映射备份）">📥 导入备份</button>
               <button id="btnSaveSettings" type="button" class="btn btn-primary btn-sm">💾 保存设置</button>
+              <button id="btnExportBackup" type="button" class="btn btn-secondary btn-sm" title="导出全部设置、自定义全大写词表、优先级排序与艺人记忆库">📤 导出备份</button>
+              <button id="btnImportBackup" type="button" class="btn btn-secondary btn-sm" title="导入全量设置与记忆库备份（向下兼容旧版仅艺人映射备份）">📥 导入备份</button>
               <input id="backupImportInput" type="file" accept=".json,application/json" style="display:none;" />
             </div>
           </div>
@@ -7153,14 +7172,16 @@
           <div class="form-grid">
             <div class="field field-span-all">
               <div class="label-row">
-                <label>Discogs Personal Access Token（2026-12-01 起 Discogs 官方停止匿名 API，需免费 Token，限流 60次/分）</label>
-                <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener" style="font-size:11px;color:#2563eb;text-decoration:none;white-space:nowrap;">获取免费 Token ↗</a>
+                <label>Discogs Personal Access Token</label>
+                <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener" style="font-size:11px;color:#2563eb;text-decoration:none;white-space:nowrap;">获取 Token ↗</a>
               </div>
               <div style="display:flex;gap:6px;align-items:center;">
-                <input id="sDiscogsToken" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="前往 Discogs Developers 点 Generate new token 后粘贴到此处" style="flex:1;" />
+                <input id="sDiscogsToken" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="粘贴 Discogs Token" style="flex:1;" />
                 <button id="btnToggleDiscogsToken" type="button" class="btn btn-secondary btn-xs" title="显示 / 隐藏 Token">👁</button>
               </div>
             </div>
+            <div class="field"><label>Spotify Client ID（可选，填后支持关键词搜索；不填也可直链解析）</label><input id="sSpotifyId" type="text" autocomplete="off" data-lpignore="true" spellcheck="false" placeholder="可选" /></div>
+            <div class="field"><label>Spotify Client Secret（可选）</label><input id="sSpotifySecret" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="可选" /></div>
             <div class="field"><label>默认曲风</label><select id="sDefaultGenre"></select></div>
             <div class="field"><label>默认语种</label><select id="sDefaultLang"></select></div>
             <div class="field">
@@ -7192,8 +7213,6 @@
                 <option value="100">非 100% 即警告</option>
               </select>
             </div>
-            <div class="field"><label>Spotify Client ID（可选，填后支持关键词搜索；不填也可直链解析）</label><input id="sSpotifyId" type="text" autocomplete="off" data-lpignore="true" spellcheck="false" placeholder="可选" /></div>
-            <div class="field"><label>Spotify Client Secret（可选）</label><input id="sSpotifySecret" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="可选" /></div>
           </div>
           <div class="divider"></div>
           <div class="label-row" style="margin-bottom:8px;">
@@ -7265,6 +7284,7 @@
       platformStatuses: [],
       lastSearchQuery: { album: "", artist: "" },
       selectedCandidateIdx: 0,
+      bestMatchModified: false,
       albumArtists: [],
       albumLanguages: ["纯音乐"],
       albumGenres: ["电子"],
@@ -7974,7 +7994,7 @@
       const countTag = ev.exactTrackCount
         ? `${ev.matchedCount}/${ev.localCount} 曲完全吻合`
         : `${ev.matchedCount}/${ev.localCount} 曲对应（官方 ${ev.trackCount} 首 vs 本地 ${ev.localCount} 首）`;
-      const isCurrent = bestRes.bestIdx === state.selectedCandidateIdx;
+      const isCurrent = bestRes.bestIdx === state.selectedCandidateIdx && !state.bestMatchModified;
 
       const subParts = [];
       if (discogsStats && discogsStats.enabled && discogsStats.probedCount > 0) {
@@ -7998,9 +8018,12 @@
             &nbsp;—&nbsp; 匹配度 <strong>${ev.matchRate}%</strong>（${escapeHtml(countTag)}${escapeHtml(durTxt)}）
           </div>
           ${
-            !isCurrent
-              ? `<button type="button" class="btn btn-success btn-xs" id="btnSwitchBestMatch">✨ 切换为最佳匹配版本</button>`
-              : `<span style="font-size:12px;font-weight:700;color:#15803d;">✓ 当前已采用</span>`
+            isCurrent
+              ? `<span style="font-size:12px;font-weight:700;color:#15803d;">✓ 当前已采用</span>`
+              : `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span style="font-size:12px;font-weight:700;color:#b45309;">⚠️ 未采用或有更改</span>
+                  <button type="button" class="btn btn-success btn-xs" id="btnSwitchBestMatch">✨ 切换为最佳匹配版本</button>
+                </div>`
           }
         </div>
         ${subParts.length ? `<div class="bm-sub">${subParts.map((s) => `<div>${escapeHtml(s)}</div>`).join("")}</div>` : ""}`;
@@ -8011,6 +8034,24 @@
           applyCandidate(bestRes.bestIdx);
           $("searchStatus").textContent = `已切换为本地音频最佳匹配版本：${c.platform}（匹配度 ${ev.matchRate}%）。`;
         });
+      }
+    }
+
+    function syncBestMatchBannerFromState() {
+      if (!state.localFiles.length || !state.candidates.length) return;
+      const bestIdx = state.candidates.findIndex((x) => x._is_best_local_match);
+      if (bestIdx >= 0 && state.candidates[bestIdx]._local_eval) {
+        renderBestMatchBanner(
+          { bestIdx, bestCandidate: state.candidates[bestIdx], bestEval: state.candidates[bestIdx]._local_eval },
+          state.discogsProbeStats
+        );
+      }
+    }
+
+    function markBestMatchModified() {
+      if (!state.bestMatchModified) {
+        state.bestMatchModified = true;
+        syncBestMatchBannerFromState();
       }
     }
 
@@ -8364,9 +8405,12 @@
       }
 
       flashUseBtn(btn);
+      if (!c._is_best_local_match) {
+        markBestMatchModified();
+      }
       $("searchStatus").textContent =
         field === "url"
-          ? `已另起一行追加 ${c.platform} 链接到资料来源（若已存在则自动去重）。`
+          ? `已另起一行添加 ${c.platform} 链接到资料来源（若已存在则自动去重）。`
           : `已单独选用 ${c.platform} 的「${fieldNames[field] || field}」。`;
     }
 
@@ -8409,7 +8453,7 @@
           <td>${cellWithUse(escapeHtml(c.label || "-"), "label", !!c.label)}</td>
           <td class="cand-nowrap">${cellWithUse(`${escapeHtml(normType)} <span style="font-size:11px;color:#94a3b8">${escapeHtml(c.raw_type || "")}</span>`, "release_type", !!c.release_type, "用", "仅选用此字段", true)}</td>
           <td class="cand-nowrap">${tracksCellHtml}</td>
-          <td class="cand-nowrap">${cellWithUse(`<a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">查看</a>`, "url", !!c.url, "追加", "另起一行追加此链接到资料来源（不覆盖已有内容）", true)}</td>
+          <td class="cand-nowrap">${cellWithUse(`<a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">查看</a>`, "url", !!c.url, "添加", "另起一行添加此链接到资料来源（不覆盖已有内容）", true)}</td>
           <td class="cand-nowrap"><button type="button" class="btn btn-secondary btn-xs" data-use-all="1">全选用</button></td>`;
         tr.querySelectorAll("button[data-use]").forEach((btn) => {
           btn.addEventListener("click", () => applyCandidateField(idx, btn.dataset.use, btn));
@@ -8438,9 +8482,7 @@
               const tArtNames = (t.artists || [])
                 .map((a) => (typeof a === "string" ? a : a && a.name ? a.name : ""))
                 .filter(Boolean);
-              const artHtml = tArtNames.length
-                ? escapeHtml(tArtNames.join(", "))
-                : `<span style="color:#94a3b8;">${escapeHtml(fallbackArt)}</span>`;
+              const artHtml = escapeHtml(tArtNames.length ? tArtNames.join(", ") : fallbackArt);
               return `<tr>
                 <td class="cand-nowrap">${t.disc || 1}</td>
                 <td class="cand-nowrap">${t.track_number}</td>
@@ -8457,10 +8499,6 @@
               <div class="cand-tracks-box">
                 <div class="cand-tracks-head">
                   <span>🎵 ${escapeHtml(c.platform)} 曲目列表（共 ${trackCount} 首 · 曲序模式：${modeLabel}）</span>
-                  <div style="display:flex;gap:6px;align-items:center;">
-                    <button type="button" class="btn btn-secondary btn-xs" data-sub-use-tracks="1">选用此曲目列表</button>
-                    <button type="button" class="btn btn-secondary btn-xs" data-sub-collapse="1">收起 ▴</button>
-                  </div>
                 </div>
                 <div class="cand-tracks-scroll">
                   <table class="cand-tracks-table">
@@ -8478,13 +8516,6 @@
                 </div>
               </div>
             </td>`;
-          subTr.querySelector("[data-sub-use-tracks]").addEventListener("click", (e) => {
-            applyCandidateField(idx, "tracks", e.currentTarget);
-          });
-          subTr.querySelector("[data-sub-collapse]").addEventListener("click", () => {
-            state.expandedCandTracks.delete(idx);
-            renderCandidates();
-          });
           body.appendChild(subTr);
         }
       });
@@ -8494,6 +8525,7 @@
       const c = state.candidates[idx];
       if (!c) return;
       state.selectedCandidateIdx = idx;
+      state.bestMatchModified = false;
       renderCandidates();
 
       $("fTitle").value = c.title || "";
@@ -8524,13 +8556,7 @@
       }
       if (state.localFiles.length) {
         renderPreImportBar();
-        const bestIdx = state.candidates.findIndex((x) => x._is_best_local_match);
-        if (bestIdx >= 0 && state.candidates[bestIdx]._local_eval) {
-          renderBestMatchBanner(
-            { bestIdx, bestCandidate: state.candidates[bestIdx], bestEval: state.candidates[bestIdx]._local_eval },
-            state.discogsProbeStats
-          );
-        }
+        syncBestMatchBannerFromState();
       }
     }
 
@@ -8803,6 +8829,7 @@
               t._disc_track_number = null;
               t._global_track_number = null;
             }
+            markBestMatchModified();
           });
         });
 
@@ -8854,6 +8881,7 @@
         tr.querySelector("[data-act='del']").addEventListener("click", () => {
           state.tracks.splice(idx, 1);
           if (!state.tracks.length) state.hasReferenceTracklist = false;
+          markBestMatchModified();
           renderTracks();
         });
         body.appendChild(tr);
@@ -9609,7 +9637,93 @@
     });
     $("btnCloseMini").addEventListener("click", () => $("miniProgress").classList.add("hidden"));
     $("btnCloseWorkbench").addEventListener("click", () => $("wbOverlay").classList.add("hidden"));
-    $("btnMinimizeWb").addEventListener("click", () => $("wbOverlay").classList.add("hidden"));
+    $("btnResetAllWorkbench").addEventListener("click", () => {
+      if (!confirm("确定清空整个工作台的所有检索结果、定稿信息、本地音频与封面吗？（不会影响已保存的设置与艺人记忆库）")) {
+        return;
+      }
+      // Step 1: search & candidates
+      $("searchAlbum").value = "";
+      $("searchArtist").value = "";
+      $("directReleaseUrl").value = "";
+      $("searchStatus").textContent = "";
+      $("platformStatusBar").classList.add("hidden");
+      $("platformStatusBar").innerHTML = "";
+      $("searchErrors").classList.add("hidden");
+      $("searchErrors").innerHTML = "";
+      $("bestMatchBanner").classList.add("hidden");
+      $("bestMatchBanner").innerHTML = "";
+      $("dateResolutionBanner").classList.add("hidden");
+      $("dateResolutionBanner").innerHTML = "";
+      $("extCheckWrap").classList.add("hidden");
+      $("otherRefWrap").classList.add("hidden");
+      $("albumDescWrap").classList.add("hidden");
+      state.candidates = [];
+      state.platformStatuses = [];
+      state.lastSearchQuery = { album: "", artist: "" };
+      state.selectedCandidateIdx = -1;
+      state.bestMatchModified = false;
+      state.expandedCandTracks.clear();
+      state.discogsProbeStats = null;
+      renderCandidates();
+
+      // Step 1: final metadata (restore default language & genre from settings)
+      $("fTitle").value = "";
+      state.origAlbumTitle = null;
+      $("btnRestoreOrigAlbumTitle").classList.add("hidden");
+      autoResize($("fTitle"));
+      $("fType").value = "专辑";
+      $("fCompany").value = "";
+      $("fDate").value = "";
+      $("fDate").classList.remove("input-invalid");
+      $("fDateErr").classList.add("hidden");
+      $("fDateErr").textContent = "";
+      state.albumLanguages = [isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐"];
+      $("fLanguage").value = state.albumLanguages.join(",");
+      state.albumLangChineseOpen = false;
+      state.albumLangWarnMsg = "";
+      renderAlbumLangPicker();
+      state.albumGenres = NCM_GENRES.includes(state.settings.default_genre) ? [state.settings.default_genre] : ["电子"];
+      renderAlbumGenrePicker();
+      state.albumArtists = [];
+      $("newArtistInput").value = "";
+      applyVariousArtistsState(false);
+      $("fSources").value = "";
+      $("fSubtitle").value = "";
+      $("fTransTitle").value = "";
+      $("fDesc").value = "";
+      $("fRemark").value = "";
+
+      // Step 2: tracks & local audio
+      state.tracks = [];
+      state.hasReferenceTracklist = false;
+      state.localFiles = [];
+      state.localFolderName = "";
+      state.localProfile = null;
+      state.hasScannedAudio = false;
+      $("audioWarnings").classList.add("hidden");
+      $("audioWarnings").innerHTML = "";
+      $("oversizedAudioBanner").classList.add("hidden");
+      $("oversizedAudioBanner").innerHTML = "";
+      $("btnRestoreOrigTitles").classList.add("hidden");
+      renderPreImportBar();
+      renderTracks();
+
+      // Step 3: covers
+      state.webCovers = [];
+      state.localCovers = [];
+      state.selectedCover = null;
+      state.processedCover = null;
+      state.coverMode = "auto";
+      $("processedCoverBox").innerHTML = `<span class="empty-cell">请在左侧点选一张封面</span>`;
+      $("coverModeBtns").classList.add("hidden");
+      $("coverMetaInfo").textContent = "";
+      renderCoverPool();
+
+      // Step 4: logs & progress
+      state.autofillLogs = [];
+      $("progressBar").style.width = "0%";
+      $("uploadLogs").textContent = "就绪。点击上方按钮后将收起工作台，直接在当前日常浏览器页面完成填表与歌曲上传，并停在“提交审核”前。";
+    });
 
     $("btnSearch").addEventListener("click", doSearch);
     $("searchAlbum").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
@@ -9631,7 +9745,10 @@
       state.origAlbumTitle = $("fTitle").value;
       $("btnRestoreOrigAlbumTitle").classList.add("hidden");
       autoResize($("fTitle"));
+      markBestMatchModified();
     });
+    $("fType").addEventListener("change", () => markBestMatchModified());
+    $("fCompany").addEventListener("input", () => markBestMatchModified());
     $("btnAlbumTitleFmtMenu").addEventListener("click", (e) => {
       e.stopPropagation();
       $("albumTitleFmtMenu").classList.toggle("hidden");
@@ -9640,6 +9757,7 @@
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         formatAlbumTitleNow(btn.dataset.mode);
+        markBestMatchModified();
         $("albumTitleFmtMenu").classList.add("hidden");
       });
     });
@@ -9652,9 +9770,18 @@
       $("btnRestoreOrigAlbumTitle").classList.add("hidden");
       $("albumTitleFmtMenu").classList.add("hidden");
     });
-    $("btnSetNoLabel").addEventListener("click", () => { $("fCompany").value = "No Label"; });
-    $("fDate").addEventListener("input", () => validateDateInputUI(false));
-    $("fDate").addEventListener("change", () => validateDateInputUI(true));
+    $("btnSetNoLabel").addEventListener("click", () => {
+      $("fCompany").value = "No Label";
+      markBestMatchModified();
+    });
+    $("fDate").addEventListener("input", () => {
+      validateDateInputUI(false);
+      markBestMatchModified();
+    });
+    $("fDate").addEventListener("change", () => {
+      validateDateInputUI(true);
+      markBestMatchModified();
+    });
 
     $("albumLangDisplay").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -9806,7 +9933,10 @@
       if (!$("albumDescWrap").contains(e.target)) $("albumDescMenu").classList.add("hidden");
     });
 
-    $("fIsVA").addEventListener("change", (e) => applyVariousArtistsState(e.target.checked));
+    $("fIsVA").addEventListener("change", (e) => {
+      applyVariousArtistsState(e.target.checked);
+      markBestMatchModified();
+    });
     const triggerAddArtist = () => {
       if ($("fIsVA").checked) return;
       openArtistPicker({ type: "add-album" }, $("newArtistInput").value.trim());
@@ -9956,6 +10086,7 @@
         t.title = formatTrackTitle(t._orig_title, mode, state.settings.custom_uppercase_words);
       });
       $("btnRestoreOrigTitles").classList.remove("hidden");
+      markBestMatchModified();
       renderTracks();
     });
     $("btnRestoreOrigTitles").addEventListener("click", () => {
@@ -9983,6 +10114,7 @@
         language: null,
         genres: null,
       });
+      markBestMatchModified();
       renderTracks();
     });
 
@@ -10018,7 +10150,9 @@
       $("fDesc").value = "";
       $("fRemark").value = "";
       state.selectedCandidateIdx = -1;
+      state.bestMatchModified = true;
       if (state.candidates.length) renderCandidates();
+      syncBestMatchBannerFromState();
       renderTracks();
       $("searchStatus").textContent = "已一键清空最终定稿信息。";
     });
