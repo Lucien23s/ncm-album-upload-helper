@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.16
-// @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
+// @version      2.0.17
+// @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
 // @match        https://music.163.com/#/wiki/add-album*
@@ -20,6 +20,8 @@
 // @connect      itunes.apple.com
 // @connect      music.apple.com
 // @connect      mzstatic.com
+// @connect      api.deezer.com
+// @connect      dzcdn.net
 // @connect      musicbrainz.org
 // @connect      coverartarchive.org
 // @connect      archive.org
@@ -202,7 +204,7 @@
     "朋克",
   ];
 
-  const DEFAULT_SOURCE_PRIORITY = ["Discogs", "Bandcamp", "Spotify", "YouTube Music", "Apple Music", "MusicBrainz"];
+  const DEFAULT_SOURCE_PRIORITY = ["Discogs", "Bandcamp", "Spotify", "YouTube Music", "Apple Music", "Deezer", "MusicBrainz"];
 
   function normalizeSourcePriority(raw) {
     const valid = new Set(DEFAULT_SOURCE_PRIORITY);
@@ -211,6 +213,12 @@
       for (const p of raw) {
         if (valid.has(p) && !out.includes(p)) out.push(p);
       }
+    }
+    const origSet = new Set(out);
+    // When migrating a user's saved list that already contains Apple Music & MusicBrainz (missing newly added Deezer),
+    // insert Deezer right after Apple Music; append any other missing platforms in default order.
+    if (origSet.has("Apple Music") && origSet.has("MusicBrainz") && !out.includes("Deezer")) {
+      out.splice(out.indexOf("Apple Music") + 1, 0, "Deezer");
     }
     for (const p of DEFAULT_SOURCE_PRIORITY) {
       if (!out.includes(p)) out.push(p);
@@ -929,7 +937,7 @@
         if (cy !== y) continue; // Different year = reissue, ignore!
         if (!mo && cmo) {
           const isStreamingJan1 =
-            cmo === "01" && cd === "01" && (plat === "Apple Music" || plat === "Spotify");
+            cmo === "01" && cd === "01" && (plat === "Apple Music" || plat === "Spotify" || plat === "Deezer");
           if (isStreamingJan1) {
             if (!fallbackJan1) fallbackJan1 = { plat, raw: cand.release_date, cmo, cd };
             continue;
@@ -2644,6 +2652,147 @@
     }
   }
 
+  // --- 4.7 Deezer (Zero Auth Public API + 1400px HD Cover + Clean Label) ---
+  function upgradeDeezerCoverUrl(url) {
+    const s = String(url || "").trim();
+    if (!s) return null;
+    if (/dzcdn\.net\/images\/cover\//i.test(s)) {
+      return s.replace(/\/\d+x\d+-[^/?#]+\.jpg(?:\?.*)?$/i, "/1400x1400-000000-80-0-0.jpg");
+    }
+    return s;
+  }
+
+  function mapDeezerType(recordType, trackCount, isVA) {
+    const low = String(recordType || "").toLowerCase();
+    if (low === "ep") return ["EP", "EP"];
+    if (low === "single" || trackCount === 1) return ["Single", "Single"];
+    if (low === "compile" || low === "compilation" || isVA) return [isVA ? "合集" : "精选集", "Compilation"];
+    return ["专辑", "Album"];
+  }
+
+  async function deezerGet(path, preferEnglish = true) {
+    const headers = preferEnglish ? { "Accept-Language": "en-US,en;q=0.9" } : {};
+    return gmRequest(`https://api.deezer.com${path}`, {
+      anonymous: true,
+      headers,
+      timeout: 14000,
+    });
+  }
+
+  async function fetchDeezerAlbumDetail(albumId, preferEnglish = true, notePrefix = "") {
+    const [albResp, trkResp] = await Promise.all([
+      deezerGet(`/album/${albumId}`, preferEnglish),
+      deezerGet(`/album/${albumId}/tracks?limit=100`, preferEnglish).catch(() => ({ status: 0, text: "" })),
+    ]);
+    if (albResp.status !== 200) return null;
+    const dj = safeJsonParse(albResp.text);
+    if (!dj || dj.error || !dj.title) return null;
+
+    const tj = trkResp.status === 200 ? safeJsonParse(trkResp.text) : null;
+    const rawTrackList = (tj && Array.isArray(tj.data) && tj.data.length ? tj.data : (dj.tracks && dj.tracks.data)) || [];
+
+    const mainContribs = (dj.contributors || [])
+      .filter((c) => c && c.name && (!c.role || String(c.role).toLowerCase() === "main"))
+      .map((c) => String(c.name).trim());
+    let artists = mainContribs.length
+      ? [...new Set(mainContribs)]
+      : dj.artist && dj.artist.name
+      ? [String(dj.artist.name).trim()]
+      : [];
+    const isVA = artists.some((a) => /^(various|various artists)$/i.test(a));
+    if (isVA) artists = ["Various Artists"];
+
+    const rawDate = String(dj.release_date || "").trim();
+    const relDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) && !rawDate.startsWith("0000") ? rawDate : "";
+    const rawLabel = String(dj.label || "").trim();
+    const normLabel = normalizeLabel(rawLabel);
+
+    const normAlbArt = normSearchText(artists.join(" "));
+    const tracks = rawTrackList.map((t, idx) => {
+      const tArt = String((t.artist && t.artist.name) || "").trim();
+      const includeArt = tArt && (isVA || normSearchText(tArt) !== normAlbArt);
+      return {
+        disc: parseInt(t.disk_number || 1, 10) || 1,
+        track_number: parseInt(t.track_position || idx + 1, 10) || idx + 1,
+        title: String(t.title || "").trim(),
+        duration_sec: typeof t.duration === "number" && t.duration > 0 ? Math.round(t.duration) : null,
+        artists: includeArt ? [{ name: tArt, ncm_id: null, ncm_name: null, unlinked: true }] : [],
+      };
+    });
+
+    const [relType, rawType] = mapDeezerType(dj.record_type, tracks.length || dj.nb_tracks || 0, isVA);
+    const coverUrl = upgradeDeezerCoverUrl(dj.cover_xl || dj.cover_big || dj.cover_medium || null);
+    const canonicalUrl = String(dj.link || `https://www.deezer.com/album/${albumId}`).trim();
+
+    return {
+      platform: "Deezer",
+      platform_id: String(dj.id || albumId),
+      url: canonicalUrl,
+      title: String(dj.title || "").trim(),
+      artists,
+      release_date: relDate,
+      label: rawLabel,
+      normalized_label: normLabel,
+      release_type: relType,
+      raw_type: rawType,
+      is_various_artists: isVA,
+      is_first_release: false,
+      edition_note: `${notePrefix ? `${notePrefix} · ` : ""}Deezer${relDate ? ` · ${relDate}` : ""}`,
+      description: "",
+      tracks,
+      cover_url: coverUrl,
+    };
+  }
+
+  async function searchDeezer(album, artist, maxResults = 2) {
+    const hasArtist = !!(artist && artist.trim());
+    const q = `${artist || ""} ${album || ""}`.trim();
+    const hasCJK = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(q);
+    const preferEnglish = !hasCJK;
+    const results = [];
+    try {
+      const resp = await deezerGet(`/search/album?q=${encodeURIComponent(q)}&limit=10`, preferEnglish);
+      if (resp.status !== 200) return [[], `Deezer 搜索失败 (HTTP ${resp.status})`];
+      const sj = safeJsonParse(resp.text);
+      if (!sj || sj.error) return [[], sj && sj.error ? `Deezer 错误: ${sj.error.message || sj.error.code}` : null];
+
+      const hits = [];
+      const seenIds = new Set();
+      for (const item of sj.data || []) {
+        const aid = String(item.id || "");
+        if (!aid || seenIds.has(aid)) continue;
+        const tTitle = String(item.title || "").trim();
+        const tArt = String((item.artist && item.artist.name) || "").trim();
+        if (!tTitle || !albumMatchesQuery(album, tTitle)) continue;
+        if (hasArtist && !artistMatchesQuery(artist, tArt, tTitle)) continue;
+        seenIds.add(aid);
+        hits.push(aid);
+        if (hits.length >= maxResults) break;
+      }
+
+      const details = await Promise.all(hits.map((aid) => fetchDeezerAlbumDetail(aid, preferEnglish)));
+      for (const d of details) {
+        if (d) results.push(d);
+      }
+      return [results, null];
+    } catch (e) {
+      return [results, `Deezer 查询异常: ${e.message}`];
+    }
+  }
+
+  async function fetchDeezerByUrl(url) {
+    const raw = String(url || "").trim();
+    const m = raw.match(/deezer\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?album\/(\d+)/i);
+    if (!m) return [null, "无法识别 Deezer 专辑链接（需含 deezer.com/album/数字ID）"];
+    try {
+      const det = await fetchDeezerAlbumDetail(m[1], true, "直链解析");
+      if (!det) return [null, "获取 Deezer 专辑详情失败"];
+      return [det, null];
+    } catch (e) {
+      return [null, `解析 Deezer 链接异常: ${e.message}`];
+    }
+  }
+
   function buildCoverItemFromCandidate(c, keySuffix) {
     if (!c || !c.cover_url) return null;
     return {
@@ -2666,6 +2815,7 @@
     if (platform === "Spotify") return searchSpotify(album, artist, settings.spotify_client_id, settings.spotify_client_secret, 2);
     if (platform === "YouTube Music") return searchYouTubeMusic(album, artist, 2);
     if (platform === "Apple Music") return searchAppleMusic(album, artist, 2);
+    if (platform === "Deezer") return searchDeezer(album, artist, 2);
     if (platform === "MusicBrainz") return searchMusicBrainz(album, artist, 2);
     return [[], `未知平台 ${platform}`];
   }
@@ -2679,7 +2829,7 @@
 
     const hasSpotifyKey = !!(settings.spotify_client_id && settings.spotify_client_secret);
 
-    const [discogsRes, bcRes, spRes, ytmRes, amRes, mbRes] = await Promise.all([
+    const [discogsRes, bcRes, spRes, ytmRes, amRes, dzRes, mbRes] = await Promise.all([
       searchDiscogs(album, artist, settings.discogs_token, 3),
       searchBandcamp(album, artist, 2),
       hasSpotifyKey
@@ -2687,6 +2837,7 @@
         : Promise.resolve([[], null]),
       searchYouTubeMusic(album, artist, 2),
       searchAppleMusic(album, artist, 2),
+      searchDeezer(album, artist, 2),
       searchMusicBrainz(album, artist, 2),
     ]);
 
@@ -2713,6 +2864,7 @@
       Spotify: { platform: "Spotify", res: [finalSpItems, finalSpErr], unconfigured: !hasSpotifyKey && !spLinkedViaMb },
       "YouTube Music": { platform: "YouTube Music", res: ytmRes },
       "Apple Music": { platform: "Apple Music", res: amRes },
+      Deezer: { platform: "Deezer", res: dzRes },
       MusicBrainz: { platform: "MusicBrainz", res: mbRes },
     };
     const platformRuns = priorityOrder.map((p) => runByPlatform[p]).filter(Boolean);
@@ -2798,12 +2950,14 @@
       [rel, err] = await fetchYouTubeMusicByUrl(raw);
     } else if (low.includes("music.apple.com") || low.includes("itunes.apple.com")) {
       [rel, err] = await fetchAppleMusicByUrl(raw);
+    } else if (low.includes("deezer.com")) {
+      [rel, err] = await fetchDeezerByUrl(raw);
     } else if (low.includes("musicbrainz.org")) {
       [rel, err] = await fetchMusicBrainzByUrl(raw);
     } else if (low.includes("spotify.com")) {
       [rel, err] = await fetchSpotifyByUrl(raw, settings.spotify_client_id, settings.spotify_client_secret);
     } else {
-      return [null, null, "暂不支持该站点链接，目前支持 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / MusicBrainz"];
+      return [null, null, "暂不支持该站点链接，目前支持 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz"];
     }
     if (err || !rel) return [null, null, err || "未能解析到专辑信息"];
     const cover = buildCoverItemFromCandidate(rel, "url");
@@ -5383,9 +5537,15 @@
             <section class="card">
               <div class="card-header">
                 <h2>① 多平台查资料 & 候选对比</h2>
-                <div id="extCheckWrap" class="ext-check-wrap hidden">
-                  <button id="btnExtCheckMenu" type="button" class="btn btn-ghost btn-sm">🔗 去未命中平台核对 ▾</button>
-                  <div id="extCheckMenu" class="ext-check-menu hidden"></div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <div id="extCheckWrap" class="ext-check-wrap hidden">
+                    <button id="btnExtCheckMenu" type="button" class="btn btn-ghost btn-sm">🔗 去未命中平台核对 ▾</button>
+                    <div id="extCheckMenu" class="ext-check-menu hidden"></div>
+                  </div>
+                  <div id="otherRefWrap" class="ext-check-wrap hidden">
+                    <button id="btnOtherRefMenu" type="button" class="btn btn-secondary btn-sm">🌐 去其他参考平台核对 ▾</button>
+                    <div id="otherRefMenu" class="ext-check-menu hidden"></div>
+                  </div>
                 </div>
               </div>
               <div class="search-bar">
@@ -5394,7 +5554,7 @@
                 <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
               </div>
               <div class="direct-url-bar">
-                <input id="directReleaseUrl" type="text" placeholder="（可选）直接粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / MusicBrainz 专辑网址解析补充..." />
+                <input id="directReleaseUrl" type="text" placeholder="（可选）直接粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz 专辑网址解析补充..." />
                 <button id="btnParseDirectUrl" type="button" class="btn btn-secondary btn-sm">🔗 解析专辑直链</button>
               </div>
               <div id="searchStatus" class="status-msg"></div>
@@ -6187,6 +6347,7 @@
         Spotify: { url: `https://open.spotify.com/search/${enc}/albums`, note: "检索专辑" },
         "YouTube Music": { url: `https://music.youtube.com/search?q=${enc}`, note: "检索专辑" },
         "Apple Music": { url: `https://music.apple.com/us/search?term=${enc}`, note: "检索专辑" },
+        Deezer: { url: `https://www.deezer.com/search/${enc}/album`, note: "检索专辑" },
         MusicBrainz: { url: `https://musicbrainz.org/search?query=${enc}&type=release`, note: "检索发行版" },
       };
       const hitPlatforms = new Set((state.candidates || []).map((c) => c.platform));
@@ -6196,36 +6357,67 @@
         if (hitPlatforms.has(plat) || !urlMap[plat]) continue;
         items.push({ platform: plat, url: urlMap[plat].url, note: urlMap[plat].note });
       }
-      items.push({
-        platform: "RateYourMusic",
-        url: `https://rateyourmusic.com/search?searchterm=${enc}&searchtype=l`,
-        note: "核对分类 / 风格",
-      });
       return items;
+    }
+
+    function buildOtherRefItems() {
+      const { album, artist } = state.lastSearchQuery || {};
+      const q = `${artist || ""} ${album || ""}`.trim();
+      if (!q) return [];
+      const enc = encodeURIComponent(q);
+      return [
+        { platform: "RateYourMusic", url: `https://rateyourmusic.com/search?searchterm=${enc}&searchtype=l`, note: "核对分类 / 风格 / 首版" },
+        { platform: "AOTY", url: `https://www.albumoftheyear.org/search/albums/?q=${enc}`, note: "Album of The Year" },
+        { platform: "Beatport", url: `https://www.beatport.com/search?q=${enc}`, note: "俱乐部电子 / 厂牌" },
+        { platform: "Bleep", url: `https://bleep.com/search/query?q=${enc}`, note: "地下电子 / 实体版" },
+        { platform: "Juno", url: `https://www.junodownload.com/search/?q%5Ball%5D%5B%5D=${enc}`, note: "电子发行 / 黑胶数字" },
+      ];
     }
 
     function renderExtCheckMenu() {
       const wrap = $("extCheckWrap");
       const menu = $("extCheckMenu");
       const btn = $("btnExtCheckMenu");
-      if (!wrap || !menu || !btn) return;
-      const items = buildExtCheckItems();
-      if (!items.length) {
-        wrap.classList.add("hidden");
-        menu.classList.add("hidden");
-        return;
+      if (wrap && menu && btn) {
+        const items = buildExtCheckItems();
+        if (!items.length) {
+          wrap.classList.add("hidden");
+          menu.classList.add("hidden");
+        } else {
+          wrap.classList.remove("hidden");
+          btn.textContent = `🔗 去未命中平台核对 (${items.length}) ▾`;
+          menu.innerHTML = items
+            .map(
+              (it) =>
+                `<a class="ext-check-item" href="${escapeHtml(it.url)}" target="_blank" rel="noopener"><span>去 ${escapeHtml(it.platform)} 核对</span><span class="ext-check-tag">${escapeHtml(it.note)} ↗</span></a>`
+            )
+            .join("");
+          menu.querySelectorAll("a").forEach((a) => {
+            a.addEventListener("click", () => menu.classList.add("hidden"));
+          });
+        }
       }
-      wrap.classList.remove("hidden");
-      btn.textContent = `🔗 去未命中平台核对 (${items.length}) ▾`;
-      menu.innerHTML = items
-        .map(
-          (it) =>
-            `<a class="ext-check-item" href="${escapeHtml(it.url)}" target="_blank" rel="noopener"><span>去 ${escapeHtml(it.platform)} 核对</span><span class="ext-check-tag">${escapeHtml(it.note)} ↗</span></a>`
-        )
-        .join("");
-      menu.querySelectorAll("a").forEach((a) => {
-        a.addEventListener("click", () => menu.classList.add("hidden"));
-      });
+
+      const refWrap = $("otherRefWrap");
+      const refMenu = $("otherRefMenu");
+      if (refWrap && refMenu) {
+        const refItems = buildOtherRefItems();
+        if (!refItems.length) {
+          refWrap.classList.add("hidden");
+          refMenu.classList.add("hidden");
+        } else {
+          refWrap.classList.remove("hidden");
+          refMenu.innerHTML = refItems
+            .map(
+              (it) =>
+                `<a class="ext-check-item" href="${escapeHtml(it.url)}" target="_blank" rel="noopener"><span>去 ${escapeHtml(it.platform)} 核对</span><span class="ext-check-tag">${escapeHtml(it.note)} ↗</span></a>`
+            )
+            .join("");
+          refMenu.querySelectorAll("a").forEach((a) => {
+            a.addEventListener("click", () => refMenu.classList.add("hidden"));
+          });
+        }
+      }
     }
 
     function renderAlbumDescMenu() {
@@ -6401,7 +6593,7 @@
       if (!album) { alert("请输入专辑名"); return; }
       state.lastSearchQuery = { album, artist };
       $("btnSearch").disabled = true;
-      $("searchStatus").textContent = "正在并发检索 Discogs、Bandcamp、Spotify、YouTube Music、Apple Music（全区服）、MusicBrainz...";
+      $("searchStatus").textContent = "正在并发检索 Discogs、Bandcamp、Spotify、YouTube Music、Apple Music（全区服）、Deezer、MusicBrainz...";
       $("platformStatusBar").classList.add("hidden");
       $("searchErrors").classList.add("hidden");
       try {
@@ -6443,7 +6635,7 @@
 
     async function parseDirectUrl() {
       const url = $("directReleaseUrl").value.trim();
-      if (!url) { alert("请先粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / MusicBrainz 专辑链接"); return; }
+      if (!url) { alert("请先粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz 专辑链接"); return; }
       $("btnParseDirectUrl").disabled = true;
       $("searchStatus").textContent = "正在解析专辑直链...";
       try {
@@ -7410,6 +7602,7 @@
       Spotify: "流媒体标准曲目、厂牌与发行日期",
       "YouTube Music": "零密钥 / 1400px 封面 / 完整曲目 / 真实厂牌与简介",
       "Apple Music": "零密钥 / 自动全区服检索 / 1500px 封面",
+      Deezer: "零密钥 / 干净厂牌与精确发行日 / 1400px 封面",
       MusicBrainz: "社区精确发行日期 / 关联链接",
     };
 
@@ -7623,7 +7816,13 @@
 
     $("btnExtCheckMenu").addEventListener("click", (e) => {
       e.stopPropagation();
+      $("otherRefMenu").classList.add("hidden");
       $("extCheckMenu").classList.toggle("hidden");
+    });
+    $("btnOtherRefMenu").addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("extCheckMenu").classList.add("hidden");
+      $("otherRefMenu").classList.toggle("hidden");
     });
     $("btnAlbumDescMenu").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -7642,6 +7841,7 @@
       if (!$("albumTitleLabelRow").contains(e.target)) $("albumTitleFmtMenu").classList.add("hidden");
       if (!$("subtitlePresetWrap").contains(e.target)) $("subtitlePresetMenu").classList.add("hidden");
       if (!$("extCheckWrap").contains(e.target)) $("extCheckMenu").classList.add("hidden");
+      if (!$("otherRefWrap").contains(e.target)) $("otherRefMenu").classList.add("hidden");
       if (!$("albumDescWrap").contains(e.target)) $("albumDescMenu").classList.add("hidden");
     });
 
