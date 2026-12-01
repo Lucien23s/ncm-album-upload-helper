@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.28
+// @version      2.0.29
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -3802,6 +3802,68 @@
     return null;
   }
 
+  const NCM_ARTIST_ALBUM_EP_CACHE = new Map();
+
+  function countNcmArtistAlbumsAndEps(hotAlbums) {
+    let albumCount = 0;
+    let epCount = 0;
+    for (const item of hotAlbums || []) {
+      if (!item) continue;
+      const t = String(item.type || "").trim().toLowerCase();
+      const sz = parseInt(item.size || 0, 10) || 0;
+      if (t === "专辑" || t === "album") {
+        albumCount += 1;
+      } else if (t === "ep") {
+        epCount += 1;
+      } else if (t === "ep/single" && sz >= 3) {
+        // Legacy NetEase combined type: treat 3+ tracks as EP, 1-2 tracks as Single (excluded)
+        epCount += 1;
+      }
+    }
+    return { albumCount, epCount, totalAlbumEp: albumCount + epCount };
+  }
+
+  async function fetchNcmArtistAlbumEpCounts(artistId) {
+    const aid = String(artistId || "").trim();
+    if (!aid) return { albumCount: 0, epCount: 0, totalAlbumEp: 0, hasMore: false, ok: false };
+    if (NCM_ARTIST_ALBUM_EP_CACHE.has(aid)) {
+      return NCM_ARTIST_ALBUM_EP_CACHE.get(aid);
+    }
+    try {
+      const data1 = await ncmApiFetchJson(`/api/artist/albums/${aid}?limit=1000&offset=0`, { timeout: 7000 });
+      if (!data1 || !Array.isArray(data1.hotAlbums)) {
+        return { albumCount: 0, epCount: 0, totalAlbumEp: 0, hasMore: false, ok: false };
+      }
+      let allAlbums = data1.hotAlbums.slice();
+      let hasMore = !!data1.more;
+      if (hasMore && allAlbums.length >= 1000) {
+        const data2 = await ncmApiFetchJson(`/api/artist/albums/${aid}?limit=1000&offset=${allAlbums.length}`, { timeout: 7000 });
+        if (data2 && Array.isArray(data2.hotAlbums) && data2.hotAlbums.length) {
+          allAlbums = allAlbums.concat(data2.hotAlbums);
+          hasMore = !!data2.more;
+        }
+      }
+      const counts = countNcmArtistAlbumsAndEps(allAlbums);
+      const result = { ...counts, hasMore, ok: true };
+      NCM_ARTIST_ALBUM_EP_CACHE.set(aid, result);
+      return result;
+    } catch (_) {
+      return { albumCount: 0, epCount: 0, totalAlbumEp: 0, hasMore: false, ok: false };
+    }
+  }
+
+  async function runWithConcurrency(items, concurrency, fn) {
+    const list = Array.from(items || []);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, list.length) }, async () => {
+      while (cursor < list.length) {
+        const idx = cursor++;
+        await fn(list[idx], idx);
+      }
+    });
+    await Promise.all(workers);
+  }
+
   async function fetchNcmArtistWorks(artistId) {
     try {
       const data = await ncmApiFetchJson(`/api/v1/artist/${artistId}`, { timeout: 5000 });
@@ -3847,6 +3909,11 @@
       alias: art.alias || [],
       avatar: art.img1v1Url || art.picUrl || "",
       album_size: parseInt(art.albumSize || 0, 10) || 0,
+      album_count: 0,
+      ep_count: 0,
+      album_ep_total: 0,
+      album_ep_more: false,
+      album_ep_ok: false,
       music_size: parseInt(art.musicSize || 0, 10) || 0,
       sample_works: [],
       url: `https://music.163.com/#/artist?id=${aid}`,
@@ -3859,11 +3926,19 @@
 
     if (/^\d+$/.test(q)) {
       try {
-        const data = await ncmApiFetchJson(`/api/v1/artist/${q}`, { timeout: 10000 });
+        const [data, epStats] = await Promise.all([
+          ncmApiFetchJson(`/api/v1/artist/${q}`, { timeout: 10000 }),
+          fetchNcmArtistAlbumEpCounts(q),
+        ]);
         if (data) {
           const art = data.artist || {};
           if (art.id) {
             const c = toNcmCandidate(art);
+            c.album_count = epStats.albumCount;
+            c.ep_count = epStats.epCount;
+            c.album_ep_total = epStats.totalAlbumEp;
+            c.album_ep_more = epStats.hasMore;
+            c.album_ep_ok = epStats.ok;
             c.sample_works = (data.hotSongs || [])
               .slice(0, 4)
               .map((s) => String(s.name || "").trim())
@@ -3919,12 +3994,41 @@
       items = arts.slice(0, pageSize).map(toNcmCandidate);
     }
 
-    // Enrich current page with sample works concurrently
-    await Promise.all(
-      items.map(async (c) => {
-        c.sample_works = await fetchNcmArtistWorks(c.id);
-      })
-    );
+    // Enrich current page concurrently (capped at 6 workers) with sample works & exact Album/EP counts (excluding Singles!)
+    await runWithConcurrency(items, 6, async (c) => {
+      const [works, epStats] = await Promise.all([
+        fetchNcmArtistWorks(c.id),
+        fetchNcmArtistAlbumEpCounts(c.id),
+      ]);
+      c.sample_works = works;
+      c.album_count = epStats.albumCount;
+      c.ep_count = epStats.epCount;
+      c.album_ep_total = epStats.totalAlbumEp;
+      c.album_ep_more = epStats.hasMore;
+      c.album_ep_ok = epStats.ok;
+    });
+
+    // On page 1, re-rank exact-name/alias matches by REAL Album+EP count (so real artists outrank AI single spammers!)
+    if (page === 1 && items.length > 1) {
+      const qLow = q.toLowerCase();
+      const tierOf = (c) => {
+        const nm = String(c.name || "").trim().toLowerCase();
+        const als = (c.alias || []).map((x) => String(x).trim().toLowerCase());
+        if (nm === qLow) return 0;
+        if (als.includes(qLow)) return 1;
+        return 2;
+      };
+      items = items
+        .map((c, idx) => ({ c, idx, tier: tierOf(c) }))
+        .sort((a, b) => {
+          if (a.tier !== b.tier) return a.tier - b.tier;
+          if (a.tier <= 1 && a.c.album_ep_ok && b.c.album_ep_ok && b.c.album_ep_total !== a.c.album_ep_total) {
+            return b.c.album_ep_total - a.c.album_ep_total;
+          }
+          return a.idx - b.idx;
+        })
+        .map((x) => x.c);
+    }
 
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     return { items, total, page, page_size: pageSize, total_pages: totalPages };
@@ -5181,6 +5285,26 @@
     return "";
   }
 
+  function autoParenthesizeMixSuffix(title) {
+    const s = String(title || "").trim();
+    if (!s || /[(\[]/.test(s)) return s;
+
+    // 1) Explicit dash separator before any version / remix / dub / edit phrase (e.g. "Angel - Matt Darey Remix")
+    const dashRe = /^(.+?)\s+[-–—]{1,2}\s+([^–—]+?\b(?:original\s+mix|original\s+version|original\s+edit|radio\s+edit|radio\s+mix|radio\s+version|single\s+edit|single\s+mix|single\s+version|album\s+version|album\s+mix|extended\s+mix|extended\s+version|extended\s+dub|club\s+mix|club\s+dub|vocal\s+mix|dub\s+mix|dub\s+version|instrumental(?:\s+mix|\s+version)?|a\s*cappella|acapella|bonus\s+track|acoustic(?:\s+version)?|live|demo|remaster(?:ed)?|mix|remix|dub|edit|rework|refix|bootleg|vip|version))$/i;
+    const md = s.match(dashRe);
+    if (md && md[1].trim() && md[2].trim()) {
+      return `${md[1].trim()} (${md[2].trim()})`;
+    }
+
+    // 2) Well-known multi-word / fixed mix & version suffixes without dash (e.g. "Angel Original Mix", "Track Radio Mix", "Song Club Dub", "Angel Edit")
+    const fixedSuffixRe = /^(.+?)\s+((?:(?:original|radio|single|album|extended|club|vocal|deep|tech|acid|hard|dark|progressive|trance|house|ambient|acoustic|live|vip|short|long|full|main|alternate|alternative|bonus|special|classic|final|rough|clean|dirty|explicit|unedited|uncut|7"|12"|instrumental)\s+(?:(?:original|club|extended|radio|vocal)\s+)?(?:mix|remix|dub|edit|version|rework))|(?:original\s+mix|original\s+version|original\s+edit|radio\s+edit|radio\s+mix|radio\s+version|single\s+edit|single\s+mix|album\s+version|extended\s+mix|extended\s+version|club\s+mix|club\s+dub|vocal\s+mix|dub\s+mix|dub\s+version|bonus\s+track|a\s+cappella|acapella|instrumental|remastered|remaster|remix|edit|dub))$/i;
+    const mf = s.match(fixedSuffixRe);
+    if (mf && mf[1].trim() && mf[2].trim()) {
+      return `${mf[1].trim()} (${mf[2].trim()})`;
+    }
+    return s;
+  }
+
   function formatLocalFilenameAsTitle(af, context = {}) {
     if (!af) return "";
     const rawStem = getStem(af.file_name || "").trim();
@@ -5243,7 +5367,23 @@
       if (!changed) break;
     }
 
-    // 4) Replace underscores, normalize stray leading/trailing dashes & parenthesis spacing
+    // 4) Decode Scene double-underscore parentheses BEFORE collapsing underscores
+    //    e.g. "angel__original_mix" / "angel__four_four_mix__" -> "angel (original_mix)" / "angel (four_four_mix)"
+    if (!/[(\[]/.test(s) && s.includes("__")) {
+      const wrapped = s.match(/^(.+?)\s*_{2,}\s*([^_](?:.*?[^_])?)\s*_{2,}$/);
+      if (wrapped && wrapped[1].trim() && wrapped[2].trim()) {
+        s = `${wrapped[1].trim()} (${wrapped[2].trim()})`;
+      } else {
+        const dIdx = s.indexOf("__");
+        const head = s.slice(0, dIdx).trim();
+        const tail = s.slice(dIdx + 2).replace(/^_+|_+$/g, "").trim();
+        if (head && tail) {
+          s = `${head} (${tail})`;
+        }
+      }
+    }
+
+    // 5) Replace underscores, normalize stray leading/trailing dashes & parenthesis spacing
     s = s
       .replace(/_+/g, " ")
       .replace(/^[\s\-–—.]+/, "")
@@ -5257,7 +5397,10 @@
 
     if (!s) return String(af.tag_title || rawStem).trim();
 
-    // 5) If filename was pure lowercase scene style (contains Latin letters & zero uppercase letters), format cleanly
+    // 6) Auto-parenthesize common Mix / Remix / Dub / Edit / Radio Mix suffixes when not yet wrapped
+    s = autoParenthesizeMixSuffix(s);
+
+    // 7) If filename was pure lowercase scene style (contains Latin letters & zero uppercase letters), format cleanly
     if (/[a-z]/.test(s) && !/[A-Z]/.test(s)) {
       s = formatTrackTitle(s, context.formatMode || "title_all", context.customUpperWords || "");
     }
@@ -7217,7 +7360,7 @@
     .btn-active { background: #1f2430 !important; color: #fff !important; border-color: #1f2430 !important; }
 
     .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: start; }
-    .form-grid-row1 { display: grid; grid-template-columns: minmax(205px, 1.25fr) minmax(105px, 0.52fr) minmax(255px, 1.38fr) minmax(150px, 0.85fr); gap: 12px; align-items: start; }
+    .form-grid-row1 { display: grid; grid-template-columns: minmax(200px, 1.22fr) minmax(102px, 0.5fr) minmax(270px, 1.44fr) minmax(148px, 0.84fr); gap: 12px; align-items: start; }
     .form-grid-row2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; margin-top: 12px; }
     @media (max-width: 860px) {
       .form-grid-row1 { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
@@ -7292,8 +7435,14 @@
     .cand-nowrap a { white-space: nowrap !important; display: inline-block; }
     .cand-type-cell { width: 120px; max-width: 135px; }
     .cand-type-raw { font-size: 11px; color: #94a3b8; line-height: 1.35; margin-top: 2px; word-break: break-word; }
-    .cand-link-stack { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 4px; }
-    .cand-link-stack a { white-space: nowrap; }
+    .cand-link-stack {
+      display: grid; grid-template-rows: 15px auto 15px; justify-items: center; align-items: center;
+      row-gap: 2px; width: 100%;
+    }
+    .cand-link-stack a { white-space: nowrap; font-size: 12px; line-height: 15px; height: 15px; display: inline-block; }
+    .cand-link-spacer { display: block; height: 15px; width: 1px; pointer-events: none; }
+    .cand-center-cell { text-align: center !important; }
+    #candidatesWrap > .data-table > thead > tr > th { text-align: center; }
     .field-err-hint { margin-top: 4px; font-size: 12px; color: #dc2626; font-weight: 600; line-height: 1.4; }
     .input-invalid { border-color: #ef4444 !important; background: #fef2f2 !important; }
     .modal-sec-title { font-weight: 700; margin: 6px 0 2px; color: #9a3412; }
@@ -7897,7 +8046,7 @@
                 <div class="field">
                   <div class="label-row">
                     <label>* 发行公司</label>
-                    <button id="btnSetNoLabel" type="button" class="btn btn-ghost btn-xs">无厂牌发行一键设为 No Label</button>
+                    <button id="btnSetNoLabel" type="button" class="btn btn-ghost btn-xs">对无厂牌发行一键填入 No Label</button>
                   </div>
                   <input id="fCompany" type="text" placeholder="厂牌 / 发行公司（无厂牌可点击上方按钮）" />
                 </div>
@@ -8037,7 +8186,7 @@
                       <th style="width:52px;">碟号</th>
                       <th style="width:52px;">曲序</th>
                       <th style="min-width:170px;">标准歌曲名（将填入网易云）</th>
-                      <th style="width:58px;">时长</th>
+                      <th id="tracksDurationHeader" style="width:68px;white-space:nowrap;">官方时长</th>
                       <th style="min-width:215px;">单曲艺人（VA / 合作曲可精准绑定）</th>
                       <th style="min-width:124px;">语种</th>
                       <th style="min-width:140px;">曲风</th>
@@ -9746,7 +9895,7 @@
         }
         const typeValHtml = `<div>${escapeHtml(normType)}</div>${c.raw_type ? `<div class="cand-type-raw">${escapeHtml(c.raw_type)}</div>` : ""}`;
         const linkCellHtml = c.url
-          ? `<div class="cand-link-stack"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">查看</a><button type="button" class="field-use-btn" data-use="url" title="另起一行添加此链接到资料来源（不覆盖已有内容）">添加至参考资料</button></div>`
+          ? `<div class="cand-link-stack"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">查看</a><button type="button" class="field-use-btn" data-use="url" title="另起一行添加此链接到资料来源（不覆盖已有内容）">添加至参考资料</button><span class="cand-link-spacer" aria-hidden="true"></span></div>`
           : `<span style="color:#94a3b8;">-</span>`;
         tr.innerHTML = `
           <td><strong>${escapeHtml(c.platform)}</strong><div style="font-size:11px;color:#667085">${escapeHtml(c.edition_note || "")}</div>${matchRowHtml}</td>
@@ -9756,8 +9905,8 @@
           <td>${cellWithUse(escapeHtml(c.label || "-"), "label", !!c.label)}</td>
           <td class="cand-type-cell">${cellWithUse(typeValHtml, "release_type", !!c.release_type, "用", "仅选用此字段", false)}</td>
           <td class="cand-nowrap">${tracksCellHtml}</td>
-          <td class="cand-nowrap">${linkCellHtml}</td>
-          <td class="cand-nowrap"><button type="button" class="btn btn-secondary btn-xs" data-use-all="1">全选用</button></td>`;
+          <td class="cand-nowrap cand-center-cell">${linkCellHtml}</td>
+          <td class="cand-nowrap cand-center-cell"><button type="button" class="btn btn-secondary btn-xs" data-use-all="1">全选用</button></td>`;
         tr.querySelectorAll("button[data-use]").forEach((btn) => {
           btn.addEventListener("click", () => applyCandidateField(idx, btn.dataset.use, btn));
         });
@@ -10028,6 +10177,11 @@
           : "请先导入本地音频文件夹";
       }
       if (localCheck) localCheck.textContent = isLocalMode ? "✓" : "";
+
+      const durTh = $("tracksDurationHeader");
+      if (durTh) {
+        durTh.textContent = isLocalMode ? "本地时长" : "官方时长";
+      }
 
       if (isRefMode) {
         bar.classList.add("ref-active");
@@ -10732,17 +10886,20 @@
           renderUnlinkedFooter(q, false);
           return;
         }
-        $("ncmArtistSummary").textContent = `共找到 ${data.total} 位相关艺人，当前第 ${data.page} / ${data.total_pages} 页${data.page === 1 ? "（完全同名艺人已自动置顶）" : ""}`;
+        $("ncmArtistSummary").textContent = `共找到 ${data.total} 位相关艺人，当前第 ${data.page} / ${data.total_pages} 页${data.page === 1 ? "（完全同名艺人已按专辑/EP数自动置顶）" : ""}`;
         $("ncmArtistSummary").classList.remove("hidden");
         $("ncmArtistResults").innerHTML = "";
         data.items.forEach((c) => {
           const row = document.createElement("div");
           row.className = "artist-result-row";
-          const works = c.sample_works.length ? `代表作：${c.sample_works.join(" / ")}` : `专辑数：${c.album_size}`;
+          const countTag = c.album_ep_ok
+            ? `专辑: ${c.album_count}${c.album_ep_more ? "+" : ""} · EP: ${c.ep_count}${c.album_ep_more ? "+" : ""}`
+            : "专辑/EP: 获取失败";
+          const works = c.sample_works.length ? `代表作：${c.sample_works.join(" / ")}` : "暂无热门代表作";
           row.innerHTML = `
             <img src="${escapeHtml(c.avatar)}" alt="" />
             <div class="artist-result-info">
-              <div class="artist-result-name">${escapeHtml(c.name)} <span style="font-size:12px;color:#667085">ID: ${escapeHtml(c.id)} · 专辑数: ${c.album_size}</span></div>
+              <div class="artist-result-name">${escapeHtml(c.name)} <span style="font-size:12px;color:#667085">ID: ${escapeHtml(c.id)} · ${escapeHtml(countTag)}</span></div>
               <div class="artist-result-sub">${escapeHtml(works)}</div>
               <div class="artist-result-sub"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">打开网易云艺人主页核实 ↗</a></div>
             </div>
