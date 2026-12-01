@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.20
+// @version      2.0.21
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1141,21 +1141,32 @@
     return [1, fallbackIdx];
   }
 
-  async function discogsGet(url, headers, retries = 2) {
+  function parseDiscogsRateRemaining(headersStr) {
+    const m = String(headersStr || "").match(/^x-discogs-ratelimit-remaining:\s*(\d+)/im);
+    return m ? parseInt(m[1], 10) : null;
+  }
+
+  async function discogsGet(url, headers, retries = 2, abortOn429 = false) {
     let resp = null;
     for (let i = 0; i <= retries; i++) {
       resp = await gmRequest(url, { headers, timeout: 15000 });
+      if (resp.status === 429 && abortOn429) return resp;
       if (resp.status !== 429 && resp.status !== 502 && resp.status !== 503 && resp.status !== 504) return resp;
       if (i < retries) await sleep(1500 * (i + 1));
     }
     return resp;
   }
 
-  async function fetchDiscogsReleaseDetail(releaseId, headers, isFirst, editionNote) {
-    const resp = await discogsGet(`https://api.discogs.com/releases/${releaseId}`, headers);
-    if (resp.status !== 200) return null;
+  async function fetchDiscogsReleaseDetail(releaseId, headers, isFirst, editionNote, abortOn429 = false) {
+    const resp = await discogsGet(`https://api.discogs.com/releases/${releaseId}`, headers, abortOn429 ? 0 : 2, abortOn429);
+    const rateRemaining = parseDiscogsRateRemaining(resp && resp.headers);
+    if (!resp || resp.status !== 200) {
+      return abortOn429 ? { detail: null, status: resp ? resp.status : 0, rateRemaining } : null;
+    }
     const data = safeJsonParse(resp.text);
-    if (!data) return null;
+    if (!data) {
+      return abortOn429 ? { detail: null, status: resp.status, rateRemaining } : null;
+    }
 
     let artists = (data.artists || [])
       .map((a) => cleanDiscogsArtist(a.name))
@@ -1204,7 +1215,7 @@
     const fmts = (data.formats || []).map((f) => f.name).filter(Boolean).join("/");
     const note = [editionNote, data.country || "", fmts, relDate].filter(Boolean).join(" · ");
 
-    return {
+    const detailObj = {
       platform: "Discogs",
       platform_id: String(releaseId),
       url: data.uri || `https://www.discogs.com/release/${releaseId}`,
@@ -1222,6 +1233,7 @@
       tracks,
       cover_url: coverUrl,
     };
+    return abortOn429 ? { detail: detailObj, status: 200, rateRemaining } : detailObj;
   }
 
   function parseDiscogsVersionYear(released) {
@@ -1315,27 +1327,240 @@
     return out;
   }
 
-  async function fetchDiscogsMasterOrderedVersions(masterId, headers) {
+  function parseDiscogsFormatDiscCount(formatStr) {
+    const s = String(formatStr || "");
+    const m = s.match(/(\d+)\s*[x×]\s*(?:cd|vinyl|lp|file|sacd|cassette|12"|7"|disc|all media)/i);
+    if (m) return Math.max(1, Math.min(20, parseInt(m[1], 10) || 1));
+    const m2 = s.match(/\b(\d+)\s*(?:cd|lp|disc)s?\b/i);
+    if (m2) return Math.max(1, Math.min(20, parseInt(m2[1], 10) || 1));
+    return 1;
+  }
+
+  function normCatno(s) {
+    return String(s || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  }
+
+  function scoreDiscogsVersionMeta(v, localProfile) {
+    if (!v || !localProfile) return 0;
+    let score = 0;
+    const fmt = String(v.format || "");
+    const major = Array.isArray(v.major_formats) ? v.major_formats.join(" ") : "";
+    const title = String(v.title || "");
+    const country = String(v.country || "");
+    const label = String(v.label || "");
+    const catno = String(v.catno || "");
+    const metaText = `${title} ${fmt} ${major} ${country}`.toLowerCase();
+
+    // 1) Catalog number match (strongest signal!)
+    const vCat = normCatno(catno);
+    let catMatched = false;
+    if (vCat && vCat.length >= 4 && localProfile.catnoCandidates && localProfile.catnoCandidates.length) {
+      for (const c of localProfile.catnoCandidates) {
+        const nc = normCatno(c);
+        if (!nc || nc.length < 4) continue;
+        if (vCat === nc || (nc.length >= 5 && (vCat.includes(nc) || nc.includes(vCat)))) {
+          score += 100;
+          catMatched = true;
+          break;
+        }
+      }
+    }
+
+    // 2) Label match
+    if (localProfile.label && label) {
+      const nl = normSearchText(localProfile.label);
+      const vl = normSearchText(label);
+      if (nl && vl && (nl === vl || nl.includes(vl) || vl.includes(nl))) {
+        score += 35;
+      }
+    }
+
+    // 3) Release year match
+    const vy = parseDiscogsVersionYear(v.released);
+    if (localProfile.year && vy < 9999) {
+      const yDiff = Math.abs(vy - localProfile.year);
+      if (yDiff === 0) score += 30;
+      else if (yDiff === 1) score += 12;
+    }
+
+    // 4) Disc count & format suitability
+    const vDiscs = parseDiscogsFormatDiscCount(fmt);
+    const locDiscs = Math.max(1, Number(localProfile.discCount) || 1);
+    if (locDiscs > 1) {
+      if (vDiscs === locDiscs) score += 32;
+      else if (vDiscs > 1) score += 12;
+      else if (/\b(?:deluxe|expanded|box set|special|anniversary|collector|bonus|complete)\b/i.test(metaText)) score += 14;
+      else score -= 15;
+    } else {
+      if (vDiscs === 1 && /\b(?:cd|file|flac|wav|alac|lp|vinyl|album)\b/i.test(metaText)) score += 10;
+      if (/\b(?:dvd|blu-?ray|vhs|cassette|7"|flexi-?disc|shellac|8-track)\b/i.test(metaText)) score -= 18;
+      if (vDiscs >= 3 && (localProfile.trackCount || 0) <= 22) score -= 14;
+    }
+
+    // 5) Edition keywords & country hints
+    let kwBonus = 0;
+    for (const kw of localProfile.keywords || []) {
+      if (kw === "digital" && /\b(?:file|flac|wav|mp3|alac|web|digital)\b/i.test(metaText)) kwBonus += 18;
+      else if (kw === "vinyl" && /\b(?:vinyl|lp)\b/i.test(metaText)) kwBonus += 14;
+      else if (kw === "cd" && /\bcd\b/i.test(metaText)) kwBonus += 10;
+      else if (metaText.includes(kw)) kwBonus += 22;
+    }
+    score += Math.min(45, kwBonus);
+
+    if (country && (localProfile.countries || []).some((c) => country.toLowerCase().includes(c.toLowerCase()))) {
+      score += 20;
+    }
+
+    // 6) Penalize unofficial/promo unless exact catalog matched
+    if (!catMatched) {
+      if (/\b(?:unofficial|bootleg|counterfeit)\b/i.test(fmt)) score -= 25;
+      if (/\b(?:promo|advance|test pressing|white label|acetate|sampler|mispress)\b/i.test(fmt)) score -= 20;
+    }
+    return score;
+  }
+
+  function discogsVersionArchetype(v) {
+    const fmt = String(v.format || "").toLowerCase();
+    const title = String(v.title || "").toLowerCase();
+    const country = String(v.country || "").toLowerCase();
+    const text = `${title} ${fmt}`;
+    const discMult = parseDiscogsFormatDiscCount(fmt);
+    const fmtBucket = /\b(?:file|flac|wav|alac|mp3)\b/.test(fmt)
+      ? "file"
+      : /\b(?:cd|sacd|hdcd)\b/.test(fmt)
+      ? "cd"
+      : /\b(?:vinyl|lp|12"|10"|7")\b/.test(fmt)
+      ? "vinyl"
+      : "other";
+    const edBucket = /\b(?:box set)\b/.test(text)
+      ? "box"
+      : /\b(?:deluxe|expanded|super deluxe|complete|collector|anniversary|special edition)\b/.test(text)
+      ? "deluxe"
+      : /\b(?:bonus)\b/.test(text) || country === "japan"
+      ? "japan_bonus"
+      : /\b(?:remaster(?:ed)?)\b/.test(text)
+      ? "remaster"
+      : /\b(?:reissue|repress)\b/.test(text)
+      ? "reissue"
+      : "standard";
+    const y = parseDiscogsVersionYear(v.released);
+    const yBucket = y < 9999 ? Math.floor(y / 5) * 5 : 0;
+    return `${discMult}|${fmtBucket}|${edBucket}|${yBucket}`;
+  }
+
+  function selectDiscogsVersionsForLocalMatch(masterDetail, versions, localProfile, maxProbes = 8) {
+    const canonical = rankDiscogsMasterVersions(masterDetail, versions);
+    if (!canonical.length) return [];
+    const cap = Math.max(1, maxProbes);
+    const picked = [];
+    const pickedIds = new Set();
+
+    // Slot #1: Always keep canonical First Edition so first-release date/label is never lost!
+    const first = canonical[0];
+    picked.push({
+      ...first,
+      isCanonicalFirst: true,
+      metaScore: scoreDiscogsVersionMeta(first.version, localProfile),
+    });
+    pickedIds.add(first.id);
+    if (picked.length >= cap) return picked;
+
+    const rest = canonical.slice(1).map((entry, idx) => ({
+      ...entry,
+      isCanonicalFirst: false,
+      metaScore: scoreDiscogsVersionMeta(entry.version, localProfile),
+      archetype: discogsVersionArchetype(entry.version),
+      canonicalIdx: idx + 1,
+    }));
+    rest.sort((a, b) => (b.metaScore - a.metaScore) || (a.canonicalIdx - b.canonicalIdx));
+
+    // Round 1: Pick the highest-scoring version per distinct edition archetype (prevents 8 identical regional CDs!)
+    const seenArchetypes = new Set([discogsVersionArchetype(first.version)]);
+    const leftovers = [];
+    for (const item of rest) {
+      if (picked.length >= cap) break;
+      if (pickedIds.has(item.id)) continue;
+      if (!seenArchetypes.has(item.archetype)) {
+        seenArchetypes.add(item.archetype);
+        pickedIds.add(item.id);
+        picked.push(item);
+      } else {
+        leftovers.push(item);
+      }
+    }
+
+    // Round 2: Fill remaining slots with next highest-scoring versions
+    for (const item of leftovers) {
+      if (picked.length >= cap) break;
+      if (pickedIds.has(item.id)) continue;
+      pickedIds.add(item.id);
+      picked.push(item);
+    }
+    return picked;
+  }
+
+  async function fetchDiscogsMasterOrderedVersions(masterId, headers, wantExtended = false) {
     const [mr, vr] = await Promise.all([
       discogsGet(`https://api.discogs.com/masters/${masterId}`, headers).catch(() => null),
       discogsGet(
-        `https://api.discogs.com/masters/${masterId}/versions?sort=released&sort_order=asc&per_page=25`,
+        `https://api.discogs.com/masters/${masterId}/versions?sort=released&sort_order=asc&per_page=${wantExtended ? 100 : 25}`,
         headers
       ).catch(() => null),
     ]);
     const masterDetail = mr && mr.status === 200 ? safeJsonParse(mr.text) : null;
-    const versions = vr && vr.status === 200 ? ((safeJsonParse(vr.text) || {}).versions || []) : [];
+    const vJson = vr && vr.status === 200 ? safeJsonParse(vr.text) || {} : {};
+    let versions = Array.isArray(vJson.versions) ? vJson.versions.slice() : [];
+    const totalVersions = Number((vJson.pagination && vJson.pagination.items) || versions.length);
+    const totalPages = Number((vJson.pagination && vJson.pagination.pages) || 1);
+    let rateRemaining = parseDiscogsRateRemaining(vr && vr.headers);
+    if (rateRemaining === null) rateRemaining = parseDiscogsRateRemaining(mr && mr.headers);
+
+    // If Master has >100 versions and we are in local-match mode, also grab the latest 100 versions (desc)
+    // to cover recent Remaster / Deluxe / Anniversary / Digital editions — just 1 extra call!
+    if (wantExtended && totalPages > 1 && (rateRemaining === null || rateRemaining > 8)) {
+      const vrLatest = await discogsGet(
+        `https://api.discogs.com/masters/${masterId}/versions?sort=released&sort_order=desc&per_page=100`,
+        headers,
+        0,
+        true
+      ).catch(() => null);
+      if (vrLatest) {
+        const rem2 = parseDiscogsRateRemaining(vrLatest.headers);
+        if (rem2 !== null) rateRemaining = rem2;
+        if (vrLatest.status === 200) {
+          const latestList = (safeJsonParse(vrLatest.text) || {}).versions || [];
+          const seen = new Set(versions.map((v) => Number(v.id)));
+          for (const lv of latestList) {
+            if (lv && lv.id && !seen.has(Number(lv.id))) {
+              seen.add(Number(lv.id));
+              versions.push(lv);
+            }
+          }
+        }
+      }
+    }
+
     const ranked = rankDiscogsMasterVersions(masterDetail, versions);
-    return { ranked, status: vr ? vr.status : mr ? mr.status : 0 };
+    return {
+      ranked,
+      masterDetail,
+      versions,
+      totalVersions: Math.max(totalVersions, versions.length),
+      indexedVersions: versions.length,
+      rateRemaining,
+      status: vr ? vr.status : mr ? mr.status : 0,
+    };
   }
 
-  async function searchDiscogs(album, artist, token, maxResults = 3) {
-    const headers = { "User-Agent": "NCMAlbumUploadHelper/2.0.5" };
-    if (token && token.trim()) {
+  async function searchDiscogs(album, artist, token, maxResults = 3, localContext = null) {
+    const hasToken = !!(token && token.trim());
+    const headers = { "User-Agent": "NCMAlbumUploadHelper/2.0.21" };
+    if (hasToken) {
       headers.Authorization = `Discogs token=${token.trim()}`;
     }
 
-    const qs = new URLSearchParams({ q: `${artist} ${album}`.trim(), per_page: "8" });
+    const hasLocal = !!(localContext && localContext.files && localContext.files.length);
+    const qs = new URLSearchParams({ q: `${artist} ${album}`.trim(), per_page: hasLocal ? "15" : "8" });
     if (artist) {
       qs.set("artist", artist);
       qs.set("release_title", album);
@@ -1343,53 +1568,218 @@
 
     const results = [];
     const seenIds = new Set();
+    const probeStats = hasLocal
+      ? {
+          enabled: true,
+          totalVersions: 0,
+          indexedVersions: 0,
+          probedCount: 0,
+          maxProbes: hasToken ? 12 : 6,
+          earlyStopped: false,
+          stoppedByRateLimit: false,
+        }
+      : null;
+
     try {
       let resp = await discogsGet(`https://api.discogs.com/database/search?${qs.toString()}`, headers);
-      if (resp.status === 401) return [[], "Discogs Token 无效或未授权，请在设置页检查"];
-      if (resp.status !== 200) return [[], `Discogs 搜索失败 (HTTP ${resp.status})`];
+      if (resp.status === 401) return [[], "Discogs Token 无效或未授权，请在设置页检查", probeStats];
+      if (resp.status !== 200) return [[], `Discogs 搜索失败 (HTTP ${resp.status})`, probeStats];
 
+      let rateRemaining = parseDiscogsRateRemaining(resp.headers);
       let items = (safeJsonParse(resp.text) || {}).results || [];
       if (!items.length && artist) {
-        const qs2 = new URLSearchParams({ q: `${artist} ${album}`.trim(), per_page: "8" });
+        const qs2 = new URLSearchParams({ q: `${artist} ${album}`.trim(), per_page: hasLocal ? "15" : "8" });
         const r2 = await discogsGet(`https://api.discogs.com/database/search?${qs2.toString()}`, headers);
-        if (r2.status === 200) items = (safeJsonParse(r2.text) || {}).results || [];
+        if (r2.status === 200) {
+          const rem2 = parseDiscogsRateRemaining(r2.headers);
+          if (rem2 !== null) rateRemaining = rem2;
+          items = (safeJsonParse(r2.text) || {}).results || [];
+        }
       }
 
       const masters = items.filter((it) => it.type === "master");
       const releases = items.filter((it) => it.type === "release");
 
-      for (const m of masters.slice(0, 2)) {
-        if (!m.id) continue;
-        const { ranked } = await fetchDiscogsMasterOrderedVersions(m.id, headers);
-        if (!ranked.length) continue;
-        for (let i = 0; i < ranked.length; i++) {
-          const entry = ranked[i];
-          const rid = entry.id;
-          if (!rid || seenIds.has(rid)) continue;
-          seenIds.add(rid);
-          const isFirst = results.length === 0;
-          const note = isFirst
-            ? entry.isMain
-              ? "首版 (Master主版)"
-              : "首版 (Master解析)"
-            : "其他版本";
-          const det = await fetchDiscogsReleaseDetail(rid, headers, isFirst, note);
-          if (det) results.push(det);
+      if (!hasLocal) {
+        for (const m of masters.slice(0, 2)) {
+          if (!m.id) continue;
+          const { ranked } = await fetchDiscogsMasterOrderedVersions(m.id, headers, false);
+          if (!ranked.length) continue;
+          for (let i = 0; i < ranked.length; i++) {
+            const entry = ranked[i];
+            const rid = entry.id;
+            if (!rid || seenIds.has(rid)) continue;
+            seenIds.add(rid);
+            const isFirst = results.length === 0;
+            const note = isFirst
+              ? entry.isMain
+                ? "首版 (Master主版)"
+                : "首版 (Master解析)"
+              : "其他版本";
+            const det = await fetchDiscogsReleaseDetail(rid, headers, isFirst, note);
+            if (det) results.push(det);
+            if (results.length >= maxResults) break;
+          }
           if (results.length >= maxResults) break;
         }
-        if (results.length >= maxResults) break;
+
+        for (const r of releases) {
+          if (results.length >= maxResults) break;
+          if (!r.id || seenIds.has(r.id)) continue;
+          seenIds.add(r.id);
+          const det = await fetchDiscogsReleaseDetail(r.id, headers, results.length === 0, "独立版本");
+          if (det) results.push(det);
+        }
+        return [results, null, null];
       }
 
-      for (const r of releases) {
-        if (results.length >= maxResults) break;
-        if (!r.id || seenIds.has(r.id)) continue;
-        seenIds.add(r.id);
-        const det = await fetchDiscogsReleaseDetail(r.id, headers, results.length === 0, "独立版本");
-        if (det) results.push(det);
+      // === Anti-Rate-Limit Multi-Version Deep Scan Mode (when local audio folder is pre-imported) ===
+      const maxProbes = probeStats.maxProbes;
+      const paceMs = hasToken ? 200 : 350;
+      const localProfile = localContext.profile || buildLocalAudioProfile(localContext.files);
+      const trackMode = localContext.trackNumberMode || "per_disc";
+      const probed = [];
+      let canonicalFirstObj = null;
+
+      const probeQueue = [];
+      const queueIds = new Set();
+      if (masters.length) {
+        const primaryMaster = masters[0];
+        const mRes = await fetchDiscogsMasterOrderedVersions(primaryMaster.id, headers, true);
+        if (mRes.rateRemaining !== null) rateRemaining = mRes.rateRemaining;
+        probeStats.totalVersions += mRes.totalVersions;
+        probeStats.indexedVersions += mRes.indexedVersions;
+        const selected = selectDiscogsVersionsForLocalMatch(mRes.masterDetail, mRes.versions, localProfile, maxProbes);
+        for (const entry of selected) {
+          if (!entry.id || queueIds.has(entry.id)) continue;
+          queueIds.add(entry.id);
+          probeQueue.push(entry);
+        }
       }
-      return [results, null];
+
+      // Supplement with direct search releases if probe slots remain (e.g. standalone editions without a Master)
+      if (probeQueue.length < maxProbes && releases.length) {
+        const rankedRel = releases
+          .filter((r) => r && r.id && !queueIds.has(Number(r.id)))
+          .map((r) => ({
+            id: Number(r.id),
+            isMain: false,
+            isCanonicalFirst: probeQueue.length === 0,
+            metaScore: scoreDiscogsVersionMeta(
+              {
+                title: r.title,
+                released: r.year,
+                country: r.country,
+                format: Array.isArray(r.format) ? r.format.join(", ") : r.format,
+                label: Array.isArray(r.label) ? r.label[0] : r.label,
+                catno: r.catno,
+              },
+              localProfile
+            ),
+            isStandalone: true,
+          }))
+          .sort((a, b) => b.metaScore - a.metaScore);
+        for (const r of rankedRel) {
+          if (probeQueue.length >= maxProbes) break;
+          queueIds.add(r.id);
+          probeQueue.push(r);
+          probeStats.totalVersions += 1;
+          probeStats.indexedVersions += 1;
+        }
+      }
+
+      for (let i = 0; i < probeQueue.length; i++) {
+        const entry = probeQueue[i];
+        if (!entry.id || seenIds.has(entry.id)) continue;
+        // Hard anti-rate-limit guard: keep a safety margin of 4 requests before hitting 0
+        if (i > 0 && rateRemaining !== null && rateRemaining <= 4) {
+          probeStats.stoppedByRateLimit = true;
+          break;
+        }
+        if (i > 0) await sleep(paceMs);
+        seenIds.add(entry.id);
+
+        const isFirst = !!entry.isCanonicalFirst && !canonicalFirstObj;
+        const note = isFirst
+          ? entry.isMain
+            ? "首版 (Master主版)"
+            : entry.isStandalone
+            ? "独立版本"
+            : "首版 (Master解析)"
+          : entry.isStandalone
+          ? "独立版本"
+          : "其他版本";
+
+        const fetched = await fetchDiscogsReleaseDetail(entry.id, headers, isFirst, note, true);
+        if (fetched && fetched.rateRemaining !== null) rateRemaining = fetched.rateRemaining;
+        if (fetched && fetched.status === 429) {
+          probeStats.stoppedByRateLimit = true;
+          break;
+        }
+        if (!fetched || !fetched.detail) continue;
+
+        const det = fetched.detail;
+        probeStats.probedCount += 1;
+        det._local_eval = evaluateCandidateAgainstLocal(det, localContext.files, trackMode);
+        if (isFirst) canonicalFirstObj = det;
+        probed.push(det);
+
+        if (typeof localContext.onProgress === "function") {
+          const bestSoFar = probed.reduce((m, x) => Math.max(m, (x._local_eval && x._local_eval.matchRate) || 0), 0);
+          localContext.onProgress(
+            `Discogs 防风控深度比对中（已比对 ${probeStats.probedCount}/${probeQueue.length} 版，共索引 ${probeStats.indexedVersions} 版，当前最高匹配 ${bestSoFar}%）...`
+          );
+        }
+
+        // Early-stop as soon as we have canonical First Edition AND a near-perfect exact-count edition!
+        const ev = det._local_eval;
+        if (
+          (canonicalFirstObj || probeStats.probedCount >= 2) &&
+          ev &&
+          ev.valid &&
+          ev.exactTrackCount &&
+          ev.matchRate >= 98 &&
+          ev.missingCount === 0 &&
+          ev.unmatchedCount === 0 &&
+          (ev.avgDurationDiffSec === null || ev.avgDurationDiffSec <= 3)
+        ) {
+          probeStats.earlyStopped = true;
+          break;
+        }
+      }
+
+      // Trim Discogs table display to at most maxResults (3):
+      // Always keep the best-matched Discogs version + canonical First Edition (if different) + runner-up
+      probed.sort((a, b) => {
+        const ea = (a._local_eval && a._local_eval.compositeScore) || -1;
+        const eb = (b._local_eval && b._local_eval.compositeScore) || -1;
+        if (Math.abs(eb - ea) > 0.35) return eb - ea;
+        const da = (a._local_eval && a._local_eval.avgDurationDiffSec) ?? 999;
+        const db = (b._local_eval && b._local_eval.avgDurationDiffSec) ?? 999;
+        if (da !== db) return da - db;
+        return (b.is_first_release ? 1 : 0) - (a.is_first_release ? 1 : 0);
+      });
+
+      const finalDiscogs = [];
+      const keptIds = new Set();
+      if (probed.length) {
+        finalDiscogs.push(probed[0]);
+        keptIds.add(probed[0].platform_id);
+      }
+      if (canonicalFirstObj && !keptIds.has(canonicalFirstObj.platform_id) && finalDiscogs.length < maxResults) {
+        finalDiscogs.push(canonicalFirstObj);
+        keptIds.add(canonicalFirstObj.platform_id);
+      }
+      for (const p of probed) {
+        if (finalDiscogs.length >= maxResults) break;
+        if (keptIds.has(p.platform_id)) continue;
+        finalDiscogs.push(p);
+        keptIds.add(p.platform_id);
+      }
+
+      return [finalDiscogs, null, probeStats];
     } catch (e) {
-      return [results, `Discogs 查询异常: ${e.message}`];
+      return [results, `Discogs 查询异常: ${e.message}`, probeStats];
     }
   }
 
@@ -1918,7 +2308,7 @@
     return parseAppleMusicAlbum(col, trackItems, cc);
   }
 
-  async function searchAppleMusic(album, artist, maxResults = 2) {
+  async function searchAppleMusic(album, artist, maxResults = 2, localProfile = null) {
     const hasArtist = !!(artist && artist.trim());
     const combinedQuery = `${artist || ""} ${album || ""}`;
     const hasCJK = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(combinedQuery);
@@ -1986,8 +2376,15 @@
       ranked.sort((a, b) => {
         const na = normSearchText(String(a.col.collectionName).replace(/\s*-\s*(?:EP|Single)$/i, ""));
         const nb = normSearchText(String(b.col.collectionName).replace(/\s*-\s*(?:EP|Single)$/i, ""));
-        const sa = (na === qn ? 2 : na.includes(qn) ? 1 : 0) + (qa && normSearchText(a.col.artistName) === qa ? 2 : 0);
-        const sb = (nb === qn ? 2 : nb.includes(qn) ? 1 : 0) + (qa && normSearchText(b.col.artistName) === qa ? 2 : 0);
+        let sa = (na === qn ? 2 : na.includes(qn) ? 1 : 0) + (qa && normSearchText(a.col.artistName) === qa ? 2 : 0);
+        let sb = (nb === qn ? 2 : nb.includes(qn) ? 1 : 0) + (qa && normSearchText(b.col.artistName) === qa ? 2 : 0);
+        if (localProfile && localProfile.trackCount) {
+          const tc = localProfile.trackCount;
+          if (Number(a.col.trackCount) === tc) sa += 3;
+          else if (Math.abs((Number(a.col.trackCount) || 0) - tc) <= 1) sa += 1;
+          if (Number(b.col.trackCount) === tc) sb += 3;
+          else if (Math.abs((Number(b.col.trackCount) || 0) - tc) <= 1) sb += 1;
+        }
         if (sa !== sb) return sb - sa;
         return String(a.col.releaseDate || "9999").localeCompare(String(b.col.releaseDate || "9999"));
       });
@@ -2166,15 +2563,16 @@
     };
   }
 
-  async function searchMusicBrainz(album, artist, maxResults = 2) {
+  async function searchMusicBrainz(album, artist, maxResults = 2, localProfile = null) {
     const cleanAlb = escapeLucene(album);
     const cleanArt = escapeLucene(artist);
     const exactParts = [`release:"${cleanAlb}"`];
     if (cleanArt) exactParts.push(`artist:"${cleanArt}"`);
+    const limit = localProfile && localProfile.trackCount ? 15 : 6;
     const results = [];
     try {
       let resp = await mbGet(
-        `https://musicbrainz.org/ws/2/release/?query=${encodeURIComponent(exactParts.join(" AND "))}&fmt=json&limit=6`,
+        `https://musicbrainz.org/ws/2/release/?query=${encodeURIComponent(exactParts.join(" AND "))}&fmt=json&limit=${limit}`,
         5
       );
       if (!resp || resp.status !== 200) {
@@ -2189,14 +2587,30 @@
         const looseParts = [`release:(${cleanAlb})`];
         if (cleanArt) looseParts.push(`artist:(${cleanArt})`);
         const resp2 = await mbGet(
-          `https://musicbrainz.org/ws/2/release/?query=${encodeURIComponent(looseParts.join(" AND "))}&fmt=json&limit=6`,
+          `https://musicbrainz.org/ws/2/release/?query=${encodeURIComponent(looseParts.join(" AND "))}&fmt=json&limit=${limit}`,
           3
         );
         if (resp2 && resp2.status === 200) {
           rels = ((safeJsonParse(resp2.text) || {}).releases || []).slice();
         }
       }
-      rels.sort((a, b) => String(a.date || "9999-99-99").localeCompare(String(b.date || "9999-99-99")));
+      const scoreMbRel = (r) => {
+        if (!localProfile || !localProfile.trackCount) return 0;
+        let s = 0;
+        const tc = Number(r["track-count"] || 0);
+        if (tc === localProfile.trackCount) s += 10;
+        else if (tc && Math.abs(tc - localProfile.trackCount) <= 1) s += 3;
+        const dc = Array.isArray(r.media) ? r.media.length : 1;
+        if (dc === (localProfile.discCount || 1)) s += 4;
+        const ym = String(r.date || "").match(/^(\d{4})/);
+        if (ym && localProfile.year && parseInt(ym[1], 10) === localProfile.year) s += 3;
+        return s;
+      };
+      rels.sort((a, b) => {
+        const sb = scoreMbRel(b) - scoreMbRel(a);
+        if (sb !== 0) return sb;
+        return String(a.date || "9999-99-99").localeCompare(String(b.date || "9999-99-99"));
+      });
       const topRels = rels.filter((r) => r && r.id).slice(0, maxResults);
       for (const rel of topRels) {
         const det = await fetchMbReleaseDetail(rel.id);
@@ -2343,7 +2757,7 @@
     }
   }
 
-  async function searchSpotify(album, artist, cid, csec, maxResults = 2) {
+  async function searchSpotify(album, artist, cid, csec, maxResults = 2, localProfile = null) {
     if (!cid || !csec) return [[], null];
     const results = [];
     try {
@@ -2351,9 +2765,17 @@
       if (!token) return [[], "Spotify Token 获取失败，请检查 Client ID / Secret"];
       const headers = { Authorization: `Bearer ${token}` };
       const q = encodeURIComponent(`album:"${album}"` + (artist ? ` artist:"${artist}"` : ""));
-      const resp = await gmRequest(`https://api.spotify.com/v1/search?q=${q}&type=album&limit=5`, { headers });
+      const resp = await gmRequest(`https://api.spotify.com/v1/search?q=${q}&type=album&limit=${localProfile ? 10 : 5}`, { headers });
       if (resp.status !== 200) return [[], `Spotify 搜索失败 (HTTP ${resp.status})`];
-      const items = (((safeJsonParse(resp.text) || {}).albums || {}).items) || [];
+      const items = ((((safeJsonParse(resp.text) || {}).albums || {}).items) || []).slice();
+      if (localProfile && localProfile.trackCount) {
+        const tc = localProfile.trackCount;
+        items.sort((a, b) => {
+          const sa = Number(a.total_tracks) === tc ? 2 : Math.abs((Number(a.total_tracks) || 0) - tc) <= 1 ? 1 : 0;
+          const sb = Number(b.total_tracks) === tc ? 2 : Math.abs((Number(b.total_tracks) || 0) - tc) <= 1 ? 1 : 0;
+          return sb - sa;
+        });
+      }
       for (const it of items.slice(0, maxResults)) {
         if (!it.id) continue;
         const dr = await gmRequest(`https://api.spotify.com/v1/albums/${it.id}`, { headers });
@@ -2841,7 +3263,7 @@
     };
   }
 
-  async function searchDeezer(album, artist, maxResults = 2) {
+  async function searchDeezer(album, artist, maxResults = 2, localProfile = null) {
     const hasArtist = !!(artist && artist.trim());
     const q = `${artist || ""} ${album || ""}`.trim();
     const hasCJK = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(q);
@@ -2853,7 +3275,7 @@
       const sj = safeJsonParse(resp.text);
       if (!sj || sj.error) return [[], sj && sj.error ? `Deezer 错误: ${sj.error.message || sj.error.code}` : null];
 
-      const hits = [];
+      const rawHits = [];
       const seenIds = new Set();
       for (const item of sj.data || []) {
         const aid = String(item.id || "");
@@ -2863,9 +3285,17 @@
         if (!tTitle || !albumMatchesQuery(album, tTitle)) continue;
         if (hasArtist && !artistMatchesQuery(artist, tArt, tTitle)) continue;
         seenIds.add(aid);
-        hits.push(aid);
-        if (hits.length >= maxResults) break;
+        rawHits.push({ aid, nbTracks: Number(item.nb_tracks || 0) });
       }
+      if (localProfile && localProfile.trackCount) {
+        const tc = localProfile.trackCount;
+        rawHits.sort((a, b) => {
+          const sa = a.nbTracks === tc ? 2 : Math.abs(a.nbTracks - tc) <= 1 ? 1 : 0;
+          const sb = b.nbTracks === tc ? 2 : Math.abs(b.nbTracks - tc) <= 1 ? 1 : 0;
+          return sb - sa;
+        });
+      }
+      const hits = rawHits.slice(0, maxResults).map((x) => x.aid);
 
       const details = await Promise.all(hits.map((aid) => fetchDeezerAlbumDetail(aid, preferEnglish)));
       for (const d of details) {
@@ -2906,18 +3336,19 @@
     };
   }
 
-  async function retrySinglePlatform(platform, album, artist, settings) {
-    if (platform === "Discogs") return searchDiscogs(album, artist, settings.discogs_token, 3);
+  async function retrySinglePlatform(platform, album, artist, settings, localContext = null) {
+    const localProfile = localContext && localContext.profile ? localContext.profile : null;
+    if (platform === "Discogs") return searchDiscogs(album, artist, settings.discogs_token, 3, localContext);
     if (platform === "Bandcamp") return searchBandcamp(album, artist, 2);
-    if (platform === "Spotify") return searchSpotify(album, artist, settings.spotify_client_id, settings.spotify_client_secret, 2);
+    if (platform === "Spotify") return searchSpotify(album, artist, settings.spotify_client_id, settings.spotify_client_secret, 2, localProfile);
     if (platform === "YouTube Music") return searchYouTubeMusic(album, artist, 2);
-    if (platform === "Apple Music") return searchAppleMusic(album, artist, 2);
-    if (platform === "Deezer") return searchDeezer(album, artist, 2);
-    if (platform === "MusicBrainz") return searchMusicBrainz(album, artist, 2);
+    if (platform === "Apple Music") return searchAppleMusic(album, artist, 2, localProfile);
+    if (platform === "Deezer") return searchDeezer(album, artist, 2, localProfile);
+    if (platform === "MusicBrainz") return searchMusicBrainz(album, artist, 2, localProfile);
     return [[], `未知平台 ${platform}`];
   }
 
-  async function aggregateMetadata(album, artist, settings) {
+  async function aggregateMetadata(album, artist, settings, localContext = null) {
     const query = `${artist} ${album}`.trim();
     const rymUrl = `https://rateyourmusic.com/search?searchterm=${encodeURIComponent(query)}&searchtype=l`;
     const bcUrl = `https://bandcamp.com/search?q=${encodeURIComponent(query)}`;
@@ -2925,18 +3356,21 @@
     const amUrl = `https://music.apple.com/us/search?term=${encodeURIComponent(query)}`;
 
     const hasSpotifyKey = !!(settings.spotify_client_id && settings.spotify_client_secret);
+    const hasLocal = !!(localContext && localContext.files && localContext.files.length);
+    const localProfile = hasLocal ? localContext.profile || buildLocalAudioProfile(localContext.files) : null;
 
     const [discogsRes, bcRes, spRes, ytmRes, amRes, dzRes, mbRes] = await Promise.all([
-      searchDiscogs(album, artist, settings.discogs_token, 3),
+      searchDiscogs(album, artist, settings.discogs_token, 3, hasLocal ? { ...localContext, profile: localProfile } : null),
       searchBandcamp(album, artist, 2),
       hasSpotifyKey
-        ? searchSpotify(album, artist, settings.spotify_client_id, settings.spotify_client_secret, 2)
+        ? searchSpotify(album, artist, settings.spotify_client_id, settings.spotify_client_secret, 2, localProfile)
         : Promise.resolve([[], null]),
       searchYouTubeMusic(album, artist, 2),
-      searchAppleMusic(album, artist, 2),
-      searchDeezer(album, artist, 2),
-      searchMusicBrainz(album, artist, 2),
+      searchAppleMusic(album, artist, 2, localProfile),
+      searchDeezer(album, artist, 2, localProfile),
+      searchMusicBrainz(album, artist, 2, localProfile),
     ]);
+    const discogsProbeStats = Array.isArray(discogsRes) ? discogsRes[2] || null : null;
 
     let finalSpItems = spRes[0] || [];
     let finalSpErr = spRes[1] || null;
@@ -3008,7 +3442,19 @@
 
     sortCandidatesByPriority(candidates, priorityOrder);
 
-    const dateRes = candidates.length ? resolveReleaseDate(candidates[0], candidates, priorityOrder) : null;
+    let bestLocalMatch = null;
+    if (hasLocal && candidates.length) {
+      bestLocalMatch = pickBestCandidateForLocal(
+        candidates,
+        localContext.files,
+        priorityOrder,
+        localContext.trackNumberMode || settings.track_number_mode || "per_disc"
+      );
+    }
+
+    const anchorCand =
+      bestLocalMatch && bestLocalMatch.bestCandidate ? bestLocalMatch.bestCandidate : candidates[0] || null;
+    const dateRes = anchorCand ? resolveReleaseDate(anchorCand, candidates, priorityOrder) : null;
     const recSources = chooseRecommendedSources(candidates, priorityOrder);
     const covers = [];
     const seenCov = new Set();
@@ -3031,6 +3477,8 @@
       covers,
       errors,
       platform_statuses: platformStatuses,
+      discogs_probe_stats: discogsProbeStats,
+      best_local_match: bestLocalMatch,
     };
   }
 
@@ -3408,7 +3856,19 @@
 
   // Fast pure-JS FLAC metadata block parser (reads STREAMINFO + VORBIS_COMMENT + embedded PICTURE)
   async function parseFlacHeader(file) {
-    const info = { title: null, artist: null, trackNumber: null, disc: null, durationSec: null, pictureBlob: null };
+    const info = {
+      title: null,
+      artist: null,
+      album: null,
+      albumArtist: null,
+      year: null,
+      label: null,
+      catno: null,
+      trackNumber: null,
+      disc: null,
+      durationSec: null,
+      pictureBlob: null,
+    };
     try {
       // Read initial 512KB (covers tags + typical embedded covers; extend if picture block is larger)
       const headSize = Math.min(file.size, 4 * 1024 * 1024);
@@ -3480,7 +3940,16 @@
                   const v = kv.slice(eq + 1).trim();
                   if (k === "TITLE" && !info.title) info.title = v;
                   else if (k === "ARTIST" && !info.artist) info.artist = v;
-                  else if (k === "TRACKNUMBER" && !info.trackNumber) info.trackNumber = parseIntTag(v);
+                  else if (k === "ALBUM" && !info.album) info.album = v;
+                  else if ((k === "ALBUMARTIST" || k === "ALBUM ARTIST") && !info.albumArtist) info.albumArtist = v;
+                  else if ((k === "DATE" || k === "YEAR" || k === "ORIGINALDATE") && !info.year) {
+                    const ym = v.match(/\b(19\d{2}|20\d{2})\b/);
+                    if (ym) info.year = parseInt(ym[1], 10);
+                  } else if ((k === "ORGANIZATION" || k === "LABEL" || k === "PUBLISHER") && !info.label) {
+                    info.label = v;
+                  } else if ((k === "CATALOGNUMBER" || k === "CATALOG" || k === "CATALOGNO" || k === "CATALOG#") && !info.catno) {
+                    info.catno = v;
+                  } else if (k === "TRACKNUMBER" && !info.trackNumber) info.trackNumber = parseIntTag(v);
                   else if (k === "DISCNUMBER" && !info.disc) info.disc = parseIntTag(v);
                 }
               }
@@ -3602,14 +4071,19 @@
 
     if (track.duration_sec && af.duration_sec) {
       const diff = Math.abs(track.duration_sec - af.duration_sec);
-      if (diff <= 2) score += 0.2;
-      else if (diff <= 5) score += 0.15;
-      else if (diff <= 15) {
-        score += 0.05;
+      const mildLimit = Math.max(20, Math.round(track.duration_sec * 0.05));
+      if (diff <= 5) {
+        // 0~5s: normal rip/pre-gap/platform rounding tolerance -> full points, zero cumulative drag
+        score += 0.2;
+      } else if (diff <= 10) {
+        // 6~10s: mild real-world mastering variance -> tiny -0.03 margin (still 100% when disc/track#/title match, no album-wide cumulative drop)
+        score += 0.17;
+      } else if (diff <= mildLimit) {
+        score += 0.08;
         issues.push(`时长略有偏差（差 ${diff}s）`);
       } else {
         score -= 0.15;
-        issues.push(`时长偏差较大（差 ${diff}s）`);
+        issues.push(`时长偏差较大（差 ${diff}s，疑似不同版本或错曲）`);
       }
     } else {
       score += 0.15;
@@ -3692,6 +4166,348 @@
     return { matchedTracks, missing, unmatchedCount };
   }
 
+  const FOLDER_CATNO_NOISE = new Set([
+    "FLAC", "MP3", "WAV", "APE", "ALAC", "AAC", "OGG", "M4A", "WEB", "EAC", "RIP", "CUE", "LOG",
+    "CD1", "CD2", "CD3", "CD4", "2CD", "3CD", "4CD", "LP2", "2LP", "3LP", "SACD", "SHM", "UHQCD",
+    "BSCD2", "HQCD", "XRCD", "16BIT", "24BIT", "44KHZ", "48KHZ", "96KHZ", "192KHZ", "320K", "VBR",
+  ]);
+
+  function extractFolderHints(folderName) {
+    const raw = String(folderName || "").trim();
+    const low = raw.toLowerCase();
+    const hints = {
+      year: null,
+      keywords: [],
+      countries: [],
+      catnoCandidates: [],
+      inferredArtist: "",
+      inferredAlbum: "",
+    };
+    if (!raw) return hints;
+
+    // Prefer year inside parentheses/brackets, e.g. "(1992)" or "[2014 Remaster]"
+    const bracketYears = [];
+    for (const m of raw.matchAll(/[(\[][^)\]]*?\b(19[5-9]\d|20[0-3]\d)\b[^)\]]*?[)\]]/g)) {
+      bracketYears.push(parseInt(m[1], 10));
+    }
+    if (bracketYears.length) {
+      hints.year = bracketYears[bracketYears.length - 1];
+    } else {
+      const ym = raw.match(/\b(19[5-9]\d|20[0-3]\d)\b/);
+      if (ym) hints.year = parseInt(ym[1], 10);
+    }
+
+    const kwRules = [
+      ["deluxe", /\bdeluxe\b|豪华版/i],
+      ["expanded", /\bexpanded\b|扩展版/i],
+      ["remaster", /\bremaster(?:ed)?\b|重制/i],
+      ["anniversary", /\banniversary\b|\b\d{1,2}(?:th|st|nd|rd)\b|周年/i],
+      ["special", /\bspecial\b|特别版/i],
+      ["bonus", /\bbonus\b|加曲|附赠/i],
+      ["limited", /\blimited\b|限定/i],
+      ["complete", /\bcomplete\b|完整版/i],
+      ["collector", /\bcollector(?:'?s)?\b|典藏/i],
+      ["reissue", /\breissue\b|\brepress\b|再版/i],
+      ["digital", /\b(?:web|digital|flac|bandcamp|qobuz|tidal)\b/i],
+      ["vinyl", /\b(?:vinyl|lp|2lp|3lp)\b|黑胶/i],
+      ["cd", /\b(?:\d*cd|sacd|shm-?cd|hqcd|uhqcd)\b/i],
+      ["mono", /\bmono\b/i],
+      ["live", /\blive\b/i],
+      ["acoustic", /\bacoustic\b/i],
+      ["instrumental", /\binstrumental\b/i],
+      ["extended", /\bextended\b/i],
+      ["box", /\bbox(?:\s*set)?\b/i],
+    ];
+    for (const [k, re] of kwRules) {
+      if (re.test(raw)) hints.keywords.push(k);
+    }
+
+    const countryRules = [
+      ["Japan", /\b(?:japan|jpn|jp)\b|日版|日本/i],
+      ["UK", /\buk\b|英版/i],
+      ["US", /\b(?:us|usa)\b|美版/i],
+      ["Europe", /\b(?:europe|eu)\b|欧版/i],
+      ["Germany", /\b(?:germany|ger)\b|德版/i],
+      ["France", /\b(?:france|fra)\b|法版/i],
+      ["Taiwan", /\b(?:taiwan|tw)\b|台版/i],
+      ["Hong Kong", /\b(?:hong\s*kong|hk)\b|港版/i],
+      ["Korea", /\b(?:korea|kr)\b|韩版/i],
+    ];
+    for (const [c, re] of countryRules) {
+      if (re.test(raw)) {
+        hints.countries.push(c);
+        if (c === "Japan" && !hints.keywords.includes("japan")) hints.keywords.push("japan");
+      }
+    }
+
+    // Extract catalog-number-like tokens inside brackets/parens (e.g. WARPCD21, AMB 3922 CD, WPCR-12345)
+    const catSet = new Set();
+    for (const seg of raw.matchAll(/[(\[]([^)\]]+)[)\]]/g)) {
+      const inner = seg[1];
+      for (const cm of inner.matchAll(/\b([A-Za-z]{2,6})([-_\s]?)(\d{2,6})(?:([-_\s]?)([A-Za-z0-9]{1,4}))?\b/g)) {
+        const prefix = cm[1].toUpperCase();
+        const sep1 = cm[2];
+        const digits = cm[3];
+        const suffix = (cm[5] || "").toUpperCase();
+        const tok = cm[0].trim();
+        const norm = tok.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+        if (FOLDER_CATNO_NOISE.has(prefix) || FOLDER_CATNO_NOISE.has(norm)) continue;
+        if (/^(?:BIT|KHZ|HZ|KBPS|FLAC|WAV|MP3|APE|ALAC|WEB|RIP|EAC)$/.test(suffix)) continue;
+        if (sep1 === " " && /^(?:19\d{2}|20\d{2})$/.test(digits) && !suffix) continue;
+        if (norm.length >= 4 && norm.length <= 16 && !/^\d+$/.test(norm)) {
+          catSet.add(tok);
+        }
+      }
+    }
+    hints.catnoCandidates = Array.from(catSet);
+
+    // Infer "Artist - Album" from cleaned folder name
+    let cleaned = raw
+      .replace(/^\s*(?:\[\d{4}\]|\(\d{4}\))\s*/, "")
+      .replace(/\s*\[[^\]]*\]\s*/g, " ")
+      .replace(/\s*\(\s*(?:19\d{2}|20\d{2}|flac|wav|mp3|web|cd|\d+cd|vinyl|lp|remaster[^)]*|deluxe[^)]*|japan[^)]*)\s*\)\s*/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const parts = cleaned.split(/\s+[-–—]\s+/);
+    if (parts.length >= 2 && parts[0].trim() && parts[1].trim()) {
+      hints.inferredArtist = parts[0].trim();
+      hints.inferredAlbum = parts.slice(1).join(" - ").trim();
+    } else if (cleaned && !/^(?:music|audio|album|cd\d*|disc\d*|new folder|新建文件夹)$/i.test(cleaned)) {
+      hints.inferredAlbum = cleaned;
+    }
+    if (low.includes("bonus") && !hints.keywords.includes("bonus")) hints.keywords.push("bonus");
+    return hints;
+  }
+
+  function pickMostCommonString(list) {
+    const counts = new Map();
+    for (const item of list || []) {
+      const s = String(item || "").trim();
+      if (!s) continue;
+      const k = s.toLowerCase();
+      const prev = counts.get(k);
+      if (prev) prev.count += 1;
+      else counts.set(k, { value: s, count: 1 });
+    }
+    let best = null;
+    for (const entry of counts.values()) {
+      if (!best || entry.count > best.count) best = entry;
+    }
+    return best ? best.value : "";
+  }
+
+  function buildLocalAudioProfile(audioFiles, folderName = "") {
+    const allFiles = audioFiles || [];
+    const supportedLossless = allFiles.filter((f) => f.is_lossless && isAudioFormatSupported(f.ext || f.file_name));
+    const supportedAny = allFiles.filter((f) => isAudioFormatSupported(f.ext || f.file_name));
+    const pool = supportedLossless.length ? supportedLossless : supportedAny.length ? supportedAny : allFiles;
+    const hints = extractFolderHints(folderName);
+
+    const discSet = new Set(pool.map((f) => parseInt(f.disc || 1, 10) || 1));
+    const discCount = Math.max(1, discSet.size, ...Array.from(discSet, (d) => (d <= 20 ? d : 1)));
+
+    const tagAlbum = pickMostCommonString(pool.map((f) => f.tag_album));
+    const tagAlbumArtist = pickMostCommonString(pool.map((f) => f.tag_album_artist));
+    const distinctTrackArtists = new Set(
+      pool.map((f) => String(f.tag_artist || "").trim().toLowerCase()).filter(Boolean)
+    );
+    const tagArtist = tagAlbumArtist || (distinctTrackArtists.size <= 2 ? pickMostCommonString(pool.map((f) => f.tag_artist)) : "");
+    const tagLabel = pickMostCommonString(pool.map((f) => f.tag_label));
+    const tagCatno = pickMostCommonString(pool.map((f) => f.tag_catno));
+    const tagYears = pool.map((f) => f.tag_year).filter((y) => Number.isInteger(y) && y >= 1900 && y <= 2035);
+    const tagYear = tagYears.length ? tagYears[0] : null;
+
+    // Also inspect track titles for bonus/remix/live/remaster edition clues
+    const kwSet = new Set(hints.keywords);
+    const trackText = pool.map((f) => `${f.tag_title || ""} ${f.file_name || ""}`).join(" ");
+    if (/\bbonus\b/i.test(trackText)) kwSet.add("bonus");
+    if (/\bremaster(?:ed)?\b/i.test(trackText)) kwSet.add("remaster");
+    if (/\bdemo\b/i.test(trackText)) kwSet.add("deluxe");
+
+    const catnoCandidates = [...hints.catnoCandidates];
+    if (tagCatno && !catnoCandidates.includes(tagCatno)) catnoCandidates.unshift(tagCatno);
+
+    const totalDurationSec = pool.reduce((acc, f) => acc + (Number(f.duration_sec) || 0), 0);
+
+    return {
+      folderName: String(folderName || "").trim(),
+      trackCount: pool.length,
+      discCount,
+      totalDurationSec,
+      losslessCount: supportedLossless.length,
+      allLossless: pool.length > 0 && pool.every((f) => f.is_lossless),
+      album: tagAlbum || hints.inferredAlbum || "",
+      artist: tagArtist || hints.inferredArtist || "",
+      year: tagYear || hints.year || null,
+      label: tagLabel || "",
+      catno: tagCatno || "",
+      catnoCandidates,
+      keywords: Array.from(kwSet),
+      countries: hints.countries,
+    };
+  }
+
+  function evaluateCandidateAgainstLocal(candidate, localFiles, trackNumberMode = "per_disc") {
+    const allFiles = localFiles || [];
+    const supportedLossless = allFiles.filter((f) => f.is_lossless && isAudioFormatSupported(f.ext || f.file_name));
+    const supportedAny = allFiles.filter((f) => isAudioFormatSupported(f.ext || f.file_name));
+    const pool = supportedLossless.length ? supportedLossless : supportedAny.length ? supportedAny : allFiles;
+    const rawTracks = (candidate && candidate.tracks) || [];
+    if (!rawTracks.length || !pool.length) {
+      return {
+        valid: false,
+        compositeScore: -1,
+        matchRate: 0,
+        matchedCount: 0,
+        trackCount: rawTracks.length,
+        localCount: pool.length,
+        missingCount: rawTracks.length,
+        unmatchedCount: pool.length,
+        exactTrackCount: false,
+        discCountMatch: false,
+        avgDurationDiffSec: null,
+        maxDurationDiffSec: null,
+        durCloseness: 0,
+      };
+    }
+
+    const numbered = renumberTracks(rawTracks, trackNumberMode);
+    const { matchedTracks, missing, unmatchedCount } = rematchLocalFilesToTracks(numbered, allFiles);
+    const trackCount = matchedTracks.length;
+    const localCount = pool.length;
+    const matchedCount = trackCount - missing;
+    const denom = Math.max(trackCount, localCount);
+
+    const candDiscs = new Set(matchedTracks.map((t) => parseInt(t.disc || 1, 10) || 1)).size;
+    const localDiscs = new Set(pool.map((f) => parseInt(f.disc || 1, 10) || 1)).size;
+    const exactTrackCount = trackCount === localCount;
+    const discCountMatch = candDiscs === localDiscs;
+
+    const confSum = matchedTracks.reduce((acc, t) => acc + (t._file ? Number(t.match_confidence) || 0 : 0), 0);
+    const avgTrackConf = confSum / Math.max(1, trackCount);
+    const coverageRatio = matchedCount / Math.max(1, denom);
+    const matchRate = Math.round((confSum / Math.max(1, denom)) * 1000) / 10;
+
+    const durDiffs = [];
+    for (const t of matchedTracks) {
+      if (t._file && t.duration_sec && t.file_duration_sec) {
+        durDiffs.push(Math.abs(t.duration_sec - t.file_duration_sec));
+      }
+    }
+    const avgDurationDiffSec = durDiffs.length
+      ? Math.round((durDiffs.reduce((a, b) => a + b, 0) / durDiffs.length) * 10) / 10
+      : null;
+    const maxDurationDiffSec = durDiffs.length ? Math.max(...durDiffs) : null;
+
+    // Neutral 0.84 when candidate omits printed durations (common on Discogs vinyl/CD),
+    // while verified exact durations (0~2s) earn 0.94~1.00 and large diffs (>10s) drop sharply.
+    let durCloseness = 0.84;
+    if (avgDurationDiffSec !== null) {
+      if (avgDurationDiffSec <= 5) {
+        durCloseness = 1 - avgDurationDiffSec * 0.03; // 0s->1.00, 2s->0.94, 5s->0.85
+      } else {
+        durCloseness = Math.max(0, 0.85 - (avgDurationDiffSec - 5) * 0.04); // 10s->0.65, 20s->0.25, 26s+->0
+      }
+    }
+
+    const compositeScore =
+      Math.round(
+        (coverageRatio * 0.45 +
+          avgTrackConf * 0.35 +
+          durCloseness * 0.12 +
+          (exactTrackCount ? 0.05 : 0) +
+          (discCountMatch ? 0.03 : 0)) *
+          10000
+      ) / 100;
+
+    return {
+      valid: true,
+      compositeScore,
+      matchRate,
+      matchedCount,
+      trackCount,
+      localCount,
+      missingCount: missing,
+      unmatchedCount,
+      exactTrackCount,
+      discCountMatch,
+      avgDurationDiffSec,
+      maxDurationDiffSec,
+      durCloseness: Math.round(durCloseness * 1000) / 1000,
+    };
+  }
+
+  function pickBestCandidateForLocal(
+    candidates,
+    localFiles,
+    priorityOrder = DEFAULT_SOURCE_PRIORITY,
+    trackNumberMode = "per_disc"
+  ) {
+    const list = candidates || [];
+    const pMap = getSourcePriorityMap(priorityOrder);
+    let bestIdx = -1;
+    let bestEval = null;
+
+    list.forEach((c, idx) => {
+      c._is_best_local_match = false;
+      const ev = evaluateCandidateAgainstLocal(c, localFiles, trackNumberMode);
+      c._local_eval = ev;
+      if (!ev.valid) return;
+      if (bestIdx < 0) {
+        bestIdx = idx;
+        bestEval = ev;
+        return;
+      }
+      const scoreDiff = ev.compositeScore - bestEval.compositeScore;
+      if (Math.abs(scoreDiff) > 0.35) {
+        if (scoreDiff > 0) {
+          bestIdx = idx;
+          bestEval = ev;
+        }
+        return;
+      }
+      // Tie-break within 0.35 pts: exact track count -> tighter duration -> platform priority -> first release
+      if (ev.exactTrackCount !== bestEval.exactTrackCount) {
+        if (ev.exactTrackCount) {
+          bestIdx = idx;
+          bestEval = ev;
+        }
+        return;
+      }
+      const da = ev.avgDurationDiffSec ?? 999;
+      const db = bestEval.avgDurationDiffSec ?? 999;
+      if (Math.abs(da - db) > 1.5 && da < 999 && db < 999) {
+        if (da < db) {
+          bestIdx = idx;
+          bestEval = ev;
+        }
+        return;
+      }
+      const pa = pMap[c.platform] ?? 99;
+      const pb = pMap[list[bestIdx].platform] ?? 99;
+      if (pa !== pb) {
+        if (pa < pb) {
+          bestIdx = idx;
+          bestEval = ev;
+        }
+        return;
+      }
+      if (c.is_first_release && !list[bestIdx].is_first_release) {
+        bestIdx = idx;
+        bestEval = ev;
+      }
+    });
+
+    if (bestIdx >= 0) {
+      list[bestIdx]._is_best_local_match = true;
+    }
+    return {
+      bestIdx,
+      bestCandidate: bestIdx >= 0 ? list[bestIdx] : null,
+      bestEval,
+    };
+  }
+
   async function scanLocalFolderFiles(fileList, existingTracks) {
     const files = Array.from(fileList || []);
     const warnings = [];
@@ -3708,12 +4524,22 @@
         let trkNum = inferTrackNumFromStem(getStem(file.name));
         let tagTitle = null;
         let tagArtist = null;
+        let tagAlbum = null;
+        let tagAlbumArtist = null;
+        let tagYear = null;
+        let tagLabel = null;
+        let tagCatno = null;
         let durSec = null;
 
         if (ext === ".flac") {
           const flac = await parseFlacHeader(file);
           if (flac.title) tagTitle = flac.title;
           if (flac.artist) tagArtist = flac.artist;
+          if (flac.album) tagAlbum = flac.album;
+          if (flac.albumArtist) tagAlbumArtist = flac.albumArtist;
+          if (flac.year) tagYear = flac.year;
+          if (flac.label) tagLabel = flac.label;
+          if (flac.catno) tagCatno = flac.catno;
           if (flac.trackNumber) trkNum = flac.trackNumber;
           if (flac.disc) disc = flac.disc;
           if (flac.durationSec) durSec = flac.durationSec;
@@ -3747,6 +4573,11 @@
           track_number: trkNum,
           tag_title: tagTitle,
           tag_artist: tagArtist,
+          tag_album: tagAlbum,
+          tag_album_artist: tagAlbumArtist,
+          tag_year: tagYear,
+          tag_label: tagLabel,
+          tag_catno: tagCatno,
           duration_sec: durSec,
           is_lossless: fileIsLossless,
         });
@@ -5407,6 +6238,31 @@
     .warn-box { margin-top: 10px; padding: 10px 12px; background: #fff8e6; border: 1px solid #f5c242; border-radius: 8px; font-size: 13px; color: #854d0e; }
     .danger-box { margin-top: 10px; padding: 10px 12px; background: #fef2f2; border: 1.5px solid #ef4444; border-radius: 8px; font-size: 13px; color: #b91c1c; font-weight: 600; }
     .info-banner { margin-top: 12px; padding: 10px 12px; background: #eef6ff; border: 1px solid #93c5fd; border-radius: 8px; font-size: 13px; color: #1e40af; }
+    .best-match-banner {
+      margin-top: 10px; padding: 10px 12px; background: #ecfdf3; border: 1px solid #86efac;
+      border-radius: 8px; font-size: 13px; color: #166534; line-height: 1.5;
+    }
+    .best-match-banner .bm-sub { font-size: 12px; color: #15803d; margin-top: 4px; }
+    .pre-import-bar {
+      margin-top: 8px; padding: 8px 10px; border-radius: 8px; border: 1px dashed #cbd5e1;
+      background: #f8fafc; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .pre-import-bar.active { border-style: solid; border-color: #86efac; background: #f0fdf4; }
+    .pre-import-hint { font-size: 12px; color: #64748b; flex: 1; min-width: 220px; line-height: 1.45; }
+    .pre-import-bar.active .pre-import-hint { color: #166534; font-weight: 500; }
+    .cand-match-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 4px; }
+    .best-match-tag {
+      display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 999px;
+      background: #16a34a; color: #fff; font-size: 10px; font-weight: 700; white-space: nowrap;
+    }
+    .cand-match-pill {
+      display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+      font-size: 10px; font-weight: 700; white-space: nowrap; border: 1px solid transparent;
+    }
+    .cand-match-pill.high { background: #ecfdf3; color: #15803d; border-color: #86efac; }
+    .cand-match-pill.mid { background: #fff7ed; color: #c2410c; border-color: #fdba74; }
+    .cand-match-pill.low { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+    .cand-match-detail { font-size: 10px; color: #64748b; white-space: nowrap; }
 
     .table-wrap { margin-top: 12px; overflow-x: auto; border: 1px solid #e5e8f0; border-radius: 8px; }
     .data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -5768,6 +6624,11 @@
                 <input id="searchArtist" type="text" placeholder="艺人名（可选，填了更精准）" />
                 <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
               </div>
+              <div id="preImportBar" class="pre-import-bar">
+                <button id="btnPrePickFolder" type="button" class="btn btn-secondary btn-sm">📁 提前导入本地音频文件夹（智能寻版）</button>
+                <span id="preImportHint" class="pre-import-hint">可选：提前导入后检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 无需重复导入</span>
+                <button id="btnClearPreImport" type="button" class="btn btn-ghost btn-xs hidden">✕ 清除本地参考</button>
+              </div>
               <div class="direct-url-bar">
                 <input id="directReleaseUrl" type="text" placeholder="（可选）直接粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz 专辑网址解析补充..." />
                 <button id="btnParseDirectUrl" type="button" class="btn btn-secondary btn-sm">🔗 解析专辑直链</button>
@@ -5787,6 +6648,7 @@
                   <tbody id="candidatesBody"></tbody>
                 </table>
               </div>
+              <div id="bestMatchBanner" class="best-match-banner hidden"></div>
               <div id="dateResolutionBanner" class="info-banner hidden"></div>
 
               <div class="divider"></div>
@@ -6267,6 +7129,10 @@
       albumGenres: ["电子"],
       tracks: [],
       localFiles: [],
+      localFolderName: "",
+      localProfile: null,
+      discogsProbeStats: null,
+      pendingFolderPickOrigin: "step2",
       hasScannedAudio: false,
       hasReferenceTracklist: false,
       expandedCandTracks: new Set(),
@@ -6900,6 +7766,135 @@
       });
     }
 
+    function buildCurrentLocalContext(onProgress = null) {
+      if (!state.localFiles || !state.localFiles.length) return null;
+      return {
+        files: state.localFiles,
+        profile: state.localProfile || buildLocalAudioProfile(state.localFiles, state.localFolderName),
+        trackNumberMode: state.settings.track_number_mode || "per_disc",
+        onProgress,
+      };
+    }
+
+    function renderPreImportBar() {
+      const bar = $("preImportBar");
+      const btn = $("btnPrePickFolder");
+      const hint = $("preImportHint");
+      const clearBtn = $("btnClearPreImport");
+      const step2Btn = $("btnPickFolder");
+      const step2Lbl = $("pickedFolderLabel");
+      if (!bar || !btn || !hint) return;
+
+      if (state.localFiles && state.localFiles.length) {
+        const p = state.localProfile || buildLocalAudioProfile(state.localFiles, state.localFolderName);
+        const fName = state.localFolderName || "已选目录";
+        const tags = [];
+        if (p.year) tags.push(`${p.year}年`);
+        if (p.label) tags.push(p.label);
+        if (p.catno) tags.push(`编号 ${p.catno}`);
+        else if (p.catnoCandidates && p.catnoCandidates.length) tags.push(`疑似编号 ${p.catnoCandidates[0]}`);
+        const tagStr = tags.length ? ` · 识别特征：${tags.join(" / ")}` : "";
+        const losslessStr = p.allLossless ? "全部无损" : p.losslessCount ? `含 ${p.losslessCount} 首无损` : "非无损";
+
+        bar.classList.add("active");
+        btn.textContent = "🔄 更换本地参考文件夹";
+        hint.textContent = `✅ 已载入「${fName}」：${p.trackCount} 曲（${p.discCount} 碟 · ${losslessStr}${tagStr}）— 检索时自动比对全平台与 Discogs 多版本推荐最佳匹配（步骤 ② 已同步，无需重导）`;
+        if (clearBtn) clearBtn.classList.remove("hidden");
+        if (step2Btn) step2Btn.textContent = "🔄 更换本地音频文件夹";
+        if (step2Lbl) {
+          step2Lbl.textContent = `✅ 已载入「${fName}」：${state.localFiles.length} 个音频，${state.localCovers.length} 张本地/内嵌封面${
+            state.hasReferenceTracklist ? "（已自动复用步骤 ① 提前导入的音频）" : "（无参考曲目表，匹配度显示为「无法匹配」；在步骤 ① 检索后将自动匹配）"
+          }`;
+        }
+      } else {
+        bar.classList.remove("active");
+        btn.textContent = "📁 提前导入本地音频文件夹（智能寻版）";
+        hint.textContent = "可选：提前导入后检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 无需重复导入";
+        if (clearBtn) clearBtn.classList.add("hidden");
+        if (step2Btn) step2Btn.textContent = "📁 选择本地音频文件夹并智能匹配";
+        if (step2Lbl) step2Lbl.textContent = "直接弹出系统资源管理器选择文件夹，自动识别分碟 / FLAC 标签 / 内嵌封面与无损校验";
+      }
+    }
+
+    function renderBestMatchBanner(bestRes, discogsStats = null) {
+      const box = $("bestMatchBanner");
+      if (!box) return;
+      if (!state.localFiles.length || !bestRes || !bestRes.bestCandidate || !bestRes.bestEval || !bestRes.bestEval.valid) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+      }
+      const c = bestRes.bestCandidate;
+      const ev = bestRes.bestEval;
+      const durTxt = ev.avgDurationDiffSec !== null ? `，平均时长差 ${ev.avgDurationDiffSec}s` : "";
+      const countTag = ev.exactTrackCount
+        ? `${ev.matchedCount}/${ev.localCount} 曲完全吻合`
+        : `${ev.matchedCount}/${ev.localCount} 曲对应（官方 ${ev.trackCount} 首 vs 本地 ${ev.localCount} 首）`;
+      const isCurrent = bestRes.bestIdx === state.selectedCandidateIdx;
+
+      const subParts = [];
+      if (discogsStats && discogsStats.enabled && discogsStats.probedCount > 0) {
+        const stopTxt = discogsStats.earlyStopped
+          ? "（高分命中已早停）"
+          : discogsStats.stoppedByRateLimit
+          ? "（触发限流安全线已提前收束）"
+          : "";
+        subParts.push(
+          `Discogs 索引 ${discogsStats.indexedVersions}/${discogsStats.totalVersions} 个版本，防风控深度比对 ${discogsStats.probedCount} 版${stopTxt}，列表仅展示前 3 条优选。`
+        );
+      }
+      if (!c.is_first_release && state.candidates.some((x) => x.is_first_release)) {
+        subParts.push("💡 当前最匹配版本并非首版；如需沿用首版发行日期或厂牌，可在上方「首版」行单点对应字段旁的「用」混搭。");
+      }
+
+      box.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div>
+            <strong>🏆 智能寻版最佳推荐：</strong>${escapeHtml(c.platform)}${c.edition_note ? `（${escapeHtml(c.edition_note)}）` : ""}
+            &nbsp;—&nbsp; 匹配度 <strong>${ev.matchRate}%</strong>（${escapeHtml(countTag)}${escapeHtml(durTxt)}）
+          </div>
+          ${
+            !isCurrent
+              ? `<button type="button" class="btn btn-success btn-xs" id="btnSwitchBestMatch">✨ 切换为最佳匹配版本</button>`
+              : `<span style="font-size:12px;font-weight:700;color:#15803d;">✓ 当前已采用</span>`
+          }
+        </div>
+        ${subParts.length ? `<div class="bm-sub">${subParts.map((s) => `<div>${escapeHtml(s)}</div>`).join("")}</div>` : ""}`;
+      box.classList.remove("hidden");
+      const swBtn = $("btnSwitchBestMatch");
+      if (swBtn) {
+        swBtn.addEventListener("click", () => {
+          applyCandidate(bestRes.bestIdx);
+          $("searchStatus").textContent = `已切换为本地音频最佳匹配版本：${c.platform}（匹配度 ${ev.matchRate}%）。`;
+        });
+      }
+    }
+
+    function refreshLocalCandidateMatching(autoSelectBest = false) {
+      if (!state.localFiles.length || !state.candidates.length) {
+        state.candidates.forEach((c) => {
+          delete c._local_eval;
+          delete c._is_best_local_match;
+        });
+        renderBestMatchBanner(null, null);
+        renderCandidates();
+        return null;
+      }
+      const bestRes = pickBestCandidateForLocal(
+        state.candidates,
+        state.localFiles,
+        state.settings.source_priority,
+        state.settings.track_number_mode || "per_disc"
+      );
+      if (autoSelectBest && bestRes.bestIdx >= 0) {
+        applyCandidate(bestRes.bestIdx);
+      } else {
+        renderCandidates();
+        renderBestMatchBanner(bestRes, state.discogsProbeStats);
+      }
+      return bestRes;
+    }
+
     async function retrySinglePlatformUI(platform) {
       const { album, artist } = state.lastSearchQuery;
       if (!album) return;
@@ -6909,7 +7904,12 @@
       renderPlatformStatuses();
 
       try {
-        const [items, err] = await retrySinglePlatform(platform, album, artist, state.settings);
+        const localCtx = buildCurrentLocalContext((msg) => {
+          $("searchStatus").textContent = msg;
+        });
+        const retryRes = await retrySinglePlatform(platform, album, artist, state.settings, localCtx);
+        const [items, err, extraStats] = retryRes;
+        if (platform === "Discogs" && extraStats) state.discogsProbeStats = extraStats;
         const list = Array.isArray(items) ? items : [];
         if (err && !list.length) {
           st.state = "error";
@@ -6966,7 +7966,11 @@
             }
           }
           renderAlbumDescMenu();
-          renderCandidates();
+          if (state.localFiles.length) {
+            refreshLocalCandidateMatching(false);
+          } else {
+            renderCandidates();
+          }
           const curCand = state.candidates[state.selectedCandidateIdx] || state.candidates[0];
           if (curCand) {
             const dr = resolveReleaseDate(curCand, state.candidates, state.settings.source_priority);
@@ -7004,13 +8008,20 @@
       const artist = $("searchArtist").value.trim();
       if (!album) { alert("请输入专辑名"); return; }
       state.lastSearchQuery = { album, artist };
+      const localCtx = buildCurrentLocalContext((msg) => {
+        $("searchStatus").textContent = msg;
+      });
       $("btnSearch").disabled = true;
-      $("searchStatus").textContent = "正在并发检索 Discogs、Bandcamp、Spotify、YouTube Music、Apple Music（全区服）、Deezer、MusicBrainz...";
+      $("searchStatus").textContent = localCtx
+        ? `正在并发检索全平台，并结合本地 ${localCtx.profile.trackCount} 首音频对 Discogs 多版本防风控深度比对...`
+        : "正在并发检索 Discogs、Bandcamp、Spotify、YouTube Music、Apple Music（全区服）、Deezer、MusicBrainz...";
       $("platformStatusBar").classList.add("hidden");
       $("searchErrors").classList.add("hidden");
+      $("bestMatchBanner").classList.add("hidden");
       try {
-        const data = await aggregateMetadata(album, artist, state.settings);
+        const data = await aggregateMetadata(album, artist, state.settings, localCtx);
         state.candidates = data.candidates;
+        state.discogsProbeStats = data.discogs_probe_stats || null;
         state.expandedCandTracks.clear();
         state.platformStatuses = data.platform_statuses || [];
         state.webCovers = data.covers;
@@ -7031,9 +8042,27 @@
         if (data.recommended_sources.length) $("fSources").value = data.recommended_sources.join("\n");
 
         if (state.candidates.length) {
-          applyCandidate(0, data.date_resolution?.final_date);
-          $("searchStatus").textContent = `共找到 ${state.candidates.length} 个候选版本，已默认采用最优首版。`;
+          const bestLocal = data.best_local_match;
+          if (localCtx && bestLocal && bestLocal.bestIdx >= 0) {
+            const bestCand = state.candidates[bestLocal.bestIdx];
+            applyCandidate(bestLocal.bestIdx, data.date_resolution?.final_date);
+            if (bestCand && bestCand.url) {
+              const srcList = [bestCand.url];
+              (data.recommended_sources || []).forEach((u) => {
+                if (u && !srcList.includes(u)) srcList.push(u);
+              });
+              $("fSources").value = srcList.join("\n");
+            }
+            renderBestMatchBanner(bestLocal, state.discogsProbeStats);
+            renderPreImportBar();
+            $("searchStatus").textContent = `共找到 ${state.candidates.length} 个候选版本，已结合本地音频自动采用最佳匹配：${bestCand.platform}（匹配度 ${bestLocal.bestEval.matchRate}%）。`;
+          } else {
+            applyCandidate(0, data.date_resolution?.final_date);
+            renderBestMatchBanner(null, null);
+            $("searchStatus").textContent = `共找到 ${state.candidates.length} 个候选版本，已默认采用最优首版。`;
+          }
         } else {
+          renderBestMatchBanner(null, null);
           $("searchStatus").textContent = "未检索到候选版本，你可以粘贴直链或在步骤 ② 直接导入本地音频。";
         }
         renderCoverPool();
@@ -7067,9 +8096,13 @@
           renderCoverPool();
           probeWebCovers();
         }
-        renderCandidates();
+        if (state.localFiles.length) {
+          refreshLocalCandidateMatching(state.candidates.length === 1);
+        } else {
+          renderCandidates();
+          if (state.candidates.length === 1) applyCandidate(0);
+        }
         renderExtCheckMenu();
-        if (state.candidates.length === 1) applyCandidate(0);
         $("searchStatus").textContent = `已成功解析 ${cand.platform} 专辑《${cand.title}》并加入候选列表（点“选用”即可套用）。`;
         $("directReleaseUrl").value = "";
       } finally {
@@ -7215,8 +8248,17 @@
         const tracksCellHtml = trackCount
           ? `<div class="cand-cell nowrap"><span class="cand-cell-val cand-nowrap">${trackCount} 首</span><button type="button" class="field-use-btn${isExpanded ? " active" : ""}" data-toggle-tracks="${idx}" title="${isExpanded ? "收起曲目列表" : "展开查看曲目列表"}">${isExpanded ? "收起 ▴" : "展开 ▾"}</button><button type="button" class="field-use-btn" data-use="tracks" title="仅选用此版本的曲目列表">用</button></div>`
           : `<span style="color:#94a3b8;">0 首</span>`;
+        let matchRowHtml = "";
+        if (c._local_eval && c._local_eval.valid) {
+          const ev = c._local_eval;
+          const durTxt = ev.avgDurationDiffSec !== null ? ` · Δ${ev.avgDurationDiffSec}s` : "";
+          const badgeHtml = c._is_best_local_match
+            ? `<span class="best-match-tag">🏆 最佳匹配 ${ev.matchRate}%</span>`
+            : `<span class="cand-match-pill ${ev.matchRate >= 95 ? "high" : ev.matchRate >= 75 ? "mid" : "low"}">匹配 ${ev.matchRate}%</span>`;
+          matchRowHtml = `<div class="cand-match-row">${badgeHtml}<span class="cand-match-detail">${ev.matchedCount}/${ev.localCount}曲${durTxt}</span></div>`;
+        }
         tr.innerHTML = `
-          <td><strong>${escapeHtml(c.platform)}</strong><div style="font-size:11px;color:#667085">${escapeHtml(c.edition_note || "")}</div></td>
+          <td><strong>${escapeHtml(c.platform)}</strong><div style="font-size:11px;color:#667085">${escapeHtml(c.edition_note || "")}</div>${matchRowHtml}</td>
           <td>${cellWithUse(escapeHtml(c.title || "-"), "title", !!c.title)}</td>
           <td>${cellWithUse(escapeHtml((c.artists || []).join(", ") || "-"), "artists", !!(c.artists && c.artists.length))}</td>
           <td class="cand-nowrap">${cellWithUse(escapeHtml(c.release_date || "-"), "release_date", !!c.release_date, "用", "仅选用此字段", true)}</td>
@@ -7335,6 +8377,16 @@
 
       if (!overrideDate && c.url) {
         $("fSources").value = c.url;
+      }
+      if (state.localFiles.length) {
+        renderPreImportBar();
+        const bestIdx = state.candidates.findIndex((x) => x._is_best_local_match);
+        if (bestIdx >= 0 && state.candidates[bestIdx]._local_eval) {
+          renderBestMatchBanner(
+            { bestIdx, bestCandidate: state.candidates[bestIdx], bestEval: state.candidates[bestIdx]._local_eval },
+            state.discogsProbeStats
+          );
+        }
       }
     }
 
@@ -8549,8 +9601,45 @@
     $("btnAddArtist").addEventListener("click", triggerAddArtist);
     $("newArtistInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); triggerAddArtist(); } });
 
+    $("btnPrePickFolder").addEventListener("click", () => {
+      state.pendingFolderPickOrigin = "step1";
+      $("audioFolderInput").click();
+    });
+    $("btnClearPreImport").addEventListener("click", () => {
+      state.localFiles = [];
+      state.localFolderName = "";
+      state.localProfile = null;
+      state.localCovers = [];
+      state.hasScannedAudio = false;
+      state.discogsProbeStats = null;
+      $("audioWarnings").classList.add("hidden");
+      $("audioWarnings").innerHTML = "";
+      if (state.hasReferenceTracklist) {
+        state.tracks = state.tracks.map((t) => ({
+          ...t,
+          file_id: null,
+          file_path: null,
+          file_name: null,
+          file_size: 0,
+          is_oversized: false,
+          file_duration_sec: null,
+          _file: null,
+          is_lossless: null,
+          match_confidence: 0,
+          match_issues: [],
+        }));
+      } else {
+        state.tracks = [];
+      }
+      refreshLocalCandidateMatching(false);
+      renderPreImportBar();
+      renderTracks();
+      renderCoverPool();
+    });
+
     $("btnPickFolder").addEventListener("click", () => {
-      if (!state.hasReferenceTracklist) {
+      state.pendingFolderPickOrigin = "step2";
+      if (!state.hasReferenceTracklist && !state.localFiles.length) {
         $("noRefTracklistModal").classList.remove("hidden");
         return;
       }
@@ -8565,43 +9654,74 @@
     });
     $("btnConfirmNoRefImport").addEventListener("click", () => {
       $("noRefTracklistModal").classList.add("hidden");
+      state.pendingFolderPickOrigin = "step2";
       $("audioFolderInput").click();
     });
     $("audioFolderInput").addEventListener("change", async (e) => {
       const files = e.target.files;
       if (!files || !files.length) return;
+      const origin = state.pendingFolderPickOrigin || "step2";
       $("btnPickFolder").disabled = true;
+      $("btnPrePickFolder").disabled = true;
       $("pickedFolderLabel").textContent = `正在扫描 ${files.length} 个文件（解析 FLAC 标签与内嵌封面）...`;
+      $("preImportHint").textContent = `正在扫描 ${files.length} 个本地文件（解析标签、时长与内嵌封面）...`;
       $("audioWarnings").classList.add("hidden");
       try {
         const res = await scanLocalFolderFiles(files, state.hasReferenceTracklist ? state.tracks : []);
-        state.localFiles = res.files;
-        state.hasScannedAudio = true;
-        let nextTracks = res.matched_tracks.map((t) => ({
-          ...t,
-          inherit_album_artists: $("fIsVA").checked ? false : t.inherit_album_artists !== false,
-          artists: (t.artists || []).map((a) => (a.ncm_id ? a : bindArtistFromCache(a.name))),
-        }));
-        if (!state.hasReferenceTracklist) {
-          nextTracks = renumberTracks(nextTracks, state.settings.track_number_mode);
-        }
-        state.tracks = nextTracks;
-        state.localCovers = res.local_covers;
         const firstRel = files[0].webkitRelativePath || files[0].name;
         const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : "已选目录";
-        $("pickedFolderLabel").textContent = `已导入「${folderName}」：${res.files.length} 个音频，${res.local_covers.length} 张本地/内嵌封面${
-          state.hasReferenceTracklist ? "" : "（无参考曲目表，匹配度显示为「无法匹配」）"
-        }`;
+        state.localFiles = res.files;
+        state.localFolderName = folderName;
+        state.localProfile = buildLocalAudioProfile(res.files, folderName);
+        state.hasScannedAudio = true;
+        state.discogsProbeStats = null;
+        state.localCovers = res.local_covers;
+
+        // When pre-importing from Step 1, auto-fill empty album/artist search boxes from FLAC tags or folder name!
+        if (origin === "step1" && state.localProfile) {
+          if (!$("searchAlbum").value.trim() && state.localProfile.album) {
+            $("searchAlbum").value = state.localProfile.album;
+          }
+          if (!$("searchArtist").value.trim() && state.localProfile.artist) {
+            $("searchArtist").value = state.localProfile.artist;
+          }
+        }
+
         if (res.warnings.length) {
           $("audioWarnings").innerHTML = res.warnings.map((w) => `<div>⚠️ ${escapeHtml(w)}</div>`).join("");
           $("audioWarnings").classList.remove("hidden");
         }
-        renderTracks();
+
+        if (origin === "step1" && state.candidates.length) {
+          // Existing candidates already fetched: immediately score all and switch to the best match!
+          const bestRes = refreshLocalCandidateMatching(true);
+          if (bestRes && bestRes.bestCandidate && bestRes.bestEval) {
+            $("searchStatus").textContent = `已导入本地参考「${folderName}」，并自动切换至最匹配版本：${bestRes.bestCandidate.platform}（匹配度 ${bestRes.bestEval.matchRate}%）。`;
+          }
+        } else {
+          let nextTracks = res.matched_tracks.map((t) => ({
+            ...t,
+            inherit_album_artists: $("fIsVA").checked ? false : t.inherit_album_artists !== false,
+            artists: (t.artists || []).map((a) => (a.ncm_id ? a : bindArtistFromCache(a.name))),
+          }));
+          if (!state.hasReferenceTracklist) {
+            nextTracks = renumberTracks(nextTracks, state.settings.track_number_mode);
+          }
+          state.tracks = nextTracks;
+          renderTracks();
+          if (state.candidates.length) {
+            refreshLocalCandidateMatching(false);
+          }
+        }
+
+        renderPreImportBar();
         renderCoverPool();
       } catch (err) {
         alert("扫描本地文件夹失败：" + err.message);
+        renderPreImportBar();
       } finally {
         $("btnPickFolder").disabled = false;
+        $("btnPrePickFolder").disabled = false;
         e.target.value = "";
       }
     });
@@ -8693,7 +9813,11 @@
         state.candidates.forEach((c, i) => {
           if (expandedObjs.has(c)) state.expandedCandTracks.add(i);
         });
-        renderCandidates();
+        if (state.localFiles.length) {
+          refreshLocalCandidateMatching(false);
+        } else {
+          renderCandidates();
+        }
       }
       if (state.platformStatuses.length) {
         const pMap = getSourcePriorityMap(state.settings.source_priority);
