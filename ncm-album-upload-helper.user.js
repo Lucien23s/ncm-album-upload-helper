@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.21
+// @version      2.0.22
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1582,7 +1582,15 @@
 
     try {
       let resp = await discogsGet(`https://api.discogs.com/database/search?${qs.toString()}`, headers);
-      if (resp.status === 401) return [[], "Discogs Token 无效或未授权，请在设置页检查", probeStats];
+      if (resp.status === 401) {
+        return [
+          [],
+          hasToken
+            ? "Discogs Token 无效或已失效，请在⚙️设置页检查（可点输入框右侧「👁」核对是否被浏览器密码自动填充覆盖）"
+            : "Discogs 搜索需要免费 Personal Access Token，请先在⚙️设置页填写后再检索",
+          probeStats,
+        ];
+      }
       if (resp.status !== 200) return [[], `Discogs 搜索失败 (HTTP ${resp.status})`, probeStats];
 
       let rateRemaining = parseDiscogsRateRemaining(resp.headers);
@@ -6652,7 +6660,10 @@
               <div id="dateResolutionBanner" class="info-banner hidden"></div>
 
               <div class="divider"></div>
-              <h3 class="sub-title">最终定稿信息（可自由混搭修改）</h3>
+              <div class="label-row" style="margin-bottom:8px;height:auto;">
+                <h3 class="sub-title" style="margin:0;">最终定稿信息（可自由混搭修改）</h3>
+                <button id="btnClearFinalMeta" type="button" class="btn btn-secondary btn-xs">🧹 一键清空</button>
+              </div>
               <div class="form-grid-row1">
                 <div class="field">
                   <div id="albumTitleLabelRow" class="label-row">
@@ -6781,7 +6792,10 @@
                   <h2>② 导入本地音频文件夹 & 曲目匹配（支持分碟与单曲艺人）</h2>
                   <span id="overallMatchBadge" class="match-summary-badge hidden"></span>
                 </div>
-                <button id="btnAddTrack" type="button" class="btn btn-secondary btn-sm">+ 手动加一首</button>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <button id="btnAddTrack" type="button" class="btn btn-secondary btn-sm">+ 手动加一首</button>
+                  <button id="btnClearStep2" type="button" class="btn btn-secondary btn-sm">🧹 一键清空</button>
+                </div>
               </div>
               <div class="search-bar">
                 <input id="audioFolderInput" type="file" webkitdirectory multiple class="hidden" />
@@ -7013,8 +7027,14 @@
           <div class="modal-header"><h3>设置与艺人记忆库</h3></div>
           <div class="form-grid">
             <div class="field">
-              <label>Discogs Personal Access Token（可选，不填也能查；填后限流 25→60次/分 更稳）</label>
-              <input id="sDiscogsToken" type="password" placeholder="粘贴 Discogs Token" />
+              <div class="label-row">
+                <label>Discogs Personal Access Token（Discogs 搜索必填，免费，60次/分）</label>
+                <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener" style="font-size:11px;color:#2563eb;text-decoration:none;white-space:nowrap;">获取 Token ↗</a>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="sDiscogsToken" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="粘贴 Discogs Token" style="flex:1;" />
+                <button id="btnToggleDiscogsToken" type="button" class="btn btn-secondary btn-xs" title="显示 / 隐藏 Token">👁</button>
+              </div>
             </div>
             <div class="field">
               <label>封面拉伸阈值（默认 1.15）</label>
@@ -7051,8 +7071,8 @@
                 <option value="100">非 100% 即警告</option>
               </select>
             </div>
-            <div class="field"><label>Spotify Client ID（可选，填后支持关键词搜索；不填也可直链解析）</label><input id="sSpotifyId" type="text" placeholder="可选" /></div>
-            <div class="field"><label>Spotify Client Secret（可选）</label><input id="sSpotifySecret" type="password" placeholder="可选" /></div>
+            <div class="field"><label>Spotify Client ID（可选，填后支持关键词搜索；不填也可直链解析）</label><input id="sSpotifyId" type="text" autocomplete="off" data-lpignore="true" spellcheck="false" placeholder="可选" /></div>
+            <div class="field"><label>Spotify Client Secret（可选）</label><input id="sSpotifySecret" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="可选" /></div>
           </div>
           <div class="divider"></div>
           <div class="label-row" style="margin-bottom:8px;">
@@ -8246,7 +8266,7 @@
         const isExpanded = state.expandedCandTracks.has(idx);
         const normType = normalizeNcmAlbumType(c.release_type);
         const tracksCellHtml = trackCount
-          ? `<div class="cand-cell nowrap"><span class="cand-cell-val cand-nowrap">${trackCount} 首</span><button type="button" class="field-use-btn${isExpanded ? " active" : ""}" data-toggle-tracks="${idx}" title="${isExpanded ? "收起曲目列表" : "展开查看曲目列表"}">${isExpanded ? "收起 ▴" : "展开 ▾"}</button><button type="button" class="field-use-btn" data-use="tracks" title="仅选用此版本的曲目列表">用</button></div>`
+          ? `<div class="cand-cell nowrap"><span class="cand-cell-val cand-nowrap">${trackCount} 首</span><button type="button" class="field-use-btn${isExpanded ? " active" : ""}" data-toggle-tracks="${idx}" title="${isExpanded ? "收起曲目列表" : "展开查看曲目列表"}">${isExpanded ? "收起 ▴" : "展开 ▾"}</button><button type="button" class="field-use-btn" data-use="tracks" title="仅选用此版本的曲目列表">选用</button></div>`
           : `<span style="color:#94a3b8;">0 首</span>`;
         let matchRowHtml = "";
         if (c._local_eval && c._local_eval.valid) {
@@ -8314,7 +8334,7 @@
                 <div class="cand-tracks-head">
                   <span>🎵 ${escapeHtml(c.platform)} 曲目列表（共 ${trackCount} 首 · 曲序模式：${modeLabel}）</span>
                   <div style="display:flex;gap:6px;align-items:center;">
-                    <button type="button" class="btn btn-secondary btn-xs" data-sub-use-tracks="1">采用此曲目列表</button>
+                    <button type="button" class="btn btn-secondary btn-xs" data-sub-use-tracks="1">选用此曲目列表</button>
                     <button type="button" class="btn btn-secondary btn-xs" data-sub-collapse="1">收起 ▴</button>
                   </div>
                 </div>
@@ -9354,6 +9374,7 @@
 
     function openSettingsModal() {
       const s = state.settings;
+      $("sDiscogsToken").type = "password";
       $("sDiscogsToken").value = s.discogs_token || "";
       $("sThreshold").value = s.cover_stretch_threshold || 1.15;
       $("sDefaultGenre").value = NCM_GENRES.includes(s.default_genre) ? s.default_genre : "电子";
@@ -9606,6 +9627,8 @@
       $("audioFolderInput").click();
     });
     $("btnClearPreImport").addEventListener("click", () => {
+      const hadLocalSelected =
+        state.selectedCover && state.localCovers.some((c) => c.id === state.selectedCover.id);
       state.localFiles = [];
       state.localFolderName = "";
       state.localProfile = null;
@@ -9614,6 +9637,13 @@
       state.discogsProbeStats = null;
       $("audioWarnings").classList.add("hidden");
       $("audioWarnings").innerHTML = "";
+      if (hadLocalSelected) {
+        state.selectedCover = null;
+        state.processedCover = null;
+        $("processedCoverBox").innerHTML = `<span class="empty-cell">请在左侧点选一张封面</span>`;
+        $("coverModeBtns").classList.add("hidden");
+        $("coverMetaInfo").textContent = "";
+      }
       if (state.hasReferenceTracklist) {
         state.tracks = state.tracks.map((t) => ({
           ...t,
@@ -9767,6 +9797,72 @@
     $("coverModeBtns").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-mode]");
       if (btn && state.selectedCover) selectCover(state.selectedCover, btn.dataset.mode);
+    });
+
+    $("btnClearFinalMeta").addEventListener("click", () => {
+      $("fTitle").value = "";
+      state.origAlbumTitle = null;
+      $("btnRestoreOrigAlbumTitle").classList.add("hidden");
+      autoResize($("fTitle"));
+      $("fType").value = "专辑";
+      $("fCompany").value = "";
+      $("fDate").value = "";
+      $("fDate").classList.remove("input-invalid");
+      $("fDateErr").classList.add("hidden");
+      $("fDateErr").textContent = "";
+      state.albumLanguages = [];
+      $("fLanguage").value = "";
+      state.albumLangChineseOpen = false;
+      state.albumLangWarnMsg = "";
+      renderAlbumLangPicker();
+      state.albumGenres = [];
+      renderAlbumGenrePicker();
+      state.albumArtists = [];
+      $("newArtistInput").value = "";
+      applyVariousArtistsState(false);
+      $("fSources").value = "";
+      $("fSubtitle").value = "";
+      $("fTransTitle").value = "";
+      $("fDesc").value = "";
+      $("fRemark").value = "";
+      state.selectedCandidateIdx = -1;
+      if (state.candidates.length) renderCandidates();
+      renderTracks();
+      $("searchStatus").textContent = "已一键清空最终定稿信息。";
+    });
+
+    $("btnClearStep2").addEventListener("click", () => {
+      const hadLocalSelected =
+        state.selectedCover && state.localCovers.some((c) => c.id === state.selectedCover.id);
+      state.tracks = [];
+      state.hasReferenceTracklist = false;
+      state.localFiles = [];
+      state.localFolderName = "";
+      state.localProfile = null;
+      state.localCovers = [];
+      state.hasScannedAudio = false;
+      state.discogsProbeStats = null;
+      $("audioWarnings").classList.add("hidden");
+      $("audioWarnings").innerHTML = "";
+      $("oversizedAudioBanner").classList.add("hidden");
+      $("oversizedAudioBanner").innerHTML = "";
+      $("btnRestoreOrigTitles").classList.add("hidden");
+      if (hadLocalSelected) {
+        state.selectedCover = null;
+        state.processedCover = null;
+        $("processedCoverBox").innerHTML = `<span class="empty-cell">请在左侧点选一张封面</span>`;
+        $("coverModeBtns").classList.add("hidden");
+        $("coverMetaInfo").textContent = "";
+      }
+      refreshLocalCandidateMatching(false);
+      renderPreImportBar();
+      renderTracks();
+      renderCoverPool();
+    });
+
+    $("btnToggleDiscogsToken").addEventListener("click", () => {
+      const inp = $("sDiscogsToken");
+      inp.type = inp.type === "password" ? "text" : "password";
     });
 
     $("btnStartAutofill").addEventListener("click", startAutofill);
