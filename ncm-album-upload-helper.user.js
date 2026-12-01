@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.26
+// @version      2.0.27
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1046,6 +1046,7 @@
     const fillOrder = normalizeSourcePriority(priorityList);
     let base = primary;
     let [y, mo, d] = parseDateParts(base.release_date);
+    let borrowedFromOther = false;
     if (!y) {
       for (const cand of allCandidates) {
         const [cy, cmo, cd] = parseDateParts(cand.release_date);
@@ -1054,6 +1055,7 @@
           mo = cmo;
           d = cd;
           base = cand;
+          borrowedFromOther = cand !== primary;
           break;
         }
       }
@@ -1063,6 +1065,7 @@
         final_date: "",
         base_source: base.platform,
         base_raw_date: base.release_date,
+        is_completed: false,
         note: "各平台均未获取到有效发行年份，请手动填写 YYYY-MM-DD",
       };
     }
@@ -1077,7 +1080,10 @@
         final_date: `${y}-${mo}-${d}`,
         base_source: base.platform,
         base_raw_date: base.release_date,
-        note: `直接采用 ${base.platform} 完整日期`,
+        is_completed: borrowedFromOther,
+        note: borrowedFromOther
+          ? `原选中 ${primary.platform} 缺少发行日期，已按优先级补全自 ${base.platform} (${base.release_date})`
+          : `直接采用 ${base.platform} 完整日期`,
       };
     }
 
@@ -1096,6 +1102,7 @@
             final_date: `${y}-${cmo}-${finalD}`,
             base_source: base.platform,
             base_raw_date: base.release_date,
+            is_completed: true,
             note: `${base.platform} 为 ${base.release_date}（疑似 01-01 默认占位），已优先采用同年份 ${plat} 具体日期 (${cand.release_date})`,
           };
         }
@@ -1104,6 +1111,7 @@
         final_date: `${y}-01-01`,
         base_source: base.platform,
         base_raw_date: base.release_date,
+        is_completed: true,
         note: `采用 ${base.platform} (${base.release_date})（同年份无其他非 01-01 具体日期，请留意是否为默认占位）`,
       };
     }
@@ -1114,6 +1122,7 @@
         final_date: `${y}-${mo}-01`,
         base_source: base.platform,
         base_raw_date: base.release_date,
+        is_completed: true,
         note: `首版 ${base.platform} (${base.release_date}) 已含年份与月份，缺省日按 01 补全`,
       };
     }
@@ -1171,6 +1180,7 @@
       final_date: `${y}-${mo}-${d}`,
       base_source: base.platform,
       base_raw_date: base.release_date,
+      is_completed: true,
       note: notes.join("；"),
     };
   }
@@ -3964,26 +3974,36 @@
     return t.replace(/\s+/g, " ").trim();
   }
 
-  function levenshteinSimilarity(a, b) {
-    if (!a || !b) return 0;
-    if (a === b) return 1;
-    const m = a.length;
-    const n = b.length;
+  function damerauLevenshteinDist(a, b) {
+    const s1 = String(a || "");
+    const s2 = String(b || "");
+    if (!s1) return s2.length;
+    if (!s2) return s1.length;
+    if (s1 === s2) return 0;
+    const m = s1.length;
+    const n = s2.length;
     // Damerau-Levenshtein (OSA): adjacent character transpositions like "age" <-> "aeg" count as 1 edit instead of 2
     const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
     for (let i = 0; i <= m; i++) dp[i][0] = i;
     for (let j = 0; j <= n; j++) dp[0][j] = j;
     for (let i = 1; i <= m; i++) {
       for (let j = 1; j <= n; j++) {
-        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
         let val = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
-        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        if (i > 1 && j > 1 && s1[i - 1] === s2[j - 2] && s1[i - 2] === s2[j - 1]) {
           val = Math.min(val, dp[i - 2][j - 2] + 1);
         }
         dp[i][j] = val;
       }
     }
-    return Math.max(0, 1 - dp[m][n] / Math.max(m, n));
+    return dp[m][n];
+  }
+
+  function levenshteinSimilarity(a, b) {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    const dist = damerauLevenshteinDist(a, b);
+    return Math.max(0, 1 - dist / Math.max(a.length, b.length));
   }
 
   function detectSwappedAudioPairs(tracks) {
@@ -3993,16 +4013,21 @@
     for (let i = 0; i < list.length; i++) {
       const a = list[i];
       if (used.has(i) || !a || !a._file || !a.duration_sec || !a.file_duration_sec) continue;
-      const diffA = Math.abs(a.duration_sec - a.file_duration_sec);
-      if (diffA <= 60) continue;
+      const rA = Math.round(a.duration_sec);
+      const fA = Math.round(a.file_duration_sec);
+      const diffA = Math.abs(rA - fA);
+      // Strict threshold: both tracks must deviate > 2 minutes (120s) AND match reference with 0s error after swap
+      if (diffA <= 120) continue;
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j];
         if (used.has(j) || !b || !b._file || !b.duration_sec || !b.file_duration_sec) continue;
-        const diffB = Math.abs(b.duration_sec - b.file_duration_sec);
-        if (diffB <= 60) continue;
-        const swappedDiffA = Math.abs(a.duration_sec - b.file_duration_sec);
-        const swappedDiffB = Math.abs(b.duration_sec - a.file_duration_sec);
-        if (swappedDiffA <= 10 && swappedDiffB <= 10) {
+        const rB = Math.round(b.duration_sec);
+        const fB = Math.round(b.file_duration_sec);
+        const diffB = Math.abs(rB - fB);
+        if (diffB <= 120) continue;
+        const swappedDiffA = Math.abs(rA - fB);
+        const swappedDiffB = Math.abs(rB - fA);
+        if (swappedDiffA === 0 && swappedDiffB === 0) {
           used.add(i);
           used.add(j);
           pairs.push({
@@ -4020,6 +4045,92 @@
       }
     }
     return pairs;
+  }
+
+  function extractCleanLocalTitle(af) {
+    if (!af) return "";
+    if (af.tag_title && String(af.tag_title).trim()) return String(af.tag_title).trim();
+    const stem = getStem(af.file_name || "");
+    const stripped = stem
+      .replace(/^\s*(?:(?:cd|disc|disk)\s*\d+[-_.\s]*)?\d{1,3}\s*[-._\s]+\s*/i, "")
+      .replace(/_/g, " ")
+      .trim();
+    return stripped || stem.trim();
+  }
+
+  function detectLocalTitleDiffs(tracks, localFiles) {
+    const list = tracks || [];
+    const files = localFiles || [];
+    if (!list.length || !files.length) return [];
+    const afById = new Map(files.map((f) => [f.id, f]));
+    const diffs = [];
+    list.forEach((t, idx) => {
+      if (!t || !t._file || !t.file_id) return;
+      const af = afById.get(t.file_id);
+      if (!af) return;
+      const refTitle = (typeof t._ref_title === "string" && t._ref_title.trim()
+        ? t._ref_title
+        : t.title || ""
+      ).trim();
+      let localTitle = extractCleanLocalTitle(af);
+      if (!refTitle || !localTitle) return;
+
+      const cleanRef = cleanMatchText(refTitle);
+      let cleanLocal = cleanMatchText(localTitle);
+      // If bare filename (no embedded title tag) uses "Artist - Title", strip leading artist prefix when right side matches better
+      if (!af.tag_title && localTitle.includes(" - ")) {
+        const dashParts = localTitle.split(/\s+-\s+/);
+        if (dashParts.length >= 2) {
+          const tail = dashParts.slice(1).join(" - ").trim();
+          const cleanTail = cleanMatchText(tail);
+          if (cleanTail && levenshteinSimilarity(cleanRef, cleanTail) > levenshteinSimilarity(cleanRef, cleanLocal)) {
+            localTitle = tail;
+            cleanLocal = cleanTail;
+          }
+        }
+      }
+      if (!cleanRef || !cleanLocal || cleanRef === cleanLocal) return;
+
+      const dist = damerauLevenshteinDist(cleanRef, cleanLocal);
+      const sim = levenshteinSimilarity(cleanRef, cleanLocal);
+      const maxLen = Math.max(cleanRef.length, cleanLocal.length);
+      if (sim < 0.45 && !(dist <= 2 && maxLen >= 3)) return;
+
+      const cur = String(t.title || "").trim();
+      diffs.push({
+        idx,
+        label: `Disc ${t.disc || 1} #${t.track_number || idx + 1}`,
+        refTitle,
+        localTitle,
+        simPct: Math.round(sim * 100),
+        dist,
+        usingRef: cur === refTitle,
+        usingLocal: cur === localTitle,
+      });
+    });
+    return diffs;
+  }
+
+  function computeDropInsertIndex(fromIdx, targetIdx, placeAfter) {
+    let dest = placeAfter ? targetIdx + 1 : targetIdx;
+    if (fromIdx < dest) dest -= 1;
+    return dest;
+  }
+
+  function reorderArrayItem(arr, fromIdx, insertIdx) {
+    const copy = [...(arr || [])];
+    if (
+      fromIdx < 0 ||
+      fromIdx >= copy.length ||
+      insertIdx < 0 ||
+      insertIdx >= copy.length ||
+      fromIdx === insertIdx
+    ) {
+      return copy;
+    }
+    const [item] = copy.splice(fromIdx, 1);
+    copy.splice(insertIdx, 0, item);
+    return copy;
   }
 
   function inferDiscFromRelPath(relPath, fileName) {
@@ -4175,14 +4286,376 @@
     return info;
   }
 
-  async function parseWavDuration(file) {
+  function createEmptyAudioTagInfo() {
+    return {
+      title: null,
+      artist: null,
+      album: null,
+      albumArtist: null,
+      year: null,
+      label: null,
+      catno: null,
+      trackNumber: null,
+      disc: null,
+      durationSec: null,
+      pictureBlob: null,
+    };
+  }
+
+  function decodeId3String(bytes, encoding) {
+    if (!bytes || !bytes.length) return "";
     try {
-      const buf = await file.slice(0, Math.min(file.size, 65536)).arrayBuffer();
+      if (encoding === 3) {
+        return new TextDecoder("utf-8").decode(bytes).replace(/\0+$/g, "").trim();
+      }
+      if (encoding === 1) {
+        if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+          return new TextDecoder("utf-16le").decode(bytes.subarray(2)).replace(/\0+$/g, "").trim();
+        }
+        if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+          return new TextDecoder("utf-16be").decode(bytes.subarray(2)).replace(/\0+$/g, "").trim();
+        }
+        return new TextDecoder("utf-16le").decode(bytes).replace(/\0+$/g, "").trim();
+      }
+      if (encoding === 2) {
+        return new TextDecoder("utf-16be").decode(bytes).replace(/\0+$/g, "").trim();
+      }
+      return new TextDecoder("iso-8859-1").decode(bytes).replace(/\0+$/g, "").trim();
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function parseId3v2Buffer(buf, targetInfo) {
+    const info = targetInfo || createEmptyAudioTagInfo();
+    try {
+      const bytes = new Uint8Array(buf);
+      if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return info;
+      const ver = bytes[3];
+      const flags = bytes[5];
+      const tagSize =
+        ((bytes[6] & 0x7f) << 21) |
+        ((bytes[7] & 0x7f) << 14) |
+        ((bytes[8] & 0x7f) << 7) |
+        (bytes[9] & 0x7f);
+      const limit = Math.min(bytes.length, 10 + tagSize);
+      const view = new DataView(buf);
+      let pos = 10;
+
+      // Skip ID3v2.3 / v2.4 extended header if present
+      if ((flags & 0x40) && ver >= 3 && pos + 4 <= limit) {
+        const extSize =
+          ver === 4
+            ? ((bytes[pos] & 0x7f) << 21) | ((bytes[pos + 1] & 0x7f) << 14) | ((bytes[pos + 2] & 0x7f) << 7) | (bytes[pos + 3] & 0x7f)
+            : view.getUint32(pos, false) + 4;
+        pos += Math.max(4, extSize);
+      }
+
+      const applyTextFrame = (fid, rawVal) => {
+        const val = String(rawVal || "").replace(/\0/g, " ").trim();
+        if (!val) return;
+        if ((fid === "TIT2" || fid === "TT2") && !info.title) info.title = val;
+        else if ((fid === "TPE1" || fid === "TP1") && !info.artist) info.artist = val;
+        else if ((fid === "TPE2" || fid === "TP2") && !info.albumArtist) info.albumArtist = val;
+        else if ((fid === "TALB" || fid === "TAL") && !info.album) info.album = val;
+        else if ((fid === "TPUB" || fid === "TPB") && !info.label) info.label = val;
+        else if ((fid === "TRCK" || fid === "TRK") && !info.trackNumber) info.trackNumber = parseIntTag(val);
+        else if ((fid === "TPOS" || fid === "TPA") && !info.disc) info.disc = parseIntTag(val);
+        else if ((fid === "TDRC" || fid === "TYER" || fid === "TYE" || fid === "TDOR") && !info.year) {
+          const ym = val.match(/\b(19\d{2}|20\d{2})\b/);
+          if (ym) info.year = parseInt(ym[1], 10);
+        }
+      };
+
+      while (pos < limit) {
+        if (bytes[pos] === 0) break;
+        let fid = "";
+        let fsize = 0;
+        let headerLen = 0;
+        if (ver === 2) {
+          if (pos + 6 > limit) break;
+          fid = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2]);
+          fsize = (bytes[pos + 3] << 16) | (bytes[pos + 4] << 8) | bytes[pos + 5];
+          headerLen = 6;
+        } else {
+          if (pos + 10 > limit) break;
+          fid = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+          if (ver === 4) {
+            fsize =
+              ((bytes[pos + 4] & 0x7f) << 21) |
+              ((bytes[pos + 5] & 0x7f) << 14) |
+              ((bytes[pos + 6] & 0x7f) << 7) |
+              (bytes[pos + 7] & 0x7f);
+          } else {
+            fsize = view.getUint32(pos + 4, false);
+          }
+          headerLen = 10;
+        }
+        if (!/^[A-Z0-9]{3,4}$/.test(fid) || fsize <= 0 || pos + headerLen + fsize > limit) break;
+        const dataStart = pos + headerLen;
+        const frameData = bytes.subarray(dataStart, dataStart + fsize);
+
+        if (fid[0] === "T" && fid !== "TXXX" && fid !== "TXX") {
+          const enc = frameData[0];
+          const txt = decodeId3String(frameData.subarray(1), enc);
+          applyTextFrame(fid, txt);
+        } else if (fid === "TXXX" && frameData.length > 2) {
+          const enc = frameData[0];
+          const isWide = enc === 1 || enc === 2;
+          let sep = -1;
+          if (isWide) {
+            for (let p = 1; p + 1 < frameData.length; p += 2) {
+              if (frameData[p] === 0 && frameData[p + 1] === 0) { sep = p; break; }
+            }
+          } else {
+            sep = frameData.indexOf(0, 1);
+          }
+          if (sep > 1) {
+            const desc = decodeId3String(frameData.subarray(1, sep), enc).toUpperCase();
+            const val = decodeId3String(frameData.subarray(sep + (isWide ? 2 : 1)), enc);
+            if ((desc === "CATALOGNUMBER" || desc === "CATALOG" || desc === "CATALOGNO") && val && !info.catno) {
+              info.catno = val;
+            } else if ((desc === "LABEL" || desc === "ORGANIZATION") && val && !info.label) {
+              info.label = val;
+            }
+          }
+        } else if (fid === "APIC" && !info.pictureBlob && frameData.length > 16) {
+          const enc = frameData[0];
+          const mimeEnd = frameData.indexOf(0, 1);
+          if (mimeEnd > 1 && mimeEnd + 2 < frameData.length) {
+            const mime = new TextDecoder("iso-8859-1").decode(frameData.subarray(1, mimeEnd)).trim() || "image/jpeg";
+            let p = mimeEnd + 2; // skip null + pictureType
+            if (enc === 1 || enc === 2) {
+              while (p + 1 < frameData.length && !(frameData[p] === 0 && frameData[p + 1] === 0)) p += 2;
+              p += 2;
+            } else {
+              while (p < frameData.length && frameData[p] !== 0) p += 1;
+              p += 1;
+            }
+            if (p < frameData.length) {
+              info.pictureBlob = new Blob([frameData.subarray(p)], { type: mime.includes("/") ? mime : "image/jpeg" });
+            }
+          }
+        }
+        pos += headerLen + fsize;
+      }
+    } catch (_) {}
+    return info;
+  }
+
+  function parseApeFooterBuffer(buf, targetInfo) {
+    const info = targetInfo || createEmptyAudioTagInfo();
+    try {
+      const bytes = new Uint8Array(buf);
+      if (bytes.length < 32) return info;
+      const view = new DataView(buf);
+      const checkFooterAt = (off) => {
+        if (off < 0 || off + 32 > bytes.length) return false;
+        return String.fromCharCode(...bytes.subarray(off, off + 8)) === "APETAGEX";
+      };
+      let footerOff = -1;
+      if (checkFooterAt(bytes.length - 32)) footerOff = bytes.length - 32;
+      else if (bytes.length >= 160 && checkFooterAt(bytes.length - 160)) footerOff = bytes.length - 160;
+      if (footerOff < 0) return info;
+
+      const tagSize = view.getUint32(footerOff + 12, true); // includes footer (32B), excludes header
+      const itemCount = view.getUint32(footerOff + 16, true);
+      const itemsStart = footerOff + 32 - tagSize;
+      if (itemsStart < 0 || itemCount > 512) return info;
+
+      const dec = new TextDecoder("utf-8");
+      let p = itemsStart;
+      for (let i = 0; i < itemCount && p + 8 < footerOff; i++) {
+        const valSize = view.getUint32(p, true);
+        const itemFlags = view.getUint32(p + 4, true);
+        p += 8;
+        const keyEnd = bytes.indexOf(0, p);
+        if (keyEnd < 0 || keyEnd >= footerOff || keyEnd + 1 + valSize > footerOff) break;
+        const key = new TextDecoder("iso-8859-1").decode(bytes.subarray(p, keyEnd)).trim().toUpperCase();
+        p = keyEnd + 1;
+        const isBinary = ((itemFlags >> 1) & 3) === 1;
+        if (!isBinary && valSize > 0) {
+          const val = dec.decode(bytes.subarray(p, p + valSize)).replace(/\0/g, " ").trim();
+          if (val) {
+            if (key === "TITLE" && !info.title) info.title = val;
+            else if (key === "ARTIST" && !info.artist) info.artist = val;
+            else if (key === "ALBUM" && !info.album) info.album = val;
+            else if ((key === "ALBUM ARTIST" || key === "ALBUMARTIST") && !info.albumArtist) info.albumArtist = val;
+            else if ((key === "TRACK" || key === "TRACKNUMBER") && !info.trackNumber) info.trackNumber = parseIntTag(val);
+            else if ((key === "DISC" || key === "DISCNUMBER") && !info.disc) info.disc = parseIntTag(val);
+            else if ((key === "YEAR" || key === "DATE") && !info.year) {
+              const ym = val.match(/\b(19\d{2}|20\d{2})\b/);
+              if (ym) info.year = parseInt(ym[1], 10);
+            } else if ((key === "LABEL" || key === "PUBLISHER") && !info.label) info.label = val;
+            else if ((key === "CATALOG" || key === "CATALOGNUMBER" || key === "CATALOGNO") && !info.catno) info.catno = val;
+          }
+        }
+        p += valSize;
+      }
+    } catch (_) {}
+    return info;
+  }
+
+  async function parseMp3Tags(file) {
+    const info = createEmptyAudioTagInfo();
+    try {
+      const headBuf = await file.slice(0, Math.min(file.size, 4 * 1024 * 1024)).arrayBuffer();
+      parseId3v2Buffer(headBuf, info);
+      if (file.size >= 128) {
+        const tailSize = Math.min(file.size, 65536);
+        const tailBuf = await file.slice(file.size - tailSize, file.size).arrayBuffer();
+        parseApeFooterBuffer(tailBuf, info);
+        // ID3v1 / ID3v1.1 fallback (last 128 bytes)
+        const tb = new Uint8Array(tailBuf);
+        const id3v1Off = tb.length - 128;
+        if (id3v1Off >= 0 && tb[id3v1Off] === 0x54 && tb[id3v1Off + 1] === 0x41 && tb[id3v1Off + 2] === 0x47) {
+          const dec = new TextDecoder("iso-8859-1");
+          const readStr = (s, len) => dec.decode(tb.subarray(id3v1Off + s, id3v1Off + s + len)).replace(/\0+$/g, "").trim();
+          const t = readStr(3, 30);
+          const ar = readStr(33, 30);
+          const al = readStr(63, 30);
+          const yr = readStr(93, 4);
+          if (t && !info.title) info.title = t;
+          if (ar && !info.artist) info.artist = ar;
+          if (al && !info.album) info.album = al;
+          if (/^(19|20)\d{2}$/.test(yr) && !info.year) info.year = parseInt(yr, 10);
+          if (tb[id3v1Off + 125] === 0 && tb[id3v1Off + 126] > 0 && !info.trackNumber) {
+            info.trackNumber = tb[id3v1Off + 126];
+          }
+        }
+      }
+    } catch (_) {}
+    return info;
+  }
+
+  function parseMp4IlstFromBuffer(buf, info) {
+    const bytes = new Uint8Array(buf);
+    const view = new DataView(buf);
+    const dec = new TextDecoder("utf-8");
+    let foundIlst = false;
+
+    const readFourCC = (off) =>
+      String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+
+    const walk = (start, end, depth) => {
+      if (depth > 8) return;
+      let pos = start;
+      while (pos + 8 <= end) {
+        let size = view.getUint32(pos, false);
+        const type = readFourCC(pos + 4);
+        let hdr = 8;
+        if (size === 1 && pos + 16 <= end) {
+          size = view.getUint32(pos + 12, false);
+          hdr = 16;
+        } else if (size === 0) {
+          size = end - pos;
+        }
+        if (size < hdr || pos + size > end) break;
+        const boxEnd = pos + size;
+
+        if (type === "moov" || type === "udta") {
+          walk(pos + hdr, boxEnd, depth + 1);
+        } else if (type === "meta") {
+          // FullBox: 4 bytes version+flags before child atoms
+          walk(pos + hdr + 4, boxEnd, depth + 1);
+        } else if (type === "ilst") {
+          foundIlst = true;
+          let ip = pos + hdr;
+          while (ip + 8 <= boxEnd) {
+            const isz = view.getUint32(ip, false);
+            const itype = readFourCC(ip + 4);
+            if (isz < 8 || ip + isz > boxEnd) break;
+            // Find child 'data' atom inside item
+            let dp = ip + 8;
+            while (dp + 16 <= ip + isz) {
+              const dsz = view.getUint32(dp, false);
+              const dtype = readFourCC(dp + 4);
+              if (dsz < 16 || dp + dsz > ip + isz) break;
+              if (dtype === "data") {
+                const flagType = view.getUint32(dp + 8, false) & 0xffffff;
+                const payload = bytes.subarray(dp + 16, dp + dsz);
+                if (itype === "trkn" && payload.length >= 4 && !info.trackNumber) {
+                  const tn = (payload[2] << 8) | payload[3];
+                  if (tn > 0) info.trackNumber = tn;
+                } else if (itype === "disk" && payload.length >= 4 && !info.disc) {
+                  const dn = (payload[2] << 8) | payload[3];
+                  if (dn > 0) info.disc = dn;
+                } else if (itype === "covr" && !info.pictureBlob && payload.length > 0) {
+                  const mime = flagType === 14 ? "image/png" : "image/jpeg";
+                  info.pictureBlob = new Blob([payload], { type: mime });
+                } else if (flagType === 1) {
+                  const val = dec.decode(payload).replace(/\0/g, "").trim();
+                  if (val) {
+                    if (itype === "\xA9nam" && !info.title) info.title = val;
+                    else if (itype === "\xA9ART" && !info.artist) info.artist = val;
+                    else if (itype === "aART" && !info.albumArtist) info.albumArtist = val;
+                    else if (itype === "\xA9alb" && !info.album) info.album = val;
+                    else if (itype === "\xA9day" && !info.year) {
+                      const ym = val.match(/\b(19\d{2}|20\d{2})\b/);
+                      if (ym) info.year = parseInt(ym[1], 10);
+                    }
+                  }
+                }
+                break;
+              }
+              dp += dsz;
+            }
+            ip += isz;
+          }
+        }
+        pos = boxEnd;
+      }
+    };
+
+    walk(0, bytes.length, 0);
+    return foundIlst;
+  }
+
+  async function parseMp4Tags(file) {
+    const info = createEmptyAudioTagInfo();
+    try {
+      const sliceSize = Math.min(file.size, 4 * 1024 * 1024);
+      const headBuf = await file.slice(0, sliceSize).arrayBuffer();
+      const found = parseMp4IlstFromBuffer(headBuf, info);
+      if (!found && file.size > sliceSize) {
+        const tailBuf = await file.slice(file.size - sliceSize, file.size).arrayBuffer();
+        // Scan for 'moov' atom inside tail slice when moov sits after mdat
+        const tb = new Uint8Array(tailBuf);
+        const tv = new DataView(tailBuf);
+        for (let i = 4; i + 4 <= tb.length; i++) {
+          if (tb[i] === 0x6d && tb[i + 1] === 0x6f && tb[i + 2] === 0x6f && tb[i + 3] === 0x76) {
+            const sz = tv.getUint32(i - 4, false);
+            if (sz >= 16 && i - 4 + sz <= tb.length) {
+              parseMp4IlstFromBuffer(tailBuf.slice(i - 4, i - 4 + sz), info);
+              break;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return info;
+  }
+
+  async function parseApeTags(file) {
+    const info = createEmptyAudioTagInfo();
+    try {
+      const tailSize = Math.min(file.size, 65536);
+      const tailBuf = await file.slice(file.size - tailSize, file.size).arrayBuffer();
+      parseApeFooterBuffer(tailBuf, info);
+    } catch (_) {}
+    return info;
+  }
+
+  async function parseWavTags(file) {
+    const info = createEmptyAudioTagInfo();
+    try {
+      const readSize = Math.min(file.size, 256 * 1024);
+      const buf = await file.slice(0, readSize).arrayBuffer();
       const view = new DataView(buf);
       const bytes = new Uint8Array(buf);
-      if (buf.byteLength < 44) return null;
-      const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-      if (magic !== "RIFF") return null;
+      if (buf.byteLength < 44) return info;
+      if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== "RIFF") return info;
+      const dec = new TextDecoder("utf-8");
       let offset = 12;
       let byteRate = 0;
       let dataSize = 0;
@@ -4193,13 +4666,86 @@
           byteRate = view.getUint32(offset + 16, true);
         } else if (id === "data") {
           dataSize = sz;
-          break;
+        } else if (id === "LIST" && offset + 12 <= buf.byteLength) {
+          const listType = String.fromCharCode(bytes[offset + 8], bytes[offset + 9], bytes[offset + 10], bytes[offset + 11]);
+          if (listType === "INFO") {
+            let p = offset + 12;
+            const listEnd = Math.min(buf.byteLength, offset + 8 + sz);
+            while (p + 8 <= listEnd) {
+              const cid = String.fromCharCode(bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]);
+              const csz = view.getUint32(p + 4, true);
+              if (p + 8 + csz > listEnd) break;
+              const val = dec.decode(bytes.subarray(p + 8, p + 8 + csz)).replace(/\0+$/g, "").trim();
+              if (val) {
+                if (cid === "INAM" && !info.title) info.title = val;
+                else if (cid === "IART" && !info.artist) info.artist = val;
+                else if (cid === "IPRD" && !info.album) info.album = val;
+                else if ((cid === "ITRK" || cid === "TRCK") && !info.trackNumber) info.trackNumber = parseIntTag(val);
+                else if (cid === "IDSC" && !info.disc) info.disc = parseIntTag(val);
+                else if (cid === "ICRD" && !info.year) {
+                  const ym = val.match(/\b(19\d{2}|20\d{2})\b/);
+                  if (ym) info.year = parseInt(ym[1], 10);
+                }
+              }
+              p += 8 + csz + (csz % 2);
+            }
+          }
+        } else if ((id === "id3 " || id === "ID3 ") && offset + 8 + sz <= buf.byteLength) {
+          parseId3v2Buffer(buf.slice(offset + 8, offset + 8 + sz), info);
         }
-        offset += 8 + sz + (sz % 2);
+        const nextOff = offset + 8 + sz + (sz % 2);
+        if (nextOff <= offset || nextOff > buf.byteLength) break;
+        offset = nextOff;
       }
-      if (byteRate > 0 && dataSize > 0) return Math.round(dataSize / byteRate);
+      if (byteRate > 0 && dataSize > 0) info.durationSec = Math.round(dataSize / byteRate);
+      // Trailing LIST/INFO or id3 chunk often lives after a large PCM data chunk
+      if (file.size > readSize && (!info.title || !info.trackNumber)) {
+        const tailSize = Math.min(file.size - readSize, 131072);
+        const tailBuf = await file.slice(file.size - tailSize, file.size).arrayBuffer();
+        const tb = new Uint8Array(tailBuf);
+        const tv = new DataView(tailBuf);
+        for (let i = 0; i + 12 <= tb.length; i++) {
+          if (tb[i] === 0x4c && tb[i + 1] === 0x49 && tb[i + 2] === 0x53 && tb[i + 3] === 0x54 &&
+              tb[i + 8] === 0x49 && tb[i + 9] === 0x4e && tb[i + 10] === 0x46 && tb[i + 11] === 0x4f) {
+            const sz = tv.getUint32(i + 4, true);
+            let p = i + 12;
+            const listEnd = Math.min(tb.length, i + 8 + sz);
+            while (p + 8 <= listEnd) {
+              const cid = String.fromCharCode(tb[p], tb[p + 1], tb[p + 2], tb[p + 3]);
+              const csz = tv.getUint32(p + 4, true);
+              if (p + 8 + csz > listEnd) break;
+              const val = dec.decode(tb.subarray(p + 8, p + 8 + csz)).replace(/\0+$/g, "").trim();
+              if (val) {
+                if (cid === "INAM" && !info.title) info.title = val;
+                else if (cid === "IART" && !info.artist) info.artist = val;
+                else if (cid === "IPRD" && !info.album) info.album = val;
+                else if ((cid === "ITRK" || cid === "TRCK") && !info.trackNumber) info.trackNumber = parseIntTag(val);
+                else if (cid === "IDSC" && !info.disc) info.disc = parseIntTag(val);
+                else if (cid === "ICRD" && !info.year) {
+                  const ym = val.match(/\b(19\d{2}|20\d{2})\b/);
+                  if (ym) info.year = parseInt(ym[1], 10);
+                }
+              }
+              p += 8 + csz + (csz % 2);
+            }
+            break;
+          } else if (((tb[i] === 0x69 && tb[i + 1] === 0x64) || (tb[i] === 0x49 && tb[i + 1] === 0x44)) &&
+                     tb[i + 2] === 0x33 && tb[i + 3] === 0x20) {
+            const sz = tv.getUint32(i + 4, true);
+            if (sz >= 10 && i + 8 + sz <= tb.length) {
+              parseId3v2Buffer(tailBuf.slice(i + 8, i + 8 + sz), info);
+              break;
+            }
+          }
+        }
+      }
     } catch (_) {}
-    return null;
+    return info;
+  }
+
+  async function parseWavDuration(file) {
+    const info = await parseWavTags(file);
+    return info.durationSec;
   }
 
   function probeAudioElementDuration(file) {
@@ -4737,35 +5283,29 @@
       const ext = getExt(file.name);
       const relPath = file.webkitRelativePath || file.name;
       if (LOSSLESS_EXTS.has(ext) || LOSSY_EXTS.has(ext)) {
-        let disc = inferDiscFromRelPath(relPath, file.name);
-        let trkNum = inferTrackNumFromStem(getStem(file.name));
-        let tagTitle = null;
-        let tagArtist = null;
-        let tagAlbum = null;
-        let tagAlbumArtist = null;
-        let tagYear = null;
-        let tagLabel = null;
-        let tagCatno = null;
-        let durSec = null;
+        // Strict ordering priority: Embedded Metadata Attributes > Filename/Folder Number > Alphabetical Order
+        const fallbackDisc = inferDiscFromRelPath(relPath, file.name);
+        const fallbackTrkNum = inferTrackNumFromStem(getStem(file.name));
+        let meta = null;
+        if (ext === ".flac") meta = await parseFlacHeader(file);
+        else if (ext === ".mp3") meta = await parseMp3Tags(file);
+        else if (ext === ".m4a") meta = await parseMp4Tags(file);
+        else if (ext === ".ape" || ext === ".wv") meta = await parseApeTags(file);
+        else if (ext === ".wav") meta = await parseWavTags(file);
 
-        if (ext === ".flac") {
-          const flac = await parseFlacHeader(file);
-          if (flac.title) tagTitle = flac.title;
-          if (flac.artist) tagArtist = flac.artist;
-          if (flac.album) tagAlbum = flac.album;
-          if (flac.albumArtist) tagAlbumArtist = flac.albumArtist;
-          if (flac.year) tagYear = flac.year;
-          if (flac.label) tagLabel = flac.label;
-          if (flac.catno) tagCatno = flac.catno;
-          if (flac.trackNumber) trkNum = flac.trackNumber;
-          if (flac.disc) disc = flac.disc;
-          if (flac.durationSec) durSec = flac.durationSec;
-          if (flac.pictureBlob && !seenEmbeddedSizes.has(flac.pictureBlob.size)) {
-            seenEmbeddedSizes.add(flac.pictureBlob.size);
-            localCovers.push(await buildLocalCoverCandidate(flac.pictureBlob, "音频内嵌封面", `内嵌于 ${file.name}`));
-          }
-        } else if (ext === ".wav") {
-          durSec = await parseWavDuration(file);
+        const disc = (meta && meta.disc) || fallbackDisc || 1;
+        const trkNum = (meta && meta.trackNumber) ?? fallbackTrkNum;
+        const tagTitle = (meta && meta.title) || null;
+        const tagArtist = (meta && meta.artist) || null;
+        const tagAlbum = (meta && meta.album) || null;
+        const tagAlbumArtist = (meta && meta.albumArtist) || null;
+        const tagYear = (meta && meta.year) || null;
+        const tagLabel = (meta && meta.label) || null;
+        const tagCatno = (meta && meta.catno) || null;
+        let durSec = (meta && meta.durationSec) || null;
+        if (meta && meta.pictureBlob && !seenEmbeddedSizes.has(meta.pictureBlob.size)) {
+          seenEmbeddedSizes.add(meta.pictureBlob.size);
+          localCovers.push(await buildLocalCoverCandidate(meta.pictureBlob, "音频内嵌封面", `内嵌于 ${file.name}`));
         }
         if (durSec === null) {
           durSec = await probeAudioElementDuration(file);
@@ -6739,6 +7279,31 @@
     }
     .swap-suggest-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
     .swap-suggest-row:first-child { margin-top: 0; }
+    .title-diff-banner {
+      margin-top: 10px; padding: 9px 12px; border-radius: 8px;
+      background: #fffbeb; border: 1px solid #fcd34d; font-size: 12px; color: #92400e; line-height: 1.5;
+    }
+    .title-diff-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 5px; }
+    .title-diff-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+    .date-info-icon {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 17px; height: 17px; border-radius: 50%;
+      background: #dbeafe; color: #1d4ed8; border: 1px solid #93c5fd;
+      font-size: 11px; font-weight: 800; line-height: 1; cursor: help; flex-shrink: 0;
+      user-select: none; transition: background 0.15s, color 0.15s;
+    }
+    .date-info-icon:hover, .date-info-icon:focus { background: #2563eb; color: #fff; border-color: #2563eb; outline: none; }
+    .drag-handle {
+      display: inline-flex; align-items: center; justify-content: center;
+      cursor: grab; user-select: none; color: #94a3b8; font-size: 14px; line-height: 1;
+      padding: 2px 3px; border-radius: 4px; letter-spacing: -1px;
+    }
+    .drag-handle:hover { color: #334155; background: #e2e8f0; }
+    .drag-handle:active { cursor: grabbing; }
+    .drag-handle-cell { width: 28px; padding: 6px 3px !important; text-align: center !important; }
+    .data-table tbody tr.dragging { opacity: 0.42; background: #eff6ff !important; }
+    .data-table tbody tr.drag-over-top td { box-shadow: inset 0 2px 0 #2563eb; }
+    .data-table tbody tr.drag-over-bottom td { box-shadow: inset 0 -2px 0 #2563eb; }
 
     .cover-layout { display: grid; grid-template-columns: 1.5fr 1fr; gap: 18px; }
     @media (max-width: 900px) { .cover-layout { grid-template-columns: 1fr; } }
@@ -6835,7 +7400,13 @@
     .priority-row {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
       padding: 7px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; font-size: 13px;
+      cursor: grab; user-select: none; transition: background 0.12s, border-color 0.12s;
     }
+    .priority-row:hover { background: #f1f5f9; border-color: #cbd5e1; }
+    .priority-row:active { cursor: grabbing; }
+    .priority-row.dragging { opacity: 0.42; background: #eff6ff; border-color: #93c5fd; }
+    .priority-row.drag-over-top { box-shadow: inset 0 2px 0 #2563eb; border-top-color: #2563eb; }
+    .priority-row.drag-over-bottom { box-shadow: inset 0 -2px 0 #2563eb; border-bottom-color: #2563eb; }
     .priority-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .priority-rank {
       display: inline-flex; align-items: center; justify-content: center;
@@ -6843,7 +7414,7 @@
       font-size: 11px; font-weight: 700; flex-shrink: 0;
     }
     .priority-desc { font-size: 12px; color: #64748b; }
-    .priority-btns { display: inline-flex; gap: 4px; flex-shrink: 0; }
+    .priority-drag-hint { font-size: 11px; color: #94a3b8; white-space: nowrap; flex-shrink: 0; }
     .hidden { display: none !important; }
   `;
 
@@ -6924,7 +7495,6 @@
                 </table>
               </div>
               <div id="bestMatchBanner" class="best-match-banner hidden"></div>
-              <div id="dateResolutionBanner" class="info-banner hidden"></div>
 
               <div class="divider"></div>
               <div class="label-row" style="margin-bottom:8px;height:auto;">
@@ -6967,7 +7537,10 @@
                   <input id="fCompany" type="text" placeholder="厂牌 / 发行公司（无厂牌可点击上方按钮）" />
                 </div>
                 <div class="field">
-                  <label>* 发行时间 (YYYY-MM-DD)</label>
+                  <div class="label-row" style="justify-content:flex-start;gap:6px;">
+                    <label>* 发行时间 (YYYY-MM-DD)</label>
+                    <span id="dateResolutionInfoBtn" class="date-info-icon hidden" tabindex="0" aria-label="发行日期补齐规则说明">ℹ</span>
+                  </div>
                   <input id="fDate" type="text" placeholder="例如 1992-11-09" />
                   <div id="fDateErr" class="field-err-hint hidden"></div>
                 </div>
@@ -7073,7 +7646,7 @@
               <div class="search-bar">
                 <input id="audioFolderInput" type="file" webkitdirectory multiple class="hidden" />
                 <button id="btnPickFolder" type="button" class="btn btn-primary">📁 选择本地音频文件夹并智能匹配</button>
-                <span id="pickedFolderLabel" class="sub-hint" style="margin:0;">直接弹出系统资源管理器选择文件夹，自动识别分碟 / FLAC 标签 / 内嵌封面与无损校验</span>
+                <span id="pickedFolderLabel" class="sub-hint" style="margin:0;">直接弹出系统资源管理器选择文件夹，自动识别分碟 / 音频属性标签 / 内嵌封面与无损校验</span>
               </div>
               <div class="title-format-bar">
                 <span class="title-format-label">✨ 格式规范化：</span>
@@ -7089,11 +7662,13 @@
               <div id="audioWarnings" class="warn-box hidden"></div>
               <div id="oversizedAudioBanner" class="danger-box hidden"></div>
               <div id="swapSuggestBanner" class="swap-suggest-banner hidden"></div>
+              <div id="titleDiffSuggestBanner" class="title-diff-banner hidden"></div>
 
               <div class="table-wrap" style="margin-top:12px;">
                 <table class="data-table">
                   <thead>
                     <tr>
+                      <th style="width:28px;text-align:center;" title="按住左侧手柄拖动调整曲目顺序">排序</th>
                       <th style="width:52px;">碟号</th>
                       <th style="width:52px;">曲序</th>
                       <th style="min-width:170px;">标准歌曲名（将填入网易云）</th>
@@ -7107,7 +7682,7 @@
                     </tr>
                   </thead>
                   <tbody id="tracksBody">
-                    <tr><td colspan="10" class="empty-cell">请先在步骤 ① 选用版本，或点击上方「选择本地音频文件夹」</td></tr>
+                    <tr><td colspan="11" class="empty-cell">请先在步骤 ① 选用版本，或点击上方「选择本地音频文件夹」</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -7118,7 +7693,7 @@
               <div class="card-header"><h2>③ 封面挑选（点击看原图）& 1:1 智能规范化</h2></div>
               <div class="cover-layout">
                 <div>
-                  <div class="sub-hint">已汇聚各平台封面 + 本地文件夹图片 + FLAC 音频内嵌封面（基准 600×600）</div>
+                  <div class="sub-hint">已汇聚各平台封面 + 本地文件夹图片 + 音频内嵌封面（基准 600×600）</div>
                   <div id="coverGrid" class="cover-grid"><div class="empty-cell">暂无封面候选</div></div>
                 </div>
                 <div>
@@ -7355,7 +7930,7 @@
           </div>
           <div class="divider"></div>
           <div class="label-row" style="margin-bottom:8px;">
-            <h4 class="sub-title" style="margin:0;">资料源优先级与可信度排序（越靠前越优先用于首版、日期补全与来源链接）</h4>
+            <h4 class="sub-title" style="margin:0;">资料源优先级与可信度排序（可拖拽调整顺序，越靠前越优先用于首版、日期补全与来源链接）</h4>
             <button id="btnResetPriority" type="button" class="btn btn-ghost btn-xs">↺ 恢复默认</button>
           </div>
           <div id="sourcePriorityList" class="priority-list"></div>
@@ -7460,6 +8035,7 @@
       trackGenreTargetIdx: null,
       trackGenreTemp: [],
       settingsPriorityDraft: [...DEFAULT_SOURCE_PRIORITY],
+      dateResolutionNote: "",
       autofillLogs: [],
     };
 
@@ -7509,6 +8085,19 @@
         wrap.addEventListener("mouseenter", () => showFloatingTipFor(wrap, html));
         wrap.addEventListener("mouseleave", hideFloatingTip);
       });
+    }
+
+    function updateDateResolutionInfo(dr) {
+      const btn = $("dateResolutionInfoBtn");
+      if (!btn) return;
+      if (dr && dr.is_completed && dr.note) {
+        state.dateResolutionNote = `<div><strong>📅 发行日期补齐规则</strong></div><div style="margin-top:3px;">推算结果：<strong>${escapeHtml(dr.final_date || "未知")}</strong></div><div style="margin-top:2px;">${escapeHtml(dr.note)}</div>`;
+        btn.classList.remove("hidden");
+      } else {
+        state.dateResolutionNote = "";
+        btn.classList.add("hidden");
+        hideFloatingTip();
+      }
     }
 
     function populateSettingsDefaultGenreSelect(selectedGenre) {
@@ -8171,7 +8760,7 @@
         hint.textContent = "可选：提前导入后检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 无需重复导入";
         if (clearBtn) clearBtn.classList.add("hidden");
         if (step2Btn) step2Btn.textContent = "📁 选择本地音频文件夹并智能匹配";
-        if (step2Lbl) step2Lbl.textContent = "直接弹出系统资源管理器选择文件夹，自动识别分碟 / FLAC 标签 / 内嵌封面与无损校验";
+        if (step2Lbl) step2Lbl.textContent = "直接弹出系统资源管理器选择文件夹，自动识别分碟 / 音频属性标签 / 内嵌封面与无损校验";
       }
     }
 
@@ -8359,8 +8948,9 @@
             if (dr && dr.final_date) {
               $("fDate").value = dr.final_date;
               validateDateInputUI();
-              $("dateResolutionBanner").innerHTML = `<strong>📅 发行日期推算结果：</strong>${escapeHtml(dr.final_date)} &nbsp;—&nbsp; ${escapeHtml(dr.note)}`;
-              $("dateResolutionBanner").classList.remove("hidden");
+              updateDateResolutionInfo(dr);
+            } else {
+              updateDateResolutionInfo(null);
             }
           }
           if (addedCov) {
@@ -8415,13 +9005,7 @@
 
         renderAlbumDescMenu();
         renderCandidates();
-        if (data.date_resolution) {
-          const dr = data.date_resolution;
-          $("dateResolutionBanner").innerHTML = `<strong>📅 发行日期推算结果：</strong>${escapeHtml(dr.final_date || "未知")} &nbsp;—&nbsp; ${escapeHtml(dr.note)}`;
-          $("dateResolutionBanner").classList.remove("hidden");
-        } else {
-          $("dateResolutionBanner").classList.add("hidden");
-        }
+        updateDateResolutionInfo(null);
         if (data.recommended_sources.length) $("fSources").value = data.recommended_sources.join("\n");
 
         if (state.candidates.length) {
@@ -8493,12 +9077,32 @@
 
     function flashUseBtn(btn) {
       if (!btn) return;
-      const origText = btn.textContent;
+      if (!btn.dataset.origLabel) {
+        btn.dataset.origLabel = btn.textContent;
+      }
+      if (!btn.dataset.lockedWidth) {
+        const rect = btn.getBoundingClientRect();
+        const w = rect && rect.width ? Math.ceil(rect.width) : 0;
+        if (w > 0) {
+          btn.dataset.lockedWidth = String(w);
+          btn.style.minWidth = `${w}px`;
+          btn.style.width = `${w}px`;
+          btn.style.textAlign = "center";
+          btn.style.boxSizing = "border-box";
+        }
+      }
+      if (btn._flashTimer) clearTimeout(btn._flashTimer);
       btn.textContent = "✓";
       btn.classList.add("applied");
-      setTimeout(() => {
-        btn.textContent = origText;
+      btn._flashTimer = setTimeout(() => {
+        btn.textContent = btn.dataset.origLabel || btn.textContent;
         btn.classList.remove("applied");
+        btn.style.minWidth = "";
+        btn.style.width = "";
+        btn.style.textAlign = "";
+        delete btn.dataset.lockedWidth;
+        delete btn.dataset.origLabel;
+        btn._flashTimer = null;
       }, 900);
     }
 
@@ -8550,6 +9154,7 @@
       let nextTracks = renumberTracks(
         (c.tracks || []).map((t) => ({
           ...t,
+          _ref_title: t.title || "",
           _orig_title: t.title || "",
           language: null,
           genres: null,
@@ -8629,10 +9234,7 @@
         const dr = resolveReleaseDate(c, state.candidates, state.settings.source_priority);
         $("fDate").value = dr.final_date || "";
         validateDateInputUI(true);
-        if (dr && dr.note) {
-          $("dateResolutionBanner").innerHTML = `<strong>📅 发行日期推算结果：</strong>${escapeHtml(dr.final_date || "未知")} &nbsp;—&nbsp; ${escapeHtml(dr.note)}`;
-          $("dateResolutionBanner").classList.remove("hidden");
-        }
+        updateDateResolutionInfo(dr);
       } else if (field === "label") {
         $("fCompany").value = c.normalized_label || c.label || "";
       } else if (field === "release_type") {
@@ -8793,10 +9395,7 @@
       const finalDate = overrideDate || dr.final_date || "";
       $("fDate").value = finalDate;
       validateDateInputUI(!!finalDate);
-      if (dr && dr.note) {
-        $("dateResolutionBanner").innerHTML = `<strong>📅 发行日期推算结果：</strong>${escapeHtml(finalDate || "未知")} &nbsp;—&nbsp; ${escapeHtml(dr.note)}`;
-        $("dateResolutionBanner").classList.remove("hidden");
-      }
+      updateDateResolutionInfo(dr);
 
       if (c.is_various_artists) {
         applyVariousArtistsState(true);
@@ -9014,12 +9613,12 @@
         return;
       }
       box.innerHTML =
-        `<div style="font-weight:700;margin-bottom:4px;">🔀 检测到疑似本地音频命名/曲序互换（时长交叉吻合，建议试听确认）：</div>` +
+        `<div style="font-weight:700;margin-bottom:4px;">🔀 检测到疑似本地音频命名/曲序互换（偏差超 2 分钟且互换后与参考时长完全一致，建议试听确认）：</div>` +
         pairs
           .map(
             (p, pi) => `
           <div class="swap-suggest-row">
-            <span>• ${escapeHtml(p.labelA)} ↔ ${escapeHtml(p.labelB)}（当前时长差 ${p.curDiffA}s / ${p.curDiffB}s，互换音频后变为 ${p.swappedDiffA}s / ${p.swappedDiffB}s）</span>
+            <span>• ${escapeHtml(p.labelA)} ↔ ${escapeHtml(p.labelB)}（当前时长差 ${p.curDiffA}s / ${p.curDiffB}s，互换音频后与参考时长误差均为 0s）</span>
             <button type="button" class="btn btn-secondary btn-xs" data-swap-pair="${pi}">🔀 一键互换这两首音频</button>
           </div>`
           )
@@ -9056,15 +9655,66 @@
       box.classList.remove("hidden");
     }
 
+    function renderTitleDiffSuggestBanner() {
+      const box = $("titleDiffSuggestBanner");
+      if (!box) return;
+      // Strictly active ONLY in online reference tracklist mode!
+      if (!state.hasReferenceTracklist || !state.hasScannedAudio || !state.tracks.length || !state.localFiles.length) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+      }
+      const diffs = detectLocalTitleDiffs(state.tracks, state.localFiles);
+      if (!diffs.length) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+      }
+      box.innerHTML =
+        `<div style="font-weight:700;margin-bottom:4px;">✏️ 检测到本地歌名与在线参考曲目存在疑似拼写差异（仅在线参考模式启用，可逐条选择更改或不更改）：</div>` +
+        diffs
+          .map(
+            (d) => `
+          <div class="title-diff-row">
+            <span>• <strong>${escapeHtml(d.label)}</strong>：本地「${escapeHtml(d.localTitle)}」 → 参考「${escapeHtml(d.refTitle)}」（相似度 ${d.simPct}%）</span>
+            <span class="title-diff-actions">
+              <button type="button" class="btn btn-xs ${d.usingRef ? "btn-primary" : "btn-secondary"}" data-td-idx="${d.idx}" data-td-choice="ref">${d.usingRef ? "✓ " : ""}更改（用参考名）</button>
+              <button type="button" class="btn btn-xs ${d.usingLocal ? "btn-primary" : "btn-secondary"}" data-td-idx="${d.idx}" data-td-choice="local">${d.usingLocal ? "✓ " : ""}不更改（留本地名）</button>
+            </span>
+          </div>`
+          )
+          .join("");
+      box.querySelectorAll("button[data-td-idx]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const ti = parseInt(btn.dataset.tdIdx, 10);
+          const choice = btn.dataset.tdChoice;
+          const item = diffs.find((x) => x.idx === ti);
+          const trk = state.tracks[ti];
+          if (!item || !trk) return;
+          if (choice === "ref") {
+            trk.title = item.refTitle;
+            trk._orig_title = item.refTitle;
+          } else {
+            trk.title = item.localTitle;
+            trk._orig_title = item.localTitle;
+            markBestMatchModified();
+          }
+          renderTracks();
+        });
+      });
+      box.classList.remove("hidden");
+    }
+
     function renderTracks() {
       hideFloatingTip();
       renderTracklistSourceBar();
       renderOverallMatchBadge();
       renderOversizedBanner();
       renderSwapSuggestBanner();
+      renderTitleDiffSuggestBanner();
       const body = $("tracksBody");
       if (!state.tracks.length) {
-        body.innerHTML = `<tr><td colspan="10" class="empty-cell">暂无曲目</td></tr>`;
+        body.innerHTML = `<tr><td colspan="11" class="empty-cell">暂无曲目</td></tr>`;
         return;
       }
       const albumLangsText = state.albumLanguages.length ? state.albumLanguages.join("/") : "未设";
@@ -9080,8 +9730,13 @@
       }
 
       body.innerHTML = "";
+      let dragTrackFrom = -1;
+      const clearTrackDragIndicators = () => {
+        body.querySelectorAll("tr").forEach((r) => r.classList.remove("drag-over-top", "drag-over-bottom", "dragging"));
+      };
       state.tracks.forEach((t, idx) => {
         const tr = document.createElement("tr");
+        tr.dataset.trackIdx = String(idx);
         let confHtml = "-";
         if (state.hasScannedAudio || t._file) {
           const isDup = !!(t.file_id && dupFileIds.has(t.file_id));
@@ -9157,6 +9812,7 @@
 
         const inheritChecked = !isVA && t.inherit_album_artists !== false;
         tr.innerHTML = `
+          <td class="drag-handle-cell"><span class="drag-handle" title="按住拖动调整曲目顺序">⋮⋮</span></td>
           <td><input type="number" min="1" value="${t.disc || 1}" style="width:46px;padding:5px;" data-k="disc" /></td>
           <td><input type="number" min="1" value="${t.track_number || idx + 1}" style="width:46px;padding:5px;" data-k="track_number" /></td>
           <td><textarea class="auto-wrap-input" rows="1" data-k="title">${escapeHtml(t.title || "")}</textarea></td>
@@ -9195,6 +9851,7 @@
               t._global_track_number = null;
             }
             markBestMatchModified();
+            if (k === "title") renderTitleDiffSuggestBanner();
           });
         });
 
@@ -9249,6 +9906,77 @@
           markBestMatchModified();
           renderTracks();
         });
+
+        const handleEl = tr.querySelector(".drag-handle");
+        if (handleEl) {
+          const enableDrag = () => { tr.draggable = true; };
+          const disableDrag = () => { if (dragTrackFrom < 0) tr.draggable = false; };
+          handleEl.addEventListener("pointerdown", enableDrag);
+          handleEl.addEventListener("mousedown", enableDrag);
+          handleEl.addEventListener("pointerup", disableDrag);
+        }
+        tr.addEventListener("dragstart", (e) => {
+          dragTrackFrom = idx;
+          tr.classList.add("dragging");
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = "move";
+            try { e.dataTransfer.setData("text/plain", String(idx)); } catch (_) {}
+          }
+        });
+        tr.addEventListener("dragover", (e) => {
+          if (dragTrackFrom < 0 || dragTrackFrom === idx) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+          const rect = tr.getBoundingClientRect();
+          const placeAfter = e.clientY > rect.top + rect.height / 2;
+          body.querySelectorAll("tr").forEach((r) => {
+            if (r !== tr) r.classList.remove("drag-over-top", "drag-over-bottom");
+          });
+          tr.classList.toggle("drag-over-top", !placeAfter);
+          tr.classList.toggle("drag-over-bottom", placeAfter);
+        });
+        tr.addEventListener("dragleave", () => {
+          tr.classList.remove("drag-over-top", "drag-over-bottom");
+        });
+        tr.addEventListener("drop", (e) => {
+          e.preventDefault();
+          const fromIdx = dragTrackFrom;
+          dragTrackFrom = -1;
+          tr.draggable = false;
+          clearTrackDragIndicators();
+          if (fromIdx < 0 || fromIdx === idx) return;
+          const rect = tr.getBoundingClientRect();
+          const placeAfter = e.clientY > rect.top + rect.height / 2;
+          const insertIdx = computeDropInsertIndex(fromIdx, idx, placeAfter);
+          if (insertIdx === fromIdx) return;
+          const targetDisc = parseInt(state.tracks[idx]?.disc || 1, 10) || 1;
+          let reordered = reorderArrayItem(state.tracks, fromIdx, insertIdx);
+          if (reordered[insertIdx]) reordered[insertIdx].disc = targetDisc;
+          reordered.forEach((trk) => {
+            trk._disc_track_number = null;
+            trk._global_track_number = null;
+          });
+          reordered = renumberTracks(reordered, state.settings.track_number_mode);
+          if (state.hasReferenceTracklist && state.localFiles.length) {
+            const afMap = new Map(state.localFiles.map((f) => [f.id, f]));
+            reordered.forEach((trk) => {
+              if (trk.file_id && afMap.has(trk.file_id)) {
+                const [sc, iss] = scoreAudioMatch(trk, afMap.get(trk.file_id));
+                trk.match_confidence = sc;
+                trk.match_issues = iss;
+              }
+            });
+          }
+          state.tracks = reordered;
+          markBestMatchModified();
+          renderTracks();
+        });
+        tr.addEventListener("dragend", () => {
+          dragTrackFrom = -1;
+          tr.draggable = false;
+          clearTrackDragIndicators();
+        });
+
         body.appendChild(tr);
       });
       bindFloatingTips(body);
@@ -9870,29 +10598,64 @@
       if (!wrap) return;
       const list = state.settingsPriorityDraft;
       wrap.innerHTML = "";
+      let dragFromIdx = -1;
+      const clearDragClasses = () => {
+        wrap.querySelectorAll(".priority-row").forEach((el) =>
+          el.classList.remove("dragging", "drag-over-top", "drag-over-bottom")
+        );
+      };
       list.forEach((plat, idx) => {
         const row = document.createElement("div");
         row.className = "priority-row";
+        row.draggable = true;
+        row.dataset.prioIdx = String(idx);
         row.innerHTML = `
           <div class="priority-left">
+            <span class="drag-handle" title="按住拖动调整优先级">⋮⋮</span>
             <span class="priority-rank">#${idx + 1}</span>
             <strong>${escapeHtml(plat)}</strong>
             <span class="priority-desc">${escapeHtml(PLATFORM_HINTS[plat] || "")}</span>
           </div>
-          <div class="priority-btns">
-            <button type="button" class="btn btn-secondary btn-xs" data-dir="-1" ${idx === 0 ? "disabled" : ""} title="上移一级">↑</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-dir="1" ${idx === list.length - 1 ? "disabled" : ""} title="下移一级">↓</button>
-          </div>`;
-        row.querySelectorAll("button[data-dir]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const delta = parseInt(btn.dataset.dir, 10);
-            const target = idx + delta;
-            if (target < 0 || target >= list.length) return;
-            const tmp = list[idx];
-            list[idx] = list[target];
-            list[target] = tmp;
-            renderSourcePriorityList();
+          <span class="priority-drag-hint">拖拽排序</span>`;
+        row.addEventListener("dragstart", (e) => {
+          dragFromIdx = idx;
+          row.classList.add("dragging");
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = "move";
+            try { e.dataTransfer.setData("text/plain", String(idx)); } catch (_) {}
+          }
+        });
+        row.addEventListener("dragover", (e) => {
+          if (dragFromIdx < 0 || dragFromIdx === idx) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+          const rect = row.getBoundingClientRect();
+          const placeAfter = e.clientY > rect.top + rect.height / 2;
+          wrap.querySelectorAll(".priority-row").forEach((el) => {
+            if (el !== row) el.classList.remove("drag-over-top", "drag-over-bottom");
           });
+          row.classList.toggle("drag-over-top", !placeAfter);
+          row.classList.toggle("drag-over-bottom", placeAfter);
+        });
+        row.addEventListener("dragleave", () => {
+          row.classList.remove("drag-over-top", "drag-over-bottom");
+        });
+        row.addEventListener("drop", (e) => {
+          e.preventDefault();
+          const from = dragFromIdx;
+          dragFromIdx = -1;
+          clearDragClasses();
+          if (from < 0 || from === idx) return;
+          const rect = row.getBoundingClientRect();
+          const placeAfter = e.clientY > rect.top + rect.height / 2;
+          const insertIdx = computeDropInsertIndex(from, idx, placeAfter);
+          if (insertIdx === from) return;
+          state.settingsPriorityDraft = reorderArrayItem(state.settingsPriorityDraft, from, insertIdx);
+          renderSourcePriorityList();
+        });
+        row.addEventListener("dragend", () => {
+          dragFromIdx = -1;
+          clearDragClasses();
         });
         wrap.appendChild(row);
       });
@@ -10021,8 +10784,7 @@
       $("searchErrors").innerHTML = "";
       $("bestMatchBanner").classList.add("hidden");
       $("bestMatchBanner").innerHTML = "";
-      $("dateResolutionBanner").classList.add("hidden");
-      $("dateResolutionBanner").innerHTML = "";
+      updateDateResolutionInfo(null);
       $("extCheckWrap").classList.add("hidden");
       $("otherRefWrap").classList.add("hidden");
       $("albumDescWrap").classList.add("hidden");
@@ -10046,6 +10808,7 @@
       $("fDate").classList.remove("input-invalid");
       $("fDateErr").classList.add("hidden");
       $("fDateErr").textContent = "";
+      updateDateResolutionInfo(null);
       state.albumLanguages = state.settings.default_language ? [state.settings.default_language] : [];
       $("fLanguage").value = state.albumLanguages.join(",");
       state.albumLangChineseOpen = false;
@@ -10149,12 +10912,25 @@
     });
     $("fDate").addEventListener("input", () => {
       validateDateInputUI(false);
+      updateDateResolutionInfo(null);
       markBestMatchModified();
     });
     $("fDate").addEventListener("change", () => {
       validateDateInputUI(true);
+      updateDateResolutionInfo(null);
       markBestMatchModified();
     });
+    const dateInfoBtnEl = $("dateResolutionInfoBtn");
+    if (dateInfoBtnEl) {
+      dateInfoBtnEl.addEventListener("mouseenter", () => {
+        if (state.dateResolutionNote) showFloatingTipFor(dateInfoBtnEl, state.dateResolutionNote);
+      });
+      dateInfoBtnEl.addEventListener("mouseleave", hideFloatingTip);
+      dateInfoBtnEl.addEventListener("focus", () => {
+        if (state.dateResolutionNote) showFloatingTipFor(dateInfoBtnEl, state.dateResolutionNote);
+      });
+      dateInfoBtnEl.addEventListener("blur", hideFloatingTip);
+    }
 
     $("albumLangDisplay").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -10384,7 +11160,7 @@
       const origin = state.pendingFolderPickOrigin || "step2";
       $("btnPickFolder").disabled = true;
       $("btnPrePickFolder").disabled = true;
-      $("pickedFolderLabel").textContent = `正在扫描 ${files.length} 个文件（解析 FLAC 标签与内嵌封面）...`;
+      $("pickedFolderLabel").textContent = `正在扫描 ${files.length} 个文件（解析音频属性标签与内嵌封面）...`;
       $("preImportHint").textContent = `正在扫描 ${files.length} 个本地文件（解析标签、时长与内嵌封面）...`;
       $("audioWarnings").classList.add("hidden");
       try {
@@ -10521,6 +11297,7 @@
       $("fDate").classList.remove("input-invalid");
       $("fDateErr").classList.add("hidden");
       $("fDateErr").textContent = "";
+      updateDateResolutionInfo(null);
       state.albumLanguages = [];
       $("fLanguage").value = "";
       state.albumLangChineseOpen = false;
