@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.10
+// @version      2.0.11
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -218,6 +218,136 @@
     delete cache[(aliasKey || "").trim().toLowerCase()];
     storeSet(STORAGE_ARTIST_CACHE_KEY, cache);
     return cache;
+  }
+
+  function getSortedArtistCacheEntries(cacheObj, query = "") {
+    const rawEntries = Object.entries(cacheObj || {}).filter(
+      ([key, val]) => key && val && typeof val === "object" && String(val.ncm_id || "").trim()
+    );
+    const q = String(query || "").trim().toLowerCase();
+    const filtered = q
+      ? rawEntries.filter(([key, val]) => {
+          const alias = String(val.alias || key).toLowerCase();
+          const ncmName = String(val.ncm_name || "").toLowerCase();
+          const ncmId = String(val.ncm_id || "").toLowerCase();
+          return alias.includes(q) || ncmName.includes(q) || ncmId.includes(q) || key.toLowerCase().includes(q);
+        })
+      : rawEntries;
+    filtered.sort(([ka, va], [kb, vb]) => {
+      const nameA = String(va.alias || ka).trim();
+      const nameB = String(vb.alias || kb).trim();
+      const cmp = nameA.localeCompare(nameB, "zh-CN", { sensitivity: "base", numeric: true });
+      if (cmp !== 0) return cmp;
+      return String(ka).localeCompare(String(kb), "en", { sensitivity: "base" });
+    });
+    return filtered;
+  }
+
+  function serializeArtistCacheBackup(cacheObj) {
+    const sorted = getSortedArtistCacheEntries(cacheObj);
+    const artists = {};
+    for (const [key, val] of sorted) {
+      artists[key] = {
+        alias: String(val.alias || key).trim(),
+        ncm_id: String(val.ncm_id || "").trim(),
+        ncm_name: String(val.ncm_name || val.alias || key).trim(),
+      };
+    }
+    return JSON.stringify(
+      {
+        schema: "ncm-album-helper-artist-cache",
+        version: 1,
+        exported_at: new Date().toISOString(),
+        count: sorted.length,
+        artists,
+      },
+      null,
+      2
+    );
+  }
+
+  function parseArtistCacheBackup(rawText) {
+    let parsed;
+    try {
+      parsed = JSON.parse(String(rawText || ""));
+    } catch (e) {
+      return { ok: false, error: `JSON 格式错误：${e.message}` };
+    }
+    if (!parsed || typeof parsed !== "object") {
+      return { ok: false, error: "备份文件格式无效：根节点必须是 JSON 对象或数组" };
+    }
+
+    const isOfficialSchema = parsed.schema === "ncm-album-helper-artist-cache";
+    const source = isOfficialSchema || (parsed.artists && typeof parsed.artists === "object")
+      ? parsed.artists
+      : parsed;
+
+    const entries = {};
+    let skipped = 0;
+
+    const ingest = (rawKey, item) => {
+      if (!item || typeof item !== "object") {
+        skipped += 1;
+        return;
+      }
+      const alias = String(item.alias || rawKey || item.ncm_name || item.name || "").trim();
+      const ncmId = String(item.ncm_id ?? item.id ?? "").trim();
+      const ncmName = String(item.ncm_name || item.name || alias).trim();
+      if (!alias || !/^\d+$/.test(ncmId)) {
+        skipped += 1;
+        return;
+      }
+      entries[alias.toLowerCase()] = {
+        alias,
+        ncm_id: ncmId,
+        ncm_name: ncmName || alias,
+      };
+    };
+
+    if (Array.isArray(source)) {
+      source.forEach((item) => ingest("", item));
+    } else if (source && typeof source === "object") {
+      Object.entries(source).forEach(([k, v]) => ingest(k, v));
+    } else {
+      return { ok: false, error: "备份文件缺少有效的 artists 映射内容" };
+    }
+
+    const count = Object.keys(entries).length;
+    if (count === 0 && !isOfficialSchema) {
+      return { ok: false, error: "未解析到有效的艺人映射记录（每条需包含 alias 与数字 ncm_id）" };
+    }
+    return { ok: true, entries, count, skipped };
+  }
+
+  function mergeArtistCache(existingCache, incomingEntries) {
+    const merged = { ...(existingCache || {}) };
+    let added = 0;
+    let updated = 0;
+    let unchanged = 0;
+    for (const [key, val] of Object.entries(incomingEntries || {})) {
+      const prev = merged[key];
+      if (!prev) {
+        merged[key] = { ...val };
+        added += 1;
+      } else if (
+        String(prev.ncm_id || "") !== String(val.ncm_id || "") ||
+        String(prev.ncm_name || "") !== String(val.ncm_name || "") ||
+        String(prev.alias || "") !== String(val.alias || "")
+      ) {
+        merged[key] = { ...val };
+        updated += 1;
+      } else {
+        unchanged += 1;
+      }
+    }
+    return { merged, added, updated, unchanged, total: Object.keys(merged).length };
+  }
+
+  function importArtistCacheStore(incomingEntries) {
+    const current = loadArtistCache();
+    const res = mergeArtistCache(current, incomingEntries);
+    storeSet(STORAGE_ARTIST_CACHE_KEY, res.merged);
+    return res;
   }
 
   // =========================================================================
@@ -4595,8 +4725,30 @@
 
     .unlinked-warn-list { max-height: 260px; overflow-y: auto; border: 1px solid #fed7aa; background: #fff7ed; border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #9a3412; display: flex; flex-direction: column; gap: 6px; }
     .oversized-block-list { max-height: 260px; overflow-y: auto; border: 1.5px solid #fca5a5; background: #fef2f2; border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #991b1b; display: flex; flex-direction: column; gap: 6px; }
-    .cache-list { display: flex; flex-direction: column; gap: 6px; max-height: 200px; overflow-y: auto; }
-    .cache-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: #f8fafc; border-radius: 6px; font-size: 12px; }
+    .cache-toolbar { margin-bottom: 8px; }
+    .cache-toolbar input {
+      width: 100%; padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 6px;
+      font-size: 12px; color: #1e293b; background: #fff; box-sizing: border-box;
+    }
+    .cache-toolbar input:focus { outline: none; border-color: #3b82f6; box-shadow: 0 0 0 2px rgba(59,130,246,0.15); }
+    .cache-count-badge {
+      display: inline-block; padding: 1px 7px; border-radius: 999px;
+      background: #e2e8f0; color: #475569; font-size: 11px; font-weight: 600;
+    }
+    .cache-feedback {
+      margin-bottom: 8px; padding: 6px 10px; border-radius: 6px; font-size: 12px;
+      border: 1px solid #bbf7d0; background: #f0fdf4; color: #166534;
+    }
+    .cache-feedback.error { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+    .cache-list {
+      display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto;
+      padding-right: 2px;
+    }
+    .cache-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      flex-shrink: 0; padding: 6px 10px; background: #f8fafc; border-radius: 6px; font-size: 12px;
+    }
+    .cache-row span { min-width: 0; overflow-wrap: anywhere; }
     .priority-list { display: flex; flex-direction: column; gap: 6px; }
     .priority-row {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -4977,7 +5129,21 @@
             <button id="btnSaveSettings" type="button" class="btn btn-primary">💾 保存设置</button>
           </div>
           <div class="divider"></div>
-          <h4 class="sub-title">已记忆的艺人映射（别名 → 网易云 ID）</h4>
+          <div class="label-row" style="margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+            <h4 class="sub-title" style="margin:0;display:flex;align-items:center;gap:6px;">
+              已记忆的艺人映射（别名 → 网易云 ID）
+              <span id="artistCacheCount" class="cache-count-badge">0 条</span>
+            </h4>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button id="btnExportArtistCache" type="button" class="btn btn-secondary btn-xs">📤 导出备份</button>
+              <button id="btnImportArtistCache" type="button" class="btn btn-secondary btn-xs">📥 导入备份</button>
+              <input id="artistCacheImportInput" type="file" accept=".json,application/json" style="display:none;" />
+            </div>
+          </div>
+          <div class="cache-toolbar">
+            <input id="artistCacheSearch" type="search" placeholder="🔍 搜索已记忆的艺人别名、网易云艺人名或 ID（按艺人名字典序排列）..." />
+          </div>
+          <div id="artistCacheFeedback" class="cache-feedback hidden"></div>
           <div id="artistCacheList" class="cache-list"></div>
         </div>
       </div>
@@ -6191,11 +6357,38 @@
     }
 
     // --- Settings Modal ---
+    function showArtistCacheFeedback(msg, isError = false) {
+      const box = $("artistCacheFeedback");
+      if (!box) return;
+      if (!msg) {
+        box.classList.add("hidden");
+        box.textContent = "";
+        return;
+      }
+      box.textContent = msg;
+      box.classList.toggle("error", !!isError);
+      box.classList.remove("hidden");
+    }
+
     function renderArtistCacheList() {
       const wrap = $("artistCacheList");
-      const entries = Object.entries(state.artistCache || {});
-      if (!entries.length) {
+      const countEl = $("artistCacheCount");
+      const searchEl = $("artistCacheSearch");
+      const query = searchEl ? searchEl.value.trim() : "";
+      const allEntries = getSortedArtistCacheEntries(state.artistCache, "");
+      const entries = query ? getSortedArtistCacheEntries(state.artistCache, query) : allEntries;
+
+      if (countEl) {
+        countEl.textContent = query
+          ? `显示 ${entries.length} / 共 ${allEntries.length} 条`
+          : `共 ${allEntries.length} 条`;
+      }
+      if (!allEntries.length) {
         wrap.innerHTML = `<div class="empty-cell">尚无记忆记录，绑定艺人 ID 后会自动记住</div>`;
+        return;
+      }
+      if (!entries.length) {
+        wrap.innerHTML = `<div class="empty-cell">未找到匹配 “${escapeHtml(query)}” 的艺人映射</div>`;
         return;
       }
       wrap.innerHTML = "";
@@ -6272,6 +6465,8 @@
       $("sSpotifySecret").value = s.spotify_client_secret || "";
       state.settingsPriorityDraft = [...normalizeSourcePriority(s.source_priority)];
       renderSourcePriorityList();
+      if ($("artistCacheSearch")) $("artistCacheSearch").value = "";
+      showArtistCacheFeedback("");
       renderArtistCacheList();
       $("settingsModal").classList.remove("hidden");
     }
@@ -6480,6 +6675,61 @@
       renderTracks();
       $("settingsModal").classList.add("hidden");
       alert("设置已保存！");
+    });
+
+    $("artistCacheSearch").addEventListener("input", renderArtistCacheList);
+
+    $("btnExportArtistCache").addEventListener("click", () => {
+      const sorted = getSortedArtistCacheEntries(state.artistCache, "");
+      if (!sorted.length) {
+        showArtistCacheFeedback("当前尚无已记忆的艺人映射，无需导出。", true);
+        return;
+      }
+      const jsonText = serializeArtistCacheBackup(state.artistCache);
+      const now = new Date();
+      const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
+      const filename = `ncm-artist-cache-${stamp}.json`;
+      const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = uiDoc.createElement("a");
+      a.href = blobUrl;
+      a.download = filename;
+      a.style.display = "none";
+      uiDoc.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+      showArtistCacheFeedback(`已导出 ${sorted.length} 条艺人映射备份：${filename}`, false);
+    });
+
+    $("btnImportArtistCache").addEventListener("click", () => {
+      $("artistCacheImportInput").value = "";
+      $("artistCacheImportInput").click();
+    });
+
+    $("artistCacheImportInput").addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = parseArtistCacheBackup(text);
+        if (!parsed.ok) {
+          showArtistCacheFeedback(`导入失败：${parsed.error}`, true);
+          return;
+        }
+        const res = importArtistCacheStore(parsed.entries);
+        state.artistCache = res.merged;
+        renderArtistCacheList();
+        const skipNote = parsed.skipped ? `，忽略无效 ${parsed.skipped} 条` : "";
+        showArtistCacheFeedback(
+          `导入成功：新增 ${res.added} 条，更新 ${res.updated} 条，未变化 ${res.unchanged} 条${skipNote}（当前共 ${res.total} 条）。`,
+          false
+        );
+      } catch (err) {
+        showArtistCacheFeedback(`读取备份文件失败：${err.message}`, true);
+      } finally {
+        e.target.value = "";
+      }
     });
 
     $("btnSearchNcmArtist").addEventListener("click", () => runArtistSearch(1));
