@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.29
+// @version      2.0.30
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1367,22 +1367,43 @@
     return y >= 1900 && y <= 2100 ? y : 9999;
   }
 
+  function isDiscogsUnofficialFormat(fmt) {
+    const s = Array.isArray(fmt) ? fmt.join(" ") : String(fmt || "");
+    return /\b(?:unofficial|bootleg|counterfeit)\b/i.test(s);
+  }
+
+  function isDiscogsPromoFormat(fmt) {
+    const s = Array.isArray(fmt) ? fmt.join(" ") : String(fmt || "");
+    return /\b(?:promo|promotional|advance|pre-?release|test pressing|white label|acetate|sampler|mispress|not for sale)\b/i.test(s);
+  }
+
+  // 3-tier release hierarchy: 0 = Official Commercial, 1 = Official Promo/Test/White-Label, 2 = Unofficial/Bootleg
+  function getDiscogsReleaseTier(fmt) {
+    if (isDiscogsUnofficialFormat(fmt)) return 2;
+    if (isDiscogsPromoFormat(fmt)) return 1;
+    return 0;
+  }
+
   function rankDiscogsMasterVersions(masterDetail, versions) {
     const mainId = masterDetail && masterDetail.main_release ? Number(masterDetail.main_release) : null;
     const masterYear = masterDetail && masterDetail.year ? parseDiscogsVersionYear(masterDetail.year) : 9999;
     const list = Array.isArray(versions) ? versions.slice() : [];
 
-    const isUnofficial = (v) => /\b(unofficial|bootleg|counterfeit)\b/i.test(String(v.format || ""));
-    const isPromoOrTest = (v) =>
-      /\b(promo|advance|test pressing|white label|acetate|sampler|mispress)\b/i.test(String(v.format || ""));
     const isReissue = (v) => /\b(reissue|repress|remastered|club edition)\b/i.test(String(v.format || ""));
 
+    // Compute earliest year from Tier 0 (official commercial) releases first so early Promos (e.g. 1998 Promo vs 1999 retail) never hijack First Edition!
+    const commercialYears = list
+      .filter((v) => getDiscogsReleaseTier(v.format) === 0)
+      .map((v) => parseDiscogsVersionYear(v.released))
+      .filter((y) => y < 9999);
     const officialYears = list
-      .filter((v) => !isUnofficial(v))
+      .filter((v) => getDiscogsReleaseTier(v.format) <= 1)
       .map((v) => parseDiscogsVersionYear(v.released))
       .filter((y) => y < 9999);
     const allYears = list.map((v) => parseDiscogsVersionYear(v.released)).filter((y) => y < 9999);
-    const earliestYear = officialYears.length
+    const earliestYear = commercialYears.length
+      ? Math.min(...commercialYears)
+      : officialYears.length
       ? Math.min(...officialYears)
       : allYears.length
       ? Math.min(...allYears)
@@ -1391,7 +1412,7 @@
     const mainEntry = mainId ? list.find((v) => Number(v.id) === mainId) : null;
     const mainLabel = mainEntry ? normSearchText(mainEntry.label) : "";
 
-    // If Key Release (main_release) isn't in the first 25 versions page, include it using Master's canonical year
+    // If Key Release (main_release) isn't in the fetched versions page, include it using Master's canonical year
     if (mainId && !mainEntry) {
       list.unshift({
         id: mainId,
@@ -1406,12 +1427,11 @@
       const id = Number(v.id || 0);
       const isMain = !!(mainId && id === mainId);
       const y = v._syntheticMain ? masterYear : parseDiscogsVersionYear(v.released);
-      const unoff = isUnofficial(v) ? 1 : 0;
-      const promo = isPromoOrTest(v) ? 1 : 0;
+      const releaseTier = getDiscogsReleaseTier(v.format);
       const reiss = isReissue(v) ? 1 : 0;
       const validYearFlag = y < 9999 ? 0 : 1;
-      // Discogs Key Release (main_release) is #1 whenever it shares the earliest official year
-      const mainTopTier = isMain && (y <= earliestYear || earliestYear >= 9999) ? 0 : 1;
+      // Discogs Key Release (main_release) is #1 whenever it is a commercial release sharing the earliest commercial year
+      const mainTopTier = isMain && releaseTier === 0 && (y <= earliestYear || earliestYear >= 9999) ? 0 : 1;
       const sameLabelAsMain = mainLabel && normSearchText(v.label) === mainLabel ? 0 : 1;
       const datePrecision = /^\d{4}-\d{2}-\d{2}$/.test(String(v.released || ""))
         ? 0
@@ -1419,12 +1439,11 @@
         ? 1
         : 2;
       return [
+        releaseTier,
         mainTopTier,
-        unoff,
         validYearFlag,
         y,
         isMain ? 0 : 1,
-        promo,
         reiss,
         sameLabelAsMain,
         datePrecision,
@@ -1628,7 +1647,7 @@
     const [mr, vr] = await Promise.all([
       discogsGet(`https://api.discogs.com/masters/${masterId}`, headers).catch(() => null),
       discogsGet(
-        `https://api.discogs.com/masters/${masterId}/versions?sort=released&sort_order=asc&per_page=${wantExtended ? 100 : 25}`,
+        `https://api.discogs.com/masters/${masterId}/versions?sort=released&sort_order=asc&per_page=${wantExtended ? 100 : 50}`,
         headers
       ).catch(() => null),
     ]);
@@ -1715,13 +1734,12 @@
     const list = (releases || []).filter((r) => r && Number(r.id) > 0);
     return list.slice().sort((a, b) => {
       const scoreRel = (r) => {
-        const fmt = Array.isArray(r.format) ? r.format.join(" ").toLowerCase() : String(r.format || "").toLowerCase();
-        const unoff = /\b(?:unofficial|bootleg|counterfeit)\b/.test(fmt) ? 1 : 0;
-        const promo = /\b(?:promo|advance|test pressing|white label|acetate|sampler)\b/.test(fmt) ? 1 : 0;
+        const fmt = Array.isArray(r.format) ? r.format.join(" ") : String(r.format || "");
+        const releaseTier = getDiscogsReleaseTier(fmt);
         const y = parseDiscogsVersionYear(r.year);
         const validY = y < 9999 ? 0 : 1;
-        const isFile = /\b(?:file|mp3|flac|wav|aiff)\b/.test(fmt) ? 1 : 0;
-        return [unoff, validY, y, promo, isFile, Number(r.id) || 999999999];
+        const isFile = /\b(?:file|mp3|flac|wav|aiff)\b/i.test(fmt) ? 1 : 0;
+        return [releaseTier, validY, y, isFile, Number(r.id) || 999999999];
       };
       const ka = scoreRel(a);
       const kb = scoreRel(b);
@@ -1734,7 +1752,7 @@
 
   async function searchDiscogs(album, artist, token, maxResults = 3, localContext = null) {
     const hasToken = !!(token && token.trim());
-    const headers = { "User-Agent": "NCMAlbumUploadHelper/2.0.28" };
+    const headers = { "User-Agent": "NCMAlbumUploadHelper/2.0.30" };
     if (hasToken) {
       headers.Authorization = `Discogs token=${token.trim()}`;
     }
@@ -3803,37 +3821,179 @@
   }
 
   const NCM_ARTIST_ALBUM_EP_CACHE = new Map();
+  const NCM_ALBUM_SUBCOUNT_CACHE = new Map();
+
+  function extractNcmPublishYear(publishTime) {
+    if (publishTime === null || publishTime === undefined || publishTime === "" || publishTime === 0) return null;
+    const n = Number(publishTime);
+    if (!Number.isFinite(n) || n === 0) return null;
+    // NetEase publishTime uses Beijing Time (UTC+8) midnight; shift +8h before reading UTC year
+    const y = new Date(n + 8 * 3600 * 1000).getUTCFullYear();
+    return y >= 1900 && y <= 2100 ? y : null;
+  }
+
+  function classifyNcmAlbumCategory(item) {
+    if (!item) return null;
+    const t = String(item.type || "").trim().toLowerCase();
+    const sz = parseInt(item.size || 0, 10) || 0;
+    if (t === "专辑" || t === "album") return "专辑";
+    if (t === "ep") return "EP";
+    if (t === "ep/single") return sz >= 3 ? "EP" : "单曲";
+    if (t === "single" || t === "单曲") return "单曲";
+    // Exclude 精选集 / 合集 / DEMO etc.
+    return null;
+  }
+
+  function formatNcmWorkDisplay(work) {
+    const name = String((work && work.name) || "").trim();
+    if (!name) return "";
+    const cat = work.category || "";
+    if (work.year && cat) return `${name} (${work.year}/${cat})`;
+    if (cat) return `${name} (${cat})`;
+    return name;
+  }
 
   function countNcmArtistAlbumsAndEps(hotAlbums) {
     let albumCount = 0;
     let epCount = 0;
     for (const item of hotAlbums || []) {
-      if (!item) continue;
-      const t = String(item.type || "").trim().toLowerCase();
-      const sz = parseInt(item.size || 0, 10) || 0;
-      if (t === "专辑" || t === "album") {
-        albumCount += 1;
-      } else if (t === "ep") {
-        epCount += 1;
-      } else if (t === "ep/single" && sz >= 3) {
-        // Legacy NetEase combined type: treat 3+ tracks as EP, 1-2 tracks as Single (excluded)
-        epCount += 1;
-      }
+      const cat = classifyNcmAlbumCategory(item);
+      if (cat === "专辑") albumCount += 1;
+      else if (cat === "EP") epCount += 1;
     }
     return { albumCount, epCount, totalAlbumEp: albumCount + epCount };
   }
 
-  async function fetchNcmArtistAlbumEpCounts(artistId) {
+  function selectNcmRepresentativeWorks(hotAlbums, subCountMap = null, limit = 3) {
+    const albums = [];
+    const eps = [];
+    const singles = [];
+    const getSub = (id) => {
+      if (!subCountMap) return -1;
+      const key = String(id || "");
+      if (subCountMap instanceof Map) return subCountMap.has(key) ? subCountMap.get(key) : -1;
+      return Object.prototype.hasOwnProperty.call(subCountMap, key) ? Number(subCountMap[key]) : -1;
+    };
+
+    (hotAlbums || []).forEach((item, idx) => {
+      const cat = classifyNcmAlbumCategory(item);
+      if (!cat) return;
+      const name = String(item.name || "").trim();
+      if (!name) return;
+      const entry = {
+        id: String(item.id || ""),
+        name,
+        category: cat,
+        year: extractNcmPublishYear(item.publishTime),
+        subCount: getSub(item.id),
+        idx,
+      };
+      if (cat === "专辑") albums.push(entry);
+      else if (cat === "EP") eps.push(entry);
+      else if (cat === "单曲") singles.push(entry);
+    });
+
+    const minYear = (arr) => {
+      let best = null;
+      for (const x of arr) {
+        if (x.year !== null && (best === null || x.year < best)) best = x.year;
+      }
+      return best;
+    };
+    const earliestAlbumYear = minYear(albums);
+    const earliestWorkYear = minYear([...albums, ...eps, ...singles]);
+
+    const sortBucket = (arr) =>
+      arr.slice().sort((a, b) => {
+        if (b.subCount !== a.subCount) return b.subCount - a.subCount;
+        const ya = a.year ?? 9999;
+        const yb = b.year ?? 9999;
+        if (ya !== yb) return ya - yb;
+        return a.idx - b.idx;
+      });
+
+    const chosen = [];
+    const seenKey = new Set();
+    const takeFrom = (arr) => {
+      for (const item of sortBucket(arr)) {
+        if (chosen.length >= limit) break;
+        const k = `${item.name.toLowerCase()}|${item.category}`;
+        if (seenKey.has(k)) continue;
+        seenKey.add(k);
+        chosen.push(item);
+      }
+    };
+
+    // Strict priority: 专辑 -> EP (NEVER mix Singles if artist has any 专辑 or EP); fallback to 单曲 only when 0 专辑 & 0 EP
+    if (albums.length > 0 || eps.length > 0) {
+      takeFrom(albums);
+      if (chosen.length < limit) takeFrom(eps);
+    } else {
+      takeFrom(singles);
+    }
+
+    const topSubCount = chosen.reduce((mx, x) => Math.max(mx, x.subCount >= 0 ? x.subCount : 0), 0);
+    return {
+      albumCount: albums.length,
+      epCount: eps.length,
+      totalAlbumEp: albums.length + eps.length,
+      sampleWorks: chosen.map(formatNcmWorkDisplay).filter(Boolean),
+      earliestAlbumYear,
+      earliestWorkYear,
+      topSubCount,
+    };
+  }
+
+  function pickSubCountProbeIds(bucket, cap = 30) {
+    const valid = (bucket || []).filter((x) => x && x.id);
+    if (valid.length <= cap) return valid.map((x) => String(x.id));
+    const headN = Math.floor(cap / 2);
+    const tailN = cap - headN;
+    const picked = [...valid.slice(0, headN), ...valid.slice(valid.length - tailN)];
+    return [...new Set(picked.map((x) => String(x.id)))];
+  }
+
+  async function fetchNcmAlbumSubCounts(albumIds) {
+    const unique = [...new Set((albumIds || []).map((id) => String(id || "").trim()).filter(Boolean))];
+    const missing = unique.filter((id) => !NCM_ALBUM_SUBCOUNT_CACHE.has(id));
+    if (missing.length) {
+      await runWithConcurrency(missing, 8, async (id) => {
+        try {
+          const dyn = await ncmApiFetchJson(`/api/album/detail/dynamic?id=${id}`, { timeout: 4500 });
+          const sc = dyn && typeof dyn.subCount === "number" ? dyn.subCount : 0;
+          NCM_ALBUM_SUBCOUNT_CACHE.set(id, sc);
+        } catch (_) {
+          NCM_ALBUM_SUBCOUNT_CACHE.set(id, 0);
+        }
+      });
+    }
+    const out = new Map();
+    for (const id of unique) {
+      out.set(id, NCM_ALBUM_SUBCOUNT_CACHE.has(id) ? NCM_ALBUM_SUBCOUNT_CACHE.get(id) : 0);
+    }
+    return out;
+  }
+
+  async function fetchNcmArtistAlbumProfile(artistId, workLimit = 3) {
     const aid = String(artistId || "").trim();
-    if (!aid) return { albumCount: 0, epCount: 0, totalAlbumEp: 0, hasMore: false, ok: false };
+    const emptyRes = {
+      albumCount: 0,
+      epCount: 0,
+      totalAlbumEp: 0,
+      sampleWorks: [],
+      earliestAlbumYear: null,
+      earliestWorkYear: null,
+      topSubCount: 0,
+      hasMore: false,
+      ok: false,
+    };
+    if (!aid) return emptyRes;
     if (NCM_ARTIST_ALBUM_EP_CACHE.has(aid)) {
       return NCM_ARTIST_ALBUM_EP_CACHE.get(aid);
     }
     try {
       const data1 = await ncmApiFetchJson(`/api/artist/albums/${aid}?limit=1000&offset=0`, { timeout: 7000 });
-      if (!data1 || !Array.isArray(data1.hotAlbums)) {
-        return { albumCount: 0, epCount: 0, totalAlbumEp: 0, hasMore: false, ok: false };
-      }
+      if (!data1 || !Array.isArray(data1.hotAlbums)) return emptyRes;
       let allAlbums = data1.hotAlbums.slice();
       let hasMore = !!data1.more;
       if (hasMore && allAlbums.length >= 1000) {
@@ -3843,13 +4003,84 @@
           hasMore = !!data2.more;
         }
       }
-      const counts = countNcmArtistAlbumsAndEps(allAlbums);
-      const result = { ...counts, hasMore, ok: true };
+
+      // Only fetch subCount for buckets that actually need intra-category ranking to fill top workLimit slots!
+      const albums = [];
+      const eps = [];
+      const singles = [];
+      for (const item of allAlbums) {
+        const cat = classifyNcmAlbumCategory(item);
+        if (cat === "专辑") albums.push(item);
+        else if (cat === "EP") eps.push(item);
+        else if (cat === "单曲") singles.push(item);
+      }
+
+      const probeIds = [];
+      if (albums.length > 0 || eps.length > 0) {
+        if (albums.length > 1) probeIds.push(...pickSubCountProbeIds(albums, 30));
+        if (albums.length < workLimit && eps.length > 1) probeIds.push(...pickSubCountProbeIds(eps, 30));
+      } else if (singles.length > 1) {
+        probeIds.push(...pickSubCountProbeIds(singles, 24));
+      }
+
+      const subCountMap = probeIds.length ? await fetchNcmAlbumSubCounts(probeIds) : new Map();
+      const summary = selectNcmRepresentativeWorks(allAlbums, subCountMap, workLimit);
+      const result = { ...summary, hasMore, ok: true };
       NCM_ARTIST_ALBUM_EP_CACHE.set(aid, result);
       return result;
     } catch (_) {
-      return { albumCount: 0, epCount: 0, totalAlbumEp: 0, hasMore: false, ok: false };
+      return emptyRes;
     }
+  }
+
+  function computeArtistNameSimilarity(query, name, aliases = []) {
+    const qLow = String(query || "").trim().toLowerCase();
+    const nmLow = String(name || "").trim().toLowerCase();
+    if (!qLow || !nmLow) return 0;
+    if (nmLow === qLow) return 1;
+    const aliasLows = (aliases || []).map((x) => String(x || "").trim().toLowerCase()).filter(Boolean);
+    if (aliasLows.includes(qLow)) return 0.99;
+
+    const scoreOne = (target) => {
+      if (!target) return 0;
+      let s = levenshteinSimilarity(qLow, target);
+      if (target.startsWith(qLow)) s = Math.min(0.98, s + 0.08);
+      else if (target.includes(qLow)) s = Math.min(0.95, s + 0.04);
+      return s;
+    };
+    let best = scoreOne(nmLow);
+    for (const al of aliasLows) {
+      const sa = scoreOne(al);
+      if (sa > best) best = sa;
+    }
+    return Math.round(Math.min(0.98, best) * 1000) / 1000;
+  }
+
+  function sortNcmArtistCandidates(candidates, query) {
+    return (candidates || [])
+      .map((c, idx) => ({
+        c,
+        idx,
+        sim: computeArtistNameSimilarity(query, c.name, c.alias),
+      }))
+      .sort((a, b) => {
+        // 1) Name similarity descending
+        if (b.sim !== a.sim) return b.sim - a.sim;
+        // 2) Has Album (专辑) > No Album
+        const ha = (a.c.album_count || 0) > 0 ? 1 : 0;
+        const hb = (b.c.album_count || 0) > 0 ? 1 : 0;
+        if (hb !== ha) return hb - ha;
+        // 3) Older earliest release year > Newer (album year when both have albums, else EP/single year)
+        const ya = (ha ? a.c.earliest_album_year : a.c.earliest_work_year) ?? 9999;
+        const yb = (hb ? b.c.earliest_album_year : b.c.earliest_work_year) ?? 9999;
+        if (ya !== yb) return ya - yb;
+        // 4) Gentle tie-breakers
+        if ((b.c.album_count || 0) !== (a.c.album_count || 0)) return (b.c.album_count || 0) - (a.c.album_count || 0);
+        if ((b.c.ep_count || 0) !== (a.c.ep_count || 0)) return (b.c.ep_count || 0) - (a.c.ep_count || 0);
+        if ((b.c.top_sub_count || 0) !== (a.c.top_sub_count || 0)) return (b.c.top_sub_count || 0) - (a.c.top_sub_count || 0);
+        return a.idx - b.idx;
+      })
+      .map((x) => x.c);
   }
 
   async function runWithConcurrency(items, concurrency, fn) {
@@ -3862,19 +4093,6 @@
       }
     });
     await Promise.all(workers);
-  }
-
-  async function fetchNcmArtistWorks(artistId) {
-    try {
-      const data = await ncmApiFetchJson(`/api/v1/artist/${artistId}`, { timeout: 5000 });
-      if (!data) return [];
-      return (data.hotSongs || [])
-        .slice(0, 3)
-        .map((s) => String(s.name || "").trim())
-        .filter(Boolean);
-    } catch (_) {
-      return [];
-    }
   }
 
   async function fetchNcmArtistPageRaw(query, offset, limit) {
@@ -3914,10 +4132,25 @@
       album_ep_total: 0,
       album_ep_more: false,
       album_ep_ok: false,
+      earliest_album_year: null,
+      earliest_work_year: null,
+      top_sub_count: 0,
       music_size: parseInt(art.musicSize || 0, 10) || 0,
       sample_works: [],
       url: `https://music.163.com/#/artist?id=${aid}`,
     };
+  }
+
+  function applyAlbumProfileToCandidate(c, prof) {
+    c.album_count = prof.albumCount;
+    c.ep_count = prof.epCount;
+    c.album_ep_total = prof.totalAlbumEp;
+    c.album_ep_more = prof.hasMore;
+    c.album_ep_ok = prof.ok;
+    c.earliest_album_year = prof.earliestAlbumYear;
+    c.earliest_work_year = prof.earliestWorkYear;
+    c.top_sub_count = prof.topSubCount;
+    c.sample_works = prof.sampleWorks || [];
   }
 
   async function searchNcmArtistsPaginated(query, page = 1, pageSize = 20) {
@@ -3926,23 +4159,15 @@
 
     if (/^\d+$/.test(q)) {
       try {
-        const [data, epStats] = await Promise.all([
+        const [data, prof] = await Promise.all([
           ncmApiFetchJson(`/api/v1/artist/${q}`, { timeout: 10000 }),
-          fetchNcmArtistAlbumEpCounts(q),
+          fetchNcmArtistAlbumProfile(q, 3),
         ]);
         if (data) {
           const art = data.artist || {};
           if (art.id) {
             const c = toNcmCandidate(art);
-            c.album_count = epStats.albumCount;
-            c.ep_count = epStats.epCount;
-            c.album_ep_total = epStats.totalAlbumEp;
-            c.album_ep_more = epStats.hasMore;
-            c.album_ep_ok = epStats.ok;
-            c.sample_works = (data.hotSongs || [])
-              .slice(0, 4)
-              .map((s) => String(s.name || "").trim())
-              .filter(Boolean);
+            applyAlbumProfileToCandidate(c, prof);
             return { items: [c], total: 1, page: 1, page_size: pageSize, total_pages: 1 };
           }
         }
@@ -3966,26 +4191,21 @@
         seen.add(aid);
         raw.push(a);
       }
-      const qLow = q.toLowerCase();
-      const rankKey = (art, origIdx) => {
-        const name = String(art.name || "").trim().toLowerCase();
-        const aliases = (art.alias || []).map((x) => String(x).trim().toLowerCase());
-        const albums = parseInt(art.albumSize || 0, 10) || 0;
-        if (name === qLow) return [0, -albums, origIdx];
-        if (aliases.includes(qLow)) return [1, -albums, origIdx];
-        if (name.startsWith(qLow)) return [2, origIdx, -albums];
-        return [3, origIdx, -albums];
-      };
-      const ranked = raw
-        .map((a, idx) => ({ a, key: rankKey(a, idx) }))
-        .sort((x, y) => {
-          for (let i = 0; i < 3; i++) {
-            if (x.key[i] !== y.key[i]) return x.key[i] - y.key[i];
-          }
-          return 0;
-        })
+      // Pre-sort by name similarity so all exact-name/alias matches come first for enrichment
+      const preRanked = raw
+        .map((a, idx) => ({
+          a,
+          idx,
+          sim: computeArtistNameSimilarity(q, a.name, a.alias),
+          hasAnyAlb: (parseInt(a.albumSize || 0, 10) || 0) > 0 ? 1 : 0,
+        }))
+        .sort((x, y) => (y.sim - x.sim) || (y.hasAnyAlb - x.hasAnyAlb) || (x.idx - y.idx))
         .map((x) => x.a);
-      items = ranked.slice(0, pageSize).map(toNcmCandidate);
+
+      // If >pageSize artists share exact name/alias, enrich up to 30 so same-name artists rank fairly by real Album + Year
+      const exactCount = preRanked.filter((a) => computeArtistNameSimilarity(q, a.name, a.alias) >= 0.99).length;
+      const enrichCount = Math.min(30, Math.max(pageSize, exactCount));
+      items = preRanked.slice(0, enrichCount).map(toNcmCandidate);
       total = Math.max(total, raw.length);
     } else {
       const offset = (page - 1) * pageSize;
@@ -3994,41 +4214,13 @@
       items = arts.slice(0, pageSize).map(toNcmCandidate);
     }
 
-    // Enrich current page concurrently (capped at 6 workers) with sample works & exact Album/EP counts (excluding Singles!)
+    // Enrich candidates concurrently with exact Album/EP counts, subCount-sorted representative works, and earliest years
     await runWithConcurrency(items, 6, async (c) => {
-      const [works, epStats] = await Promise.all([
-        fetchNcmArtistWorks(c.id),
-        fetchNcmArtistAlbumEpCounts(c.id),
-      ]);
-      c.sample_works = works;
-      c.album_count = epStats.albumCount;
-      c.ep_count = epStats.epCount;
-      c.album_ep_total = epStats.totalAlbumEp;
-      c.album_ep_more = epStats.hasMore;
-      c.album_ep_ok = epStats.ok;
+      const prof = await fetchNcmArtistAlbumProfile(c.id, 3);
+      applyAlbumProfileToCandidate(c, prof);
     });
 
-    // On page 1, re-rank exact-name/alias matches by REAL Album+EP count (so real artists outrank AI single spammers!)
-    if (page === 1 && items.length > 1) {
-      const qLow = q.toLowerCase();
-      const tierOf = (c) => {
-        const nm = String(c.name || "").trim().toLowerCase();
-        const als = (c.alias || []).map((x) => String(x).trim().toLowerCase());
-        if (nm === qLow) return 0;
-        if (als.includes(qLow)) return 1;
-        return 2;
-      };
-      items = items
-        .map((c, idx) => ({ c, idx, tier: tierOf(c) }))
-        .sort((a, b) => {
-          if (a.tier !== b.tier) return a.tier - b.tier;
-          if (a.tier <= 1 && a.c.album_ep_ok && b.c.album_ep_ok && b.c.album_ep_total !== a.c.album_ep_total) {
-            return b.c.album_ep_total - a.c.album_ep_total;
-          }
-          return a.idx - b.idx;
-        })
-        .map((x) => x.c);
-    }
+    items = sortNcmArtistCandidates(items, q).slice(0, pageSize);
 
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     return { items, total, page, page_size: pageSize, total_pages: totalPages };
@@ -10886,7 +11078,7 @@
           renderUnlinkedFooter(q, false);
           return;
         }
-        $("ncmArtistSummary").textContent = `共找到 ${data.total} 位相关艺人，当前第 ${data.page} / ${data.total_pages} 页${data.page === 1 ? "（完全同名艺人已按专辑/EP数自动置顶）" : ""}`;
+        $("ncmArtistSummary").textContent = `共找到 ${data.total} 位相关艺人，当前第 ${data.page} / ${data.total_pages} 页（按名称相似度 → 有专辑优先 → 最早年份老优先排序）`;
         $("ncmArtistSummary").classList.remove("hidden");
         $("ncmArtistResults").innerHTML = "";
         data.items.forEach((c) => {
@@ -10895,7 +11087,7 @@
           const countTag = c.album_ep_ok
             ? `专辑: ${c.album_count}${c.album_ep_more ? "+" : ""} · EP: ${c.ep_count}${c.album_ep_more ? "+" : ""}`
             : "专辑/EP: 获取失败";
-          const works = c.sample_works.length ? `代表作：${c.sample_works.join(" / ")}` : "暂无热门代表作";
+          const works = c.sample_works.length ? `代表作：${c.sample_works.join(" / ")}` : "暂无作品";
           row.innerHTML = `
             <img src="${escapeHtml(c.avatar)}" alt="" />
             <div class="artist-result-info">
