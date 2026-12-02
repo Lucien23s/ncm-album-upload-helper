@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.30
+// @version      2.0.31
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -3782,13 +3782,64 @@
   }
 
   // =========================================================================
-  // 5. NetEase Artist Search (GM + Same-Origin Fallback + Full Pagination)
+  // 5. NetEase Artist Search (Same-Origin Fast Fetch + Adaptive Batch + Two-Stage Pipeline)
   // =========================================================================
+  const NCM_ARTIST_MAX_RESULTS = 200;
+  const NCM_ARTIST_PAGE_SIZE = 20;
+  const NCM_ARTIST_SOFT_BUDGET_MS = 1600;
+  const NCM_ARTIST_SEARCH_CACHE_MAX = 80;
+
   async function ncmApiFetchJson(path, opts = {}) {
+    if (opts.signal && opts.signal.aborted) return null;
+    const timeoutMs = opts.timeout || 10000;
+    const method = opts.method || "GET";
+    const canSameOriginFetch =
+      typeof fetch === "function" &&
+      typeof location === "object" &&
+      location &&
+      /(^|\.)music\.163\.com$/i.test(String(location.hostname || ""));
+
+    if (canSameOriginFetch) {
+      let ctrl = null;
+      let timer = null;
+      let onExternalAbort = null;
+      try {
+        if (typeof AbortController === "function") {
+          ctrl = new AbortController();
+          timer = setTimeout(() => ctrl.abort(), timeoutMs);
+          if (opts.signal) {
+            onExternalAbort = () => ctrl.abort();
+            if (opts.signal.aborted) ctrl.abort();
+            else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+          }
+        }
+        const fResp = await fetch(path, {
+          method,
+          headers: opts.headers || {},
+          body: opts.data,
+          credentials: "omit",
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        if (fResp.ok) {
+          const parsed = safeJsonParse(await fResp.text());
+          if (parsed && (!parsed.code || parsed.code === 200)) return parsed;
+        }
+      } catch (_) {
+        if (opts.signal && opts.signal.aborted) return null;
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (opts.signal && onExternalAbort) {
+          try { opts.signal.removeEventListener("abort", onExternalAbort); } catch (_) {}
+        }
+      }
+      if (opts.signal && opts.signal.aborted) return null;
+    }
+
+    // Fallback: GM_xmlhttpRequest (for non-same-origin contexts or if native fetch failed)
     const fullUrl = `https://music.163.com${path}`;
     try {
       const resp = await gmRequest(fullUrl, {
-        method: opts.method || "GET",
+        method,
         anonymous: true,
         headers: {
           Referer: "https://music.163.com/",
@@ -3796,32 +3847,46 @@
           ...(opts.headers || {}),
         },
         data: opts.data,
-        timeout: opts.timeout || 12000,
+        timeout: timeoutMs,
       });
+      if (opts.signal && opts.signal.aborted) return null;
       if (resp.status === 200) {
         const parsed = safeJsonParse(resp.text);
         if (parsed && (!parsed.code || parsed.code === 200)) return parsed;
       }
     } catch (_) {}
 
-    // Fallback: same-origin fetch inside music.163.com
-    try {
-      const fResp = await fetch(path, {
-        method: opts.method || "GET",
-        headers: opts.headers || {},
-        body: opts.data,
-        credentials: "include",
-      });
-      if (fResp.ok) {
-        const parsed = safeJsonParse(await fResp.text());
-        if (parsed && (!parsed.code || parsed.code === 200)) return parsed;
-      }
-    } catch (_) {}
+    // Final fallback: credentialed same-origin fetch if both anonymous paths failed
+    if (canSameOriginFetch && !(opts.signal && opts.signal.aborted)) {
+      try {
+        const fResp = await fetch(path, {
+          method,
+          headers: opts.headers || {},
+          body: opts.data,
+          credentials: "include",
+        });
+        if (fResp.ok) {
+          const parsed = safeJsonParse(await fResp.text());
+          if (parsed && (!parsed.code || parsed.code === 200)) return parsed;
+        }
+      } catch (_) {}
+    }
     return null;
   }
 
+  const NCM_ARTIST_SEARCH_CACHE = new Map();
   const NCM_ARTIST_ALBUM_EP_CACHE = new Map();
   const NCM_ALBUM_SUBCOUNT_CACHE = new Map();
+
+  function setNcmSearchCache(key, value) {
+    if (!key) return;
+    if (NCM_ARTIST_SEARCH_CACHE.has(key)) NCM_ARTIST_SEARCH_CACHE.delete(key);
+    else if (NCM_ARTIST_SEARCH_CACHE.size >= NCM_ARTIST_SEARCH_CACHE_MAX) {
+      const oldest = NCM_ARTIST_SEARCH_CACHE.keys().next().value;
+      if (oldest !== undefined) NCM_ARTIST_SEARCH_CACHE.delete(oldest);
+    }
+    NCM_ARTIST_SEARCH_CACHE.set(key, value);
+  }
 
   function extractNcmPublishYear(publishTime) {
     if (publishTime === null || publishTime === undefined || publishTime === "" || publishTime === 0) return null;
@@ -3944,7 +4009,7 @@
     };
   }
 
-  function pickSubCountProbeIds(bucket, cap = 30) {
+  function pickSubCountProbeIds(bucket, cap = 10) {
     const valid = (bucket || []).filter((x) => x && x.id);
     if (valid.length <= cap) return valid.map((x) => String(x.id));
     const headN = Math.floor(cap / 2);
@@ -3953,17 +4018,88 @@
     return [...new Set(picked.map((x) => String(x.id)))];
   }
 
-  async function fetchNcmAlbumSubCounts(albumIds) {
+  function buildCompactNcmAlbums(hotAlbums) {
+    return (hotAlbums || []).map((x) => ({
+      id: String((x && x.id) || ""),
+      name: String((x && x.name) || "").trim(),
+      type: (x && x.type) || "",
+      size: parseInt((x && x.size) || 0, 10) || 0,
+      publishTime: (x && x.publishTime) || 0,
+    }));
+  }
+
+  function extractSubCountProbeIdsFromAlbums(allAlbums, workLimit = 3) {
+    const albums = [];
+    const eps = [];
+    const singles = [];
+    for (const item of allAlbums || []) {
+      const cat = classifyNcmAlbumCategory(item);
+      if (cat === "专辑") albums.push(item);
+      else if (cat === "EP") eps.push(item);
+      else if (cat === "单曲") singles.push(item);
+    }
+    const probeIds = [];
+    if (albums.length > 0 || eps.length > 0) {
+      if (albums.length > 1) probeIds.push(...pickSubCountProbeIds(albums, 10));
+      if (albums.length < workLimit && eps.length > 1) probeIds.push(...pickSubCountProbeIds(eps, 6));
+    } else if (singles.length > 1) {
+      probeIds.push(...pickSubCountProbeIds(singles, 6));
+    }
+    return [...new Set(probeIds)];
+  }
+
+  function buildEmptyArtistAlbumProfile() {
+    return {
+      albumCount: 0,
+      epCount: 0,
+      totalAlbumEp: 0,
+      sampleWorks: [],
+      earliestAlbumYear: null,
+      earliestWorkYear: null,
+      topSubCount: 0,
+      hasMore: false,
+      ok: true,
+      stage: "full",
+      _compactAlbums: [],
+      _probeIds: [],
+    };
+  }
+
+  function buildArtistAlbumProfileFromList(hotAlbums, hasMore = false, subCountMap = null, workLimit = 3) {
+    const compact = buildCompactNcmAlbums(hotAlbums);
+    const probeIds = extractSubCountProbeIdsFromAlbums(compact, workLimit);
+    let effectiveSubMap = subCountMap;
+    if (!effectiveSubMap && probeIds.length && probeIds.every((id) => NCM_ALBUM_SUBCOUNT_CACHE.has(id))) {
+      effectiveSubMap = NCM_ALBUM_SUBCOUNT_CACHE;
+    }
+    const summary = selectNcmRepresentativeWorks(compact, effectiveSubMap, workLimit);
+    const isFull = !probeIds.length || (!!effectiveSubMap && probeIds.every((id) => (effectiveSubMap instanceof Map ? effectiveSubMap.has(id) : Object.prototype.hasOwnProperty.call(effectiveSubMap, id))));
+    return {
+      ...summary,
+      hasMore: !!hasMore,
+      ok: true,
+      stage: isFull ? "full" : "albums",
+      _compactAlbums: compact,
+      _probeIds: probeIds,
+    };
+  }
+
+  async function fetchNcmAlbumSubCounts(albumIds, opts = {}) {
     const unique = [...new Set((albumIds || []).map((id) => String(id || "").trim()).filter(Boolean))];
     const missing = unique.filter((id) => !NCM_ALBUM_SUBCOUNT_CACHE.has(id));
-    if (missing.length) {
-      await runWithConcurrency(missing, 8, async (id) => {
+    if (missing.length && !(opts.signal && opts.signal.aborted)) {
+      await runWithConcurrency(missing, opts.concurrency || 6, async (id) => {
+        if (opts.signal && opts.signal.aborted) return;
         try {
-          const dyn = await ncmApiFetchJson(`/api/album/detail/dynamic?id=${id}`, { timeout: 4500 });
+          const dyn = await ncmApiFetchJson(`/api/album/detail/dynamic?id=${id}`, {
+            timeout: 4000,
+            signal: opts.signal,
+          });
+          if (opts.signal && opts.signal.aborted) return;
           const sc = dyn && typeof dyn.subCount === "number" ? dyn.subCount : 0;
           NCM_ALBUM_SUBCOUNT_CACHE.set(id, sc);
         } catch (_) {
-          NCM_ALBUM_SUBCOUNT_CACHE.set(id, 0);
+          if (!(opts.signal && opts.signal.aborted)) NCM_ALBUM_SUBCOUNT_CACHE.set(id, 0);
         }
       });
     }
@@ -3974,9 +4110,9 @@
     return out;
   }
 
-  async function fetchNcmArtistAlbumProfile(artistId, workLimit = 3) {
+  async function fetchNcmArtistAlbumProfile(artistId, workLimit = 3, opts = {}) {
     const aid = String(artistId || "").trim();
-    const emptyRes = {
+    const failedRes = {
       albumCount: 0,
       epCount: 0,
       totalAlbumEp: 0,
@@ -3986,50 +4122,70 @@
       topSubCount: 0,
       hasMore: false,
       ok: false,
+      stage: "albums",
+      _compactAlbums: [],
+      _probeIds: [],
     };
-    if (!aid) return emptyRes;
+    if (!aid) return failedRes;
     if (NCM_ARTIST_ALBUM_EP_CACHE.has(aid)) {
-      return NCM_ARTIST_ALBUM_EP_CACHE.get(aid);
+      const cached = NCM_ARTIST_ALBUM_EP_CACHE.get(aid);
+      if (opts.stage1Only || cached.stage === "full" || !cached._probeIds || !cached._probeIds.length) {
+        return cached;
+      }
+      const subMap = await fetchNcmAlbumSubCounts(cached._probeIds, { signal: opts.signal });
+      if (opts.signal && opts.signal.aborted) return cached;
+      const upgraded = buildArtistAlbumProfileFromList(cached._compactAlbums, cached.hasMore, subMap, workLimit);
+      NCM_ARTIST_ALBUM_EP_CACHE.set(aid, upgraded);
+      return upgraded;
+    }
+    if (opts.albumSizeHint === 0) {
+      const emptyProf = buildEmptyArtistAlbumProfile();
+      NCM_ARTIST_ALBUM_EP_CACHE.set(aid, emptyProf);
+      return emptyProf;
     }
     try {
-      const data1 = await ncmApiFetchJson(`/api/artist/albums/${aid}?limit=1000&offset=0`, { timeout: 7000 });
-      if (!data1 || !Array.isArray(data1.hotAlbums)) return emptyRes;
-      let allAlbums = data1.hotAlbums.slice();
-      let hasMore = !!data1.more;
-      if (hasMore && allAlbums.length >= 1000) {
-        const data2 = await ncmApiFetchJson(`/api/artist/albums/${aid}?limit=1000&offset=${allAlbums.length}`, { timeout: 7000 });
-        if (data2 && Array.isArray(data2.hotAlbums) && data2.hotAlbums.length) {
-          allAlbums = allAlbums.concat(data2.hotAlbums);
-          hasMore = !!data2.more;
+      let allAlbums = [];
+      let hasMore = false;
+      const hint = Number(opts.albumSizeHint || 0);
+      if (hint > 140) {
+        const tailOff = Math.max(60, hint - 30);
+        const [headData, tailData] = await Promise.all([
+          ncmApiFetchJson(`/api/artist/albums/${aid}?limit=60&offset=0`, { timeout: 6000, signal: opts.signal }),
+          ncmApiFetchJson(`/api/artist/albums/${aid}?limit=40&offset=${tailOff}`, { timeout: 6000, signal: opts.signal }),
+        ]);
+        if (opts.signal && opts.signal.aborted) return failedRes;
+        if (!headData && !tailData) return failedRes;
+        const seenAlb = new Set();
+        for (const item of [...((headData && headData.hotAlbums) || []), ...((tailData && tailData.hotAlbums) || [])]) {
+          const k = String((item && item.id) || "");
+          if (!k || seenAlb.has(k)) continue;
+          seenAlb.add(k);
+          allAlbums.push(item);
         }
+        hasMore = true;
+      } else {
+        const reqLim = hint > 0 ? Math.min(160, hint + 15) : 160;
+        const data1 = await ncmApiFetchJson(`/api/artist/albums/${aid}?limit=${reqLim}&offset=0`, {
+          timeout: 6500,
+          signal: opts.signal,
+        });
+        if (!data1 || !Array.isArray(data1.hotAlbums)) return failedRes;
+        allAlbums = data1.hotAlbums.slice();
+        hasMore = !!data1.more;
       }
 
-      // Only fetch subCount for buckets that actually need intra-category ranking to fill top workLimit slots!
-      const albums = [];
-      const eps = [];
-      const singles = [];
-      for (const item of allAlbums) {
-        const cat = classifyNcmAlbumCategory(item);
-        if (cat === "专辑") albums.push(item);
-        else if (cat === "EP") eps.push(item);
-        else if (cat === "单曲") singles.push(item);
+      if (opts.stage1Only) {
+        const prof1 = buildArtistAlbumProfileFromList(allAlbums, hasMore, null, workLimit);
+        NCM_ARTIST_ALBUM_EP_CACHE.set(aid, prof1);
+        return prof1;
       }
-
-      const probeIds = [];
-      if (albums.length > 0 || eps.length > 0) {
-        if (albums.length > 1) probeIds.push(...pickSubCountProbeIds(albums, 30));
-        if (albums.length < workLimit && eps.length > 1) probeIds.push(...pickSubCountProbeIds(eps, 30));
-      } else if (singles.length > 1) {
-        probeIds.push(...pickSubCountProbeIds(singles, 24));
-      }
-
-      const subCountMap = probeIds.length ? await fetchNcmAlbumSubCounts(probeIds) : new Map();
-      const summary = selectNcmRepresentativeWorks(allAlbums, subCountMap, workLimit);
-      const result = { ...summary, hasMore, ok: true };
+      const probeIds = extractSubCountProbeIdsFromAlbums(allAlbums, workLimit);
+      const subCountMap = probeIds.length ? await fetchNcmAlbumSubCounts(probeIds, { signal: opts.signal }) : new Map();
+      const result = buildArtistAlbumProfileFromList(allAlbums, hasMore, subCountMap, workLimit);
       NCM_ARTIST_ALBUM_EP_CACHE.set(aid, result);
       return result;
     } catch (_) {
-      return emptyRes;
+      return failedRes;
     }
   }
 
@@ -4064,8 +4220,16 @@
         sim: computeArtistNameSimilarity(query, c.name, c.alias),
       }))
       .sort((a, b) => {
+        // 0) Exact numeric ID match always pinned to #1
+        const ia = a.c.is_id_exact ? 1 : 0;
+        const ib = b.c.is_id_exact ? 1 : 0;
+        if (ib !== ia) return ib - ia;
         // 1) Name similarity descending
         if (b.sim !== a.sim) return b.sim - a.sim;
+        // 1b) Within identical sim tie-group, loaded artists come before still-loading ones
+        const ra = a.c.album_loading ? 0 : 1;
+        const rb = b.c.album_loading ? 0 : 1;
+        if (rb !== ra) return rb - ra;
         // 2) Has Album (专辑) > No Album
         const ha = (a.c.album_count || 0) > 0 ? 1 : 0;
         const hb = (b.c.album_count || 0) > 0 ? 1 : 0;
@@ -4095,7 +4259,8 @@
     await Promise.all(workers);
   }
 
-  async function fetchNcmArtistPageRaw(query, offset, limit) {
+  async function fetchNcmArtistPageRaw(query, offset, limit, opts = {}) {
+    if (opts.signal && opts.signal.aborted) return { arts: [], total: 0 };
     const body = new URLSearchParams({
       s: query,
       type: "100",
@@ -4103,11 +4268,13 @@
       limit: String(limit),
     }).toString();
     for (const ep of ["/api/cloudsearch/pc", "/api/search/get"]) {
+      if (opts.signal && opts.signal.aborted) return { arts: [], total: 0 };
       const data = await ncmApiFetchJson(ep, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         data: body,
-        timeout: 12000,
+        timeout: opts.timeout || 9000,
+        signal: opts.signal,
       });
       if (data) {
         const res = data.result || {};
@@ -4119,25 +4286,29 @@
     return { arts: [], total: 0 };
   }
 
-  function toNcmCandidate(art) {
-    const aid = String(art.id || "");
+  function toNcmCandidate(art, extra = null) {
+    const aid = String((art && art.id) || "");
     return {
       id: aid,
-      name: String(art.name || ""),
-      alias: art.alias || [],
-      avatar: art.img1v1Url || art.picUrl || "",
-      album_size: parseInt(art.albumSize || 0, 10) || 0,
+      name: String((art && art.name) || ""),
+      alias: (art && art.alias) || [],
+      avatar: (art && (art.img1v1Url || art.picUrl)) || "",
+      album_size: parseInt((art && art.albumSize) || 0, 10) || 0,
       album_count: 0,
       ep_count: 0,
       album_ep_total: 0,
       album_ep_more: false,
       album_ep_ok: false,
+      album_loading: false,
+      subcount_refined: false,
+      is_id_exact: false,
       earliest_album_year: null,
       earliest_work_year: null,
       top_sub_count: 0,
-      music_size: parseInt(art.musicSize || 0, 10) || 0,
+      music_size: parseInt((art && art.musicSize) || 0, 10) || 0,
       sample_works: [],
       url: `https://music.163.com/#/artist?id=${aid}`,
+      ...(extra || {}),
     };
   }
 
@@ -4147,83 +4318,448 @@
     c.album_ep_total = prof.totalAlbumEp;
     c.album_ep_more = prof.hasMore;
     c.album_ep_ok = prof.ok;
+    c.album_loading = false;
+    c.subcount_refined = prof.stage === "full";
     c.earliest_album_year = prof.earliestAlbumYear;
     c.earliest_work_year = prof.earliestWorkYear;
     c.top_sub_count = prof.topSubCount;
     c.sample_works = prof.sampleWorks || [];
   }
 
-  async function searchNcmArtistsPaginated(query, page = 1, pageSize = 20) {
+  function mergeIdExactAndSearchResults(idArtist, searchArtists, query, maxResults = NCM_ARTIST_MAX_RESULTS) {
     const q = String(query || "").trim();
-    if (!q) return { items: [], total: 0, page: 1, page_size: pageSize, total_pages: 1 };
+    const cap = Math.max(1, parseInt(maxResults || NCM_ARTIST_MAX_RESULTS, 10) || NCM_ARTIST_MAX_RESULTS);
+    const idCand = idArtist && idArtist.id ? toNcmCandidate(idArtist, { is_id_exact: true }) : null;
+    const idExactId = idCand ? idCand.id : null;
 
-    if (/^\d+$/.test(q)) {
-      try {
-        const [data, prof] = await Promise.all([
-          ncmApiFetchJson(`/api/v1/artist/${q}`, { timeout: 10000 }),
-          fetchNcmArtistAlbumProfile(q, 3),
-        ]);
-        if (data) {
-          const art = data.artist || {};
-          if (art.id) {
-            const c = toNcmCandidate(art);
-            applyAlbumProfileToCandidate(c, prof);
-            return { items: [c], total: 1, page: 1, page_size: pageSize, total_pages: 1 };
+    const seen = new Set();
+    if (idExactId) seen.add(idExactId);
+    const uniqueRaw = [];
+    for (const a of searchArtists || []) {
+      const aid = String((a && a.id) || "");
+      if (!aid || seen.has(aid)) continue;
+      seen.add(aid);
+      uniqueRaw.push(a);
+    }
+
+    const preRankedOthers = uniqueRaw
+      .map((a, idx) => ({
+        a,
+        idx,
+        sim: computeArtistNameSimilarity(q, a.name, a.alias),
+        hasAnyAlb: (parseInt(a.albumSize || 0, 10) || 0) > 0 ? 1 : 0,
+      }))
+      .sort((x, y) => (y.sim - x.sim) || (y.hasAnyAlb - x.hasAnyAlb) || (x.idx - y.idx))
+      .map((x) => toNcmCandidate(x.a, { is_id_exact: false }));
+
+    const list = (idCand ? [idCand, ...preRankedOthers] : preRankedOthers).slice(0, cap);
+    return { list, idExactId };
+  }
+
+  function planArtistAlbumFetchBatches(candidates, query, cachedMap = null) {
+    const cachedIds = [];
+    const zeroAlbumIds = [];
+    const tinyP0 = [];
+    const tinyP1 = [];
+    const smallP0 = [];
+    const smallP1 = [];
+    const tasks = [];
+
+    for (const c of candidates || []) {
+      if (!c || !c.id) continue;
+      if (cachedMap && cachedMap.has(c.id)) {
+        cachedIds.push(c.id);
+        continue;
+      }
+      const sz = parseInt(c.album_size || 0, 10) || 0;
+      if (sz <= 0) {
+        zeroAlbumIds.push(c.id);
+        continue;
+      }
+      const prio = c.is_id_exact || computeArtistNameSimilarity(query, c.name, c.alias) >= 0.99 ? 0 : 1;
+      if (sz <= 15) {
+        (prio === 0 ? tinyP0 : tinyP1).push(c);
+      } else if (sz <= 45) {
+        (prio === 0 ? smallP0 : smallP1).push(c);
+      } else if (sz <= 140) {
+        tasks.push({ kind: "single", prio, weight: 1, item: c, limit: Math.min(160, sz + 15) });
+      } else {
+        tasks.push({
+          kind: "giant",
+          prio,
+          weight: 2,
+          item: c,
+          headLimit: 60,
+          tailOffset: Math.max(60, sz - 30),
+          tailLimit: 40,
+        });
+      }
+    }
+
+    const pushChunks = (arr, chunkSize, prio) => {
+      for (let i = 0; i < arr.length; i += chunkSize) {
+        tasks.push({
+          kind: "batch",
+          prio,
+          weight: 0,
+          items: arr.slice(i, i + chunkSize),
+        });
+      }
+    };
+    pushChunks(tinyP0, 5, 0);
+    pushChunks(smallP0, 3, 0);
+    pushChunks(tinyP1, 5, 1);
+    pushChunks(smallP1, 3, 1);
+
+    tasks.sort((a, b) => (a.prio - b.prio) || (a.weight - b.weight));
+    return { cachedIds, zeroAlbumIds, tasks };
+  }
+
+  async function executeArtistAlbumBatches(plan, opts = {}) {
+    const signal = opts.signal;
+    const onArtistDone = typeof opts.onArtistDone === "function" ? opts.onArtistDone : null;
+    const workLimit = opts.workLimit || 3;
+
+    // 0-album artists resolve instantaneously with 0 network calls
+    for (const id of (plan && plan.zeroAlbumIds) || []) {
+      const emptyProf = buildEmptyArtistAlbumProfile();
+      NCM_ARTIST_ALBUM_EP_CACHE.set(id, emptyProf);
+      if (onArtistDone) onArtistDone(id, emptyProf);
+    }
+
+    const tasks = (plan && plan.tasks) || [];
+    if (!tasks.length || (signal && signal.aborted)) return;
+
+    const finishOne = (id, hotAlbums, hasMore) => {
+      const prof = buildArtistAlbumProfileFromList(hotAlbums, hasMore, null, workLimit);
+      NCM_ARTIST_ALBUM_EP_CACHE.set(id, prof);
+      if (onArtistDone) onArtistDone(id, prof);
+    };
+
+    const failOne = (id) => {
+      const failed = {
+        albumCount: 0,
+        epCount: 0,
+        totalAlbumEp: 0,
+        sampleWorks: [],
+        earliestAlbumYear: null,
+        earliestWorkYear: null,
+        topSubCount: 0,
+        hasMore: false,
+        ok: false,
+        stage: "albums",
+        _compactAlbums: [],
+        _probeIds: [],
+      };
+      if (onArtistDone) onArtistDone(id, failed);
+    };
+
+    await runWithConcurrency(tasks, opts.concurrency || 6, async (task) => {
+      if (signal && signal.aborted) return;
+      if (task.kind === "batch") {
+        const params = {};
+        for (const c of task.items) {
+          const lim = Math.min(70, (parseInt(c.album_size || 0, 10) || 10) + 15);
+          params[`/api/artist/albums/${c.id}`] = JSON.stringify({ limit: lim, offset: 0 });
+        }
+        const batchJson = await ncmApiFetchJson("/api/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          data: new URLSearchParams(params).toString(),
+          timeout: 6500,
+          signal,
+        });
+        if (signal && signal.aborted) return;
+        const missingFallback = [];
+        for (const c of task.items) {
+          const key = `/api/artist/albums/${c.id}`;
+          const entry = batchJson && batchJson[key];
+          if (entry && (!entry.code || entry.code === 200) && Array.isArray(entry.hotAlbums)) {
+            finishOne(c.id, entry.hotAlbums, !!entry.more);
+          } else {
+            missingFallback.push(c);
           }
         }
-      } catch (_) {}
-    }
-
-    let items = [];
-    let total = 0;
-
-    if (page === 1) {
-      const [p1, p2] = await Promise.all([
-        fetchNcmArtistPageRaw(q, 0, 50),
-        fetchNcmArtistPageRaw(q, 50, 50),
-      ]);
-      total = Math.max(p1.total, p2.total);
-      const seen = new Set();
-      const raw = [];
-      for (const a of [...p1.arts, ...p2.arts]) {
-        const aid = String(a.id || "");
-        if (!aid || seen.has(aid)) continue;
-        seen.add(aid);
-        raw.push(a);
+        if (missingFallback.length && !(signal && signal.aborted)) {
+          await Promise.all(missingFallback.map(async (c) => {
+            const lim = Math.min(70, (parseInt(c.album_size || 0, 10) || 10) + 15);
+            const r = await ncmApiFetchJson(`/api/artist/albums/${c.id}?limit=${lim}&offset=0`, { timeout: 6000, signal });
+            if (signal && signal.aborted) return;
+            if (r && Array.isArray(r.hotAlbums)) finishOne(c.id, r.hotAlbums, !!r.more);
+            else failOne(c.id);
+          }));
+        }
+      } else if (task.kind === "single") {
+        const c = task.item;
+        const r = await ncmApiFetchJson(`/api/artist/albums/${c.id}?limit=${task.limit}&offset=0`, { timeout: 6500, signal });
+        if (signal && signal.aborted) return;
+        if (r && Array.isArray(r.hotAlbums)) finishOne(c.id, r.hotAlbums, !!r.more);
+        else failOne(c.id);
+      } else if (task.kind === "giant") {
+        const c = task.item;
+        const [headData, tailData] = await Promise.all([
+          ncmApiFetchJson(`/api/artist/albums/${c.id}?limit=${task.headLimit}&offset=0`, { timeout: 6500, signal }),
+          ncmApiFetchJson(`/api/artist/albums/${c.id}?limit=${task.tailLimit}&offset=${task.tailOffset}`, { timeout: 6500, signal }),
+        ]);
+        if (signal && signal.aborted) return;
+        if (!headData && !tailData) {
+          failOne(c.id);
+          return;
+        }
+        const seenAlb = new Set();
+        const merged = [];
+        for (const item of [...((headData && headData.hotAlbums) || []), ...((tailData && tailData.hotAlbums) || [])]) {
+          const k = String((item && item.id) || "");
+          if (!k || seenAlb.has(k)) continue;
+          seenAlb.add(k);
+          merged.push(item);
+        }
+        finishOne(c.id, merged, true);
       }
-      // Pre-sort by name similarity so all exact-name/alias matches come first for enrichment
-      const preRanked = raw
-        .map((a, idx) => ({
-          a,
-          idx,
-          sim: computeArtistNameSimilarity(q, a.name, a.alias),
-          hasAnyAlb: (parseInt(a.albumSize || 0, 10) || 0) > 0 ? 1 : 0,
-        }))
-        .sort((x, y) => (y.sim - x.sim) || (y.hasAnyAlb - x.hasAnyAlb) || (x.idx - y.idx))
-        .map((x) => x.a);
+    });
+  }
 
-      // If >pageSize artists share exact name/alias, enrich up to 30 so same-name artists rank fairly by real Album + Year
-      const exactCount = preRanked.filter((a) => computeArtistNameSimilarity(q, a.name, a.alias) >= 0.99).length;
-      const enrichCount = Math.min(30, Math.max(pageSize, exactCount));
-      items = preRanked.slice(0, enrichCount).map(toNcmCandidate);
-      total = Math.max(total, raw.length);
-    } else {
-      const offset = (page - 1) * pageSize;
-      const { arts, total: t } = await fetchNcmArtistPageRaw(q, offset, pageSize);
-      total = Math.max(t, offset + arts.length);
-      items = arts.slice(0, pageSize).map(toNcmCandidate);
+  async function ensureNcmArtistSearchCache(query, opts = {}) {
+    const q = String(query || "").trim();
+    const cacheKey = q.toLowerCase();
+    if (!q) return { rawTotal: 0, total: 0, capped: false, preRanked: [], idExactId: null };
+    if (NCM_ARTIST_SEARCH_CACHE.has(cacheKey)) {
+      return NCM_ARTIST_SEARCH_CACHE.get(cacheKey);
     }
 
-    // Enrich candidates concurrently with exact Album/EP counts, subCount-sorted representative works, and earliest years
-    await runWithConcurrency(items, 6, async (c) => {
-      const prof = await fetchNcmArtistAlbumProfile(c.id, 3);
-      applyAlbumProfileToCandidate(c, prof);
+    const signal = opts.signal;
+    const isNumeric = /^\d+$/.test(q);
+    const reqs = [
+      fetchNcmArtistPageRaw(q, 0, 100, { signal }),
+      fetchNcmArtistPageRaw(q, 100, 100, { signal }),
+    ];
+    if (isNumeric) {
+      reqs.push(ncmApiFetchJson(`/api/v1/artist/${q}`, { timeout: 5000, signal }));
+    }
+    const [p1, p2, idData] = await Promise.all(reqs);
+    if (signal && signal.aborted) return null;
+
+    const idArt = idData && idData.artist && idData.artist.id ? idData.artist : null;
+    const { list, idExactId } = mergeIdExactAndSearchResults(idArt, [...p1.arts, ...p2.arts], q, NCM_ARTIST_MAX_RESULTS);
+    const searchTotal = Math.max(p1.total, p2.total, p1.arts.length + p2.arts.length);
+    const rawTotal = Math.max(searchTotal, list.length);
+    const total = list.length;
+    const capped = rawTotal > NCM_ARTIST_MAX_RESULTS;
+    const entry = { rawTotal, total, capped, preRanked: list, idExactId };
+    setNcmSearchCache(cacheKey, entry);
+    return entry;
+  }
+
+  function computePageEnrichCount(preRanked, query, page, pageSize = NCM_ARTIST_PAGE_SIZE) {
+    const start = (page - 1) * pageSize;
+    const remaining = Math.max(0, (preRanked || []).length - start);
+    if (page !== 1) return Math.min(pageSize, remaining);
+    let enrichCount = Math.min(pageSize, remaining);
+    if (remaining > pageSize) {
+      const bItem = preRanked[pageSize - 1];
+      const bSim = bItem && bItem.is_id_exact ? 1 : computeArtistNameSimilarity(query, bItem && bItem.name, bItem && bItem.alias);
+      if (bSim >= 0.99) {
+        const cap = Math.min(26, remaining);
+        while (enrichCount < cap) {
+          const next = preRanked[enrichCount];
+          const nextSim = next && next.is_id_exact ? 1 : computeArtistNameSimilarity(query, next && next.name, next && next.alias);
+          if (nextSim < 0.99) break;
+          enrichCount++;
+        }
+      }
+    }
+    return enrichCount;
+  }
+
+  async function fetchNcmArtistsStage1(query, page = 1, pageSize = NCM_ARTIST_PAGE_SIZE, opts = {}) {
+    const q = String(query || "").trim();
+    const ps = Math.max(1, parseInt(pageSize || NCM_ARTIST_PAGE_SIZE, 10) || NCM_ARTIST_PAGE_SIZE);
+    if (!q) {
+      return {
+        items: [],
+        total: 0,
+        raw_total: 0,
+        capped: false,
+        page: 1,
+        page_size: ps,
+        total_pages: 1,
+        has_pending_albums: false,
+        pendingPromise: null,
+        windowCandidates: [],
+        elapsed_ms: 0,
+      };
+    }
+
+    const tStart = Date.now();
+    const signal = opts.signal;
+    const entry = await ensureNcmArtistSearchCache(q, { signal });
+    if (!entry || (signal && signal.aborted)) return null;
+
+    const totalPages = Math.max(1, Math.ceil(entry.total / ps));
+    const safePage = Math.max(1, Math.min(parseInt(page || 1, 10) || 1, totalPages));
+    const start = (safePage - 1) * ps;
+    const enrichCount = computePageEnrichCount(entry.preRanked, q, safePage, ps);
+    const windowCandidates = entry.preRanked.slice(start, start + enrichCount).map((x) => ({ ...x }));
+    const byId = new Map(windowCandidates.map((c) => [c.id, c]));
+
+    // Apply already-cached profiles right away
+    for (const c of windowCandidates) {
+      if (NCM_ARTIST_ALBUM_EP_CACHE.has(c.id)) {
+        applyAlbumProfileToCandidate(c, NCM_ARTIST_ALBUM_EP_CACHE.get(c.id));
+      } else if (c.album_size > 0) {
+        c.album_loading = true;
+      }
+    }
+
+    const plan = planArtistAlbumFetchBatches(windowCandidates, q, NCM_ARTIST_ALBUM_EP_CACHE);
+    const syncPreRankedOrder = () => {
+      const sortedAll = sortNcmArtistCandidates(windowCandidates, q);
+      const baseById = new Map(entry.preRanked.slice(start, start + enrichCount).map((b) => [b.id, b]));
+      const reorderedBase = sortedAll.map((s) => baseById.get(s.id) || s);
+      entry.preRanked.splice(start, enrichCount, ...reorderedBase);
+      return sortedAll;
+    };
+
+    const hasNetworkTasks = plan.tasks.length > 0;
+    const allDonePromise = executeArtistAlbumBatches(plan, {
+      concurrency: opts.concurrency || 6,
+      signal,
+      onArtistDone: (aid, prof) => {
+        const c = byId.get(aid);
+        if (c) applyAlbumProfileToCandidate(c, prof);
+        if (typeof opts.onArtistLoaded === "function") opts.onArtistLoaded(aid, prof);
+      },
+    }).then(() => {
+      if (signal && signal.aborted) return null;
+      return syncPreRankedOrder();
     });
 
-    items = sortNcmArtistCandidates(items, q).slice(0, pageSize);
+    let hasPending = false;
+    if (hasNetworkTasks) {
+      if (opts.waitAll) {
+        await allDonePromise;
+      } else {
+        const softBudget = typeof opts.softBudgetMs === "number" ? opts.softBudgetMs : NCM_ARTIST_SOFT_BUDGET_MS;
+        const remaining = Math.max(120, softBudget - (Date.now() - tStart));
+        const winner = await Promise.race([
+          allDonePromise.then(() => "done"),
+          new Promise((resolve) => setTimeout(() => resolve("timeout"), remaining)),
+        ]);
+        hasPending = winner === "timeout" && windowCandidates.some((c) => c.album_loading);
+      }
+    } else {
+      await allDonePromise;
+    }
 
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
-    return { items, total, page, page_size: pageSize, total_pages: totalPages };
+    if (signal && signal.aborted) return null;
+
+    const sortedNow = hasPending ? sortNcmArtistCandidates(windowCandidates, q) : syncPreRankedOrder();
+    const items = sortedNow.slice(0, ps);
+    return {
+      items,
+      total: entry.total,
+      raw_total: entry.rawTotal,
+      capped: entry.capped,
+      page: safePage,
+      page_size: ps,
+      total_pages: totalPages,
+      has_pending_albums: hasPending,
+      pendingPromise: hasPending ? allDonePromise : null,
+      windowCandidates,
+      elapsed_ms: Date.now() - tStart,
+    };
+  }
+
+  async function refineVisibleCandidatesSubCounts(items, opts = {}) {
+    const signal = opts.signal;
+    const onArtistRefined = typeof opts.onArtistRefined === "function" ? opts.onArtistRefined : null;
+    const workLimit = opts.workLimit || 3;
+    const list = (items || []).filter((c) => c && c.id && !c.album_loading);
+    if (!list.length || (signal && signal.aborted)) return;
+
+    // Ordered queue by display row order so top visible artists refine first (~250-400ms)
+    const pendingCounts = new Map();
+    const albumToArtists = new Map();
+    const orderedMissingAlbumIds = [];
+    const queuedAlbumSet = new Set();
+    const candById = new Map();
+
+    const finalizeArtist = (aid) => {
+      const prof = NCM_ARTIST_ALBUM_EP_CACHE.get(aid);
+      if (!prof || !prof.ok) return;
+      const upgraded = buildArtistAlbumProfileFromList(prof._compactAlbums, prof.hasMore, NCM_ALBUM_SUBCOUNT_CACHE, workLimit);
+      NCM_ARTIST_ALBUM_EP_CACHE.set(aid, upgraded);
+      const cand = candById.get(aid);
+      if (cand) applyAlbumProfileToCandidate(cand, upgraded);
+      if (onArtistRefined) onArtistRefined(aid, upgraded, cand);
+    };
+
+    for (const c of list) {
+      const prof = NCM_ARTIST_ALBUM_EP_CACHE.get(c.id);
+      if (!prof || !prof.ok || prof.stage === "full") continue;
+      const probeIds = prof._probeIds || [];
+      if (!probeIds.length) {
+        candById.set(c.id, c);
+        finalizeArtist(c.id);
+        continue;
+      }
+      const missingForArtist = probeIds.filter((id) => !NCM_ALBUM_SUBCOUNT_CACHE.has(id));
+      candById.set(c.id, c);
+      if (!missingForArtist.length) {
+        finalizeArtist(c.id);
+        continue;
+      }
+      pendingCounts.set(c.id, missingForArtist.length);
+      for (const albId of missingForArtist) {
+        if (!albumToArtists.has(albId)) albumToArtists.set(albId, []);
+        albumToArtists.get(albId).push(c.id);
+        if (!queuedAlbumSet.has(albId)) {
+          queuedAlbumSet.add(albId);
+          orderedMissingAlbumIds.push(albId);
+        }
+      }
+    }
+
+    if (!orderedMissingAlbumIds.length || (signal && signal.aborted)) return;
+
+    await runWithConcurrency(orderedMissingAlbumIds, opts.concurrency || 6, async (albId) => {
+      if (signal && signal.aborted) return;
+      let sc = 0;
+      try {
+        const dyn = await ncmApiFetchJson(`/api/album/detail/dynamic?id=${albId}`, {
+          timeout: 4000,
+          signal,
+        });
+        if (signal && signal.aborted) return;
+        sc = dyn && typeof dyn.subCount === "number" ? dyn.subCount : 0;
+      } catch (_) {
+        if (signal && signal.aborted) return;
+      }
+      NCM_ALBUM_SUBCOUNT_CACHE.set(albId, sc);
+      const waitingArtists = albumToArtists.get(albId) || [];
+      for (const aid of waitingArtists) {
+        const left = (pendingCounts.get(aid) || 1) - 1;
+        pendingCounts.set(aid, left);
+        if (left <= 0 && !(signal && signal.aborted)) {
+          finalizeArtist(aid);
+        }
+      }
+    });
+  }
+
+  async function searchNcmArtistsPaginated(query, page = 1, pageSize = NCM_ARTIST_PAGE_SIZE) {
+    const res = await fetchNcmArtistsStage1(query, page, pageSize, { waitAll: true });
+    if (!res) return { items: [], total: 0, raw_total: 0, capped: false, page: 1, page_size: pageSize, total_pages: 1 };
+    await refineVisibleCandidatesSubCounts(res.items, { concurrency: 6 });
+    return {
+      items: res.items,
+      total: res.total,
+      raw_total: res.raw_total,
+      capped: res.capped,
+      page: res.page,
+      page_size: res.page_size,
+      total_pages: res.total_pages,
+    };
   }
 
   // =========================================================================
@@ -8063,10 +8599,13 @@
 
     .artist-results { display: flex; flex-direction: column; gap: 8px; }
     .artist-result-row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border: 1px solid #e5e8f0; border-radius: 8px; }
+    .artist-result-row.is-id-exact { border-color: #86efac; background: #f0fdf4; }
     .artist-result-row img { width: 48px; height: 48px; border-radius: 6px; object-fit: cover; background: #f1f5f9; }
     .artist-result-info { flex: 1; min-width: 0; word-break: break-word; overflow-wrap: anywhere; }
-    .artist-result-name { font-weight: 700; }
+    .artist-result-name { font-weight: 700; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .artist-id-exact-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #dcfce7; color: #15803d; border: 1px solid #86efac; line-height: 1.4; }
     .artist-result-sub { font-size: 12px; color: #667085; }
+    .artist-summary-inline { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .unlinked-footer { margin-top: 12px; padding: 10px 12px; border-top: 1px solid #e5e8f0; background: #f8fafc; border-radius: 0 0 8px 8px; font-size: 13px; color: #475467; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     .unlinked-link-btn { border: none; background: transparent; color: #2563eb; font-weight: 600; cursor: pointer; text-decoration: underline; font-size: 13px; }
     .pagination-bar { margin-top: 12px; display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
@@ -8730,6 +9269,12 @@
       artistSearchPage: 1,
       artistSearchTotalPages: 1,
       artistSearchTotal: 0,
+      artistSearchToken: 0,
+      artistSearchAbort: null,
+      artistListHovered: false,
+      artistPrefetchTimer: null,
+      artistPrefetchRunning: false,
+      artistPrefetchPaused: false,
       pendingAutofillPayload: null,
       hardBlockScrollTarget: "audio",
       warnScrollTarget: "artists",
@@ -10013,6 +10558,7 @@
           state.albumArtists = (c.artists || []).map((n) => bindArtistFromCache(n));
           applyVariousArtistsState(false);
         }
+        scheduleUnlinkedArtistsPrefetch();
       } else if (field === "release_date") {
         const dr = resolveReleaseDate(c, state.candidates, state.settings.source_priority);
         $("fDate").value = dr.final_date || "";
@@ -10024,6 +10570,7 @@
         $("fType").value = normalizeNcmAlbumType(c.release_type);
       } else if (field === "tracks") {
         applyTracksFromCandidate(c);
+        scheduleUnlinkedArtistsPrefetch();
       } else if (field === "url") {
         if (c.url) {
           const existing = $("fSources").value
@@ -10200,6 +10747,7 @@
         renderPreImportBar();
         syncBestMatchBannerFromState();
       }
+      scheduleUnlinkedArtistsPrefetch();
     }
 
     // --- Step 2: Audio Folder & Tracks ---
@@ -10999,11 +11547,157 @@
       }
     }
 
-    // --- Artist Picker Modal (Match BEFORE Confirm + Full Pagination) ---
+    // --- Artist Picker Modal (Two-Stage Fast Search + ID Exact Pin + Multi-Artist Prefetch) ---
+    function abortActiveArtistSearch() {
+      state.artistSearchToken += 1;
+      if (state.artistSearchAbort) {
+        try { state.artistSearchAbort.abort(); } catch (_) {}
+        state.artistSearchAbort = null;
+      }
+    }
+
+    function closeArtistModal() {
+      abortActiveArtistSearch();
+      $("artistModal").classList.add("hidden");
+      state.artistListHovered = false;
+      state.artistPrefetchPaused = false;
+      scheduleUnlinkedArtistsPrefetch();
+    }
+
+    function collectUnlinkedArtistNamesForPrefetch(limit = 6) {
+      const names = [];
+      const seen = new Set();
+      const pushName = (a) => {
+        if (!a || (a.ncm_id && !a.unlinked)) return;
+        const n = String(a.name || "").trim();
+        if (!n || /^various\s+artists$/i.test(n)) return;
+        const k = n.toLowerCase();
+        if (seen.has(k) || NCM_ARTIST_SEARCH_CACHE.has(k)) return;
+        seen.add(k);
+        names.push(n);
+      };
+      (state.albumArtists || []).forEach(pushName);
+      for (const t of state.tracks || []) {
+        (t.artists || []).forEach(pushName);
+        if (names.length >= limit) break;
+      }
+      return names.slice(0, limit);
+    }
+
+    function scheduleUnlinkedArtistsPrefetch() {
+      if (state.artistPrefetchTimer) {
+        clearTimeout(state.artistPrefetchTimer);
+        state.artistPrefetchTimer = null;
+      }
+      state.artistPrefetchTimer = setTimeout(() => {
+        state.artistPrefetchTimer = null;
+        runUnlinkedArtistsPrefetchQueue();
+      }, 800);
+    }
+
+    async function runUnlinkedArtistsPrefetchQueue() {
+      if (state.artistPrefetchRunning || state.artistPrefetchPaused) return;
+      const modal = $("artistModal");
+      if (modal && !modal.classList.contains("hidden")) return;
+      const queue = collectUnlinkedArtistNamesForPrefetch(6);
+      if (!queue.length) return;
+      state.artistPrefetchRunning = true;
+      try {
+        for (const name of queue) {
+          if (state.artistPrefetchPaused) break;
+          if (modal && !modal.classList.contains("hidden")) break;
+          if (NCM_ARTIST_SEARCH_CACHE.has(name.toLowerCase())) continue;
+          try {
+            await fetchNcmArtistsStage1(name, 1, NCM_ARTIST_PAGE_SIZE, {
+              concurrency: 2,
+              waitAll: true,
+            });
+          } catch (_) {}
+        }
+      } finally {
+        state.artistPrefetchRunning = false;
+      }
+    }
+
+    $("ncmArtistResults").addEventListener("mouseenter", () => { state.artistListHovered = true; });
+    $("ncmArtistResults").addEventListener("mouseleave", () => { state.artistListHovered = false; });
+
+    function formatArtistCountTag(c) {
+      if (c.album_loading) return "专辑/EP: 加载中…";
+      if (c.album_ep_ok) {
+        return `专辑: ${c.album_count}${c.album_ep_more ? "+" : ""} · EP: ${c.ep_count}${c.album_ep_more ? "+" : ""}`;
+      }
+      return "专辑/EP: 获取失败";
+    }
+
+    function formatArtistWorksTag(c) {
+      if (c.album_loading) return "代表作：正在加载…";
+      return c.sample_works && c.sample_works.length ? `代表作：${c.sample_works.join(" / ")}` : "暂无作品";
+    }
+
+    function renderArtistSummary(data, lateSortCallback = null) {
+      const el = $("ncmArtistSummary");
+      const baseText = data.capped
+        ? `共匹配 ${data.raw_total} 位，已精选前 ${data.total} 位（最多 ${NCM_ARTIST_MAX_RESULTS} 位），当前第 ${data.page} / ${data.total_pages} 页（按名称相似度 → 有专辑优先 → 最早年份老优先排序）`
+        : `共找到 ${data.total} 位相关艺人，当前第 ${data.page} / ${data.total_pages} 页（按名称相似度 → 有专辑优先 → 最早年份老优先排序）`;
+      el.classList.remove("hidden");
+      if (typeof lateSortCallback === "function") {
+        el.innerHTML = `<div class="artist-summary-inline"><span>${escapeHtml(baseText)}</span><button type="button" class="btn btn-secondary btn-xs" id="btnApplyLateArtistSort">↻ 新加载完成的同名艺人排名靠前，点击重排</button></div>`;
+        const btn = $("btnApplyLateArtistSort");
+        if (btn) btn.addEventListener("click", lateSortCallback);
+      } else {
+        el.textContent = baseText;
+      }
+    }
+
+    function updateArtistRowInPlace(artistId, c) {
+      const container = $("ncmArtistResults");
+      if (!container || !c) return;
+      const aid = String(artistId || "");
+      const rows = container.querySelectorAll(".artist-result-row");
+      for (const row of rows) {
+        if (row.dataset.artistId !== aid) continue;
+        const countEl = row.querySelector("[data-role='count']");
+        if (countEl) countEl.textContent = `ID: ${c.id} · ${formatArtistCountTag(c)}`;
+        const worksEl = row.querySelector("[data-role='works']");
+        if (worksEl) worksEl.textContent = formatArtistWorksTag(c);
+        break;
+      }
+    }
+
+    function renderArtistResultList(items, q) {
+      const container = $("ncmArtistResults");
+      container.innerHTML = "";
+      (items || []).forEach((c) => {
+        const row = document.createElement("div");
+        row.className = `artist-result-row${c.is_id_exact ? " is-id-exact" : ""}`;
+        row.dataset.artistId = String(c.id || "");
+        const idExactBadge = c.is_id_exact ? `<span class="artist-id-exact-badge">ID 精准匹配</span>` : "";
+        row.innerHTML = `
+          <img src="${escapeHtml(c.avatar)}" alt="" />
+          <div class="artist-result-info">
+            <div class="artist-result-name"><span>${escapeHtml(c.name)}</span>${idExactBadge}<span data-role="count" style="font-size:12px;font-weight:400;color:#667085">ID: ${escapeHtml(c.id)} · ${escapeHtml(formatArtistCountTag(c))}</span></div>
+            <div class="artist-result-sub" data-role="works">${escapeHtml(formatArtistWorksTag(c))}</div>
+            <div class="artist-result-sub"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">打开网易云艺人主页核实 ↗</a></div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm">选择并关联</button>`;
+        row.querySelector("button").addEventListener("click", () => {
+          const binding = { name: c.name, ncm_id: c.id, ncm_name: c.name, unlinked: false };
+          commitArtistToTarget(binding);
+          state.artistCache = rememberArtistStore(c.name, c.id, c.name);
+          if (q && !/^\d+$/.test(q)) state.artistCache = rememberArtistStore(q, c.id, c.name);
+        });
+        container.appendChild(row);
+      });
+    }
+
     function openArtistPicker(target, initialQuery = "") {
+      abortActiveArtistSearch();
+      state.artistPrefetchPaused = true;
       state.artistPickerTarget = target;
       state.artistSearchPage = 1;
       state.artistSearchTotalPages = 1;
+      state.artistListHovered = false;
       const isTrack = target.type === "add-track" || target.type === "edit-track";
       $("artistModalTitle").textContent = isTrack ? "检索并添加单曲艺人（关联网易云 ID）" : "检索并添加专辑艺人（关联网易云 ID）";
       $("ncmArtistQuery").value = initialQuery || "";
@@ -11064,11 +11758,29 @@
     async function runArtistSearch(page = 1) {
       const q = $("ncmArtistQuery").value.trim();
       if (!q) return;
+      abortActiveArtistSearch();
+      const myToken = state.artistSearchToken;
+      const abortCtrl = typeof AbortController === "function" ? new AbortController() : null;
+      state.artistSearchAbort = abortCtrl;
+      state.artistPrefetchPaused = true;
+      const signal = abortCtrl ? abortCtrl.signal : undefined;
+
       $("ncmArtistResults").innerHTML = `<div class="empty-cell">检索网易云艺人中（第 ${page} 页）...</div>`;
       $("ncmArtistPagination").classList.add("hidden");
       $("ncmUnlinkedFooter").classList.add("hidden");
       try {
-        const data = await searchNcmArtistsPaginated(q, page, 20);
+        const data = await fetchNcmArtistsStage1(q, page, NCM_ARTIST_PAGE_SIZE, {
+          signal,
+          softBudgetMs: NCM_ARTIST_SOFT_BUDGET_MS,
+          onArtistLoaded: (aid, prof) => {
+            if (myToken !== state.artistSearchToken) return;
+            const tempCand = { id: aid };
+            applyAlbumProfileToCandidate(tempCand, prof);
+            updateArtistRowInPlace(aid, tempCand);
+          },
+        });
+        if (!data || myToken !== state.artistSearchToken) return;
+
         state.artistSearchPage = data.page;
         state.artistSearchTotal = data.total;
         state.artistSearchTotalPages = data.total_pages;
@@ -11078,37 +11790,56 @@
           renderUnlinkedFooter(q, false);
           return;
         }
-        $("ncmArtistSummary").textContent = `共找到 ${data.total} 位相关艺人，当前第 ${data.page} / ${data.total_pages} 页（按名称相似度 → 有专辑优先 → 最早年份老优先排序）`;
-        $("ncmArtistSummary").classList.remove("hidden");
-        $("ncmArtistResults").innerHTML = "";
-        data.items.forEach((c) => {
-          const row = document.createElement("div");
-          row.className = "artist-result-row";
-          const countTag = c.album_ep_ok
-            ? `专辑: ${c.album_count}${c.album_ep_more ? "+" : ""} · EP: ${c.ep_count}${c.album_ep_more ? "+" : ""}`
-            : "专辑/EP: 获取失败";
-          const works = c.sample_works.length ? `代表作：${c.sample_works.join(" / ")}` : "暂无作品";
-          row.innerHTML = `
-            <img src="${escapeHtml(c.avatar)}" alt="" />
-            <div class="artist-result-info">
-              <div class="artist-result-name">${escapeHtml(c.name)} <span style="font-size:12px;color:#667085">ID: ${escapeHtml(c.id)} · ${escapeHtml(countTag)}</span></div>
-              <div class="artist-result-sub">${escapeHtml(works)}</div>
-              <div class="artist-result-sub"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">打开网易云艺人主页核实 ↗</a></div>
-            </div>
-            <button type="button" class="btn btn-primary btn-sm">选择并关联</button>`;
-          row.querySelector("button").addEventListener("click", () => {
-            const binding = { name: c.name, ncm_id: c.id, ncm_name: c.name, unlinked: false };
-            commitArtistToTarget(binding);
-            state.artistCache = rememberArtistStore(c.name, c.id, c.name);
-            if (q && !/^\d+$/.test(q)) state.artistCache = rememberArtistStore(q, c.id, c.name);
-          });
-          $("ncmArtistResults").appendChild(row);
-        });
+
+        renderArtistSummary(data);
+        renderArtistResultList(data.items, q);
         renderArtistPagination();
         renderUnlinkedFooter(q, true);
         const content = $("artistModal").querySelector(".modal-content");
         if (content) content.scrollTop = 0;
+
+        // Stage 2 (Non-blocking): refine displayed rows' representative works by subCount from top to bottom
+        const runStage2Refine = (targetItems) =>
+          refineVisibleCandidatesSubCounts(targetItems, {
+            signal,
+            concurrency: 6,
+            onArtistRefined: (aid, _prof, cand) => {
+              if (myToken !== state.artistSearchToken) return;
+              updateArtistRowInPlace(aid, cand);
+            },
+          });
+
+        const stage2Promise = runStage2Refine(data.items);
+
+        // If 1-2 giant artists exceeded the 1.6s soft budget, finalize them smoothly without misclick jumps
+        if (data.pendingPromise) {
+          const prevOrderIds = data.items.map((x) => x.id).join(",");
+          data.pendingPromise.then((sortedAll) => {
+            if (!sortedAll || myToken !== state.artistSearchToken) return;
+            const finalItems = sortedAll.slice(0, NCM_ARTIST_PAGE_SIZE);
+            const nextOrderIds = finalItems.map((x) => x.id).join(",");
+            finalItems.forEach((c) => updateArtistRowInPlace(c.id, c));
+            if (nextOrderIds !== prevOrderIds) {
+              const applyLateOrder = () => {
+                if (myToken !== state.artistSearchToken) return;
+                renderArtistResultList(finalItems, q);
+                renderArtistSummary(data);
+                runStage2Refine(finalItems).catch(() => {});
+              };
+              if (!state.artistListHovered) {
+                applyLateOrder();
+              } else {
+                renderArtistSummary(data, applyLateOrder);
+              }
+            } else {
+              runStage2Refine(finalItems).catch(() => {});
+            }
+          }).catch(() => {});
+        }
+
+        stage2Promise.catch(() => {});
       } catch (e) {
+        if (myToken !== state.artistSearchToken) return;
         $("ncmArtistResults").innerHTML = `<div class="cover-warn">检索出错: ${escapeHtml(e.message)}</div>`;
         renderUnlinkedFooter(q, false);
       }
@@ -11120,7 +11851,7 @@
       const isAlbum = tgt.type === "add-album" || tgt.type === "edit-album";
       if (isAlbum && String(binding.ncm_id || "") === VA_NCM_ID) {
         $("newArtistInput").value = "";
-        $("artistModal").classList.add("hidden");
+        closeArtistModal();
         applyVariousArtistsState(true);
         return;
       }
@@ -11145,7 +11876,7 @@
         if (trk && trk.artists) trk.artists[tgt.artistIndex] = binding;
         renderTracks();
       }
-      $("artistModal").classList.add("hidden");
+      closeArtistModal();
     }
 
     // --- Step 4: Autofill Trigger & Unlinked Warning ---
@@ -12352,7 +13083,7 @@
 
     const modalIds = ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "langPickerModal", "subtitlePresetModal", "unlinkedWarnModal", "oversizedBlockModal", "noRefTracklistModal"];
     $("closeLightbox").addEventListener("click", () => $("lightboxModal").classList.add("hidden"));
-    $("closeArtistModal").addEventListener("click", () => $("artistModal").classList.add("hidden"));
+    $("closeArtistModal").addEventListener("click", closeArtistModal);
     $("closeSettingsModal").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
     $("closeTrackGenreModal").addEventListener("click", () => $("trackGenreModal").classList.add("hidden"));
     $("closeLangPickerModal").addEventListener("click", () => $("langPickerModal").classList.add("hidden"));
@@ -12363,7 +13094,10 @@
 
     modalIds.forEach((id) => {
       $(id).addEventListener("click", (e) => {
-        if (e.target === $(id)) $(id).classList.add("hidden");
+        if (e.target === $(id)) {
+          if (id === "artistModal") closeArtistModal();
+          else $(id).classList.add("hidden");
+        }
       });
     });
     const onKeyDown = (e) => {
@@ -12371,7 +13105,8 @@
         let closedModal = false;
         modalIds.forEach((id) => {
           if (!$(id).classList.contains("hidden")) {
-            $(id).classList.add("hidden");
+            if (id === "artistModal") closeArtistModal();
+            else $(id).classList.add("hidden");
             closedModal = true;
           }
         });
