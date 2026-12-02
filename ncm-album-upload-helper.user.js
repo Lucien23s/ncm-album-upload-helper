@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.31
+// @version      2.0.32
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -4676,6 +4676,48 @@
     const workLimit = opts.workLimit || 3;
     const list = (items || []).filter((c) => c && c.id && !c.album_loading);
     if (!list.length || (signal && signal.aborted)) return;
+
+    // Background exact-count backfill for visible artists sampled with hasMore (total <= 400) so "2+ · 5+" upgrades to exact "3 · 11" without delaying Stage 1
+    const backfillTargets = list.filter((c) => {
+      const prof = NCM_ARTIST_ALBUM_EP_CACHE.get(c.id);
+      return prof && prof.ok && prof.hasMore && !prof._backfilled && (parseInt(c.album_size || 0, 10) || 0) <= 400;
+    });
+    if (backfillTargets.length && !(signal && signal.aborted)) {
+      await runWithConcurrency(backfillTargets, Math.min(3, opts.concurrency || 6), async (c) => {
+        if (signal && signal.aborted) return;
+        const prof = NCM_ARTIST_ALBUM_EP_CACHE.get(c.id);
+        if (!prof || !prof.ok || !prof.hasMore || prof._backfilled) return;
+        const sz = parseInt(c.album_size || 0, 10) || 0;
+        const isGiantSampled = sz > 140;
+        const offset = isGiantSampled ? 60 : (prof._compactAlbums || []).length;
+        const lim = isGiantSampled ? Math.min(380, Math.max(120, sz - 60 + 60)) : 250;
+        const midData = await ncmApiFetchJson(`/api/artist/albums/${c.id}?limit=${lim}&offset=${offset}`, {
+          timeout: 6000,
+          signal,
+        });
+        if (signal && signal.aborted) return;
+        if (!midData || !Array.isArray(midData.hotAlbums)) {
+          prof._backfilled = true;
+          return;
+        }
+        const seenAlb = new Set();
+        const merged = [];
+        for (const x of [...(prof._compactAlbums || []), ...midData.hotAlbums]) {
+          const k = String((x && x.id) || "");
+          if (!k || seenAlb.has(k)) continue;
+          seenAlb.add(k);
+          merged.push(x);
+        }
+        const tailOffset = isGiantSampled ? Math.max(60, sz - 30) : Infinity;
+        const stillHasMore = !!midData.more && (!isGiantSampled || offset + midData.hotAlbums.length < tailOffset);
+        const rebuilt = buildArtistAlbumProfileFromList(merged, stillHasMore, null, workLimit);
+        rebuilt._backfilled = true;
+        NCM_ARTIST_ALBUM_EP_CACHE.set(c.id, rebuilt);
+        applyAlbumProfileToCandidate(c, rebuilt);
+        if (onArtistRefined) onArtistRefined(c.id, rebuilt, c);
+      });
+    }
+    if (signal && signal.aborted) return;
 
     // Ordered queue by display row order so top visible artists refine first (~250-400ms)
     const pendingCounts = new Map();
@@ -11622,6 +11664,8 @@
     $("ncmArtistResults").addEventListener("mouseenter", () => { state.artistListHovered = true; });
     $("ncmArtistResults").addEventListener("mouseleave", () => { state.artistListHovered = false; });
 
+    const ARTIST_COUNT_MORE_TIP = "该艺人总发行数较多（含大量单曲），首屏仅首尾采样以保证 2 秒内出结果；+ 表示实际数量不少于该值";
+
     function formatArtistCountTag(c) {
       if (c.album_loading) return "专辑/EP: 加载中…";
       if (c.album_ep_ok) {
@@ -11658,7 +11702,11 @@
       for (const row of rows) {
         if (row.dataset.artistId !== aid) continue;
         const countEl = row.querySelector("[data-role='count']");
-        if (countEl) countEl.textContent = `ID: ${c.id} · ${formatArtistCountTag(c)}`;
+        if (countEl) {
+          countEl.textContent = `ID: ${c.id} · ${formatArtistCountTag(c)}`;
+          if (c.album_ep_ok && c.album_ep_more) countEl.title = ARTIST_COUNT_MORE_TIP;
+          else countEl.removeAttribute("title");
+        }
         const worksEl = row.querySelector("[data-role='works']");
         if (worksEl) worksEl.textContent = formatArtistWorksTag(c);
         break;
@@ -11673,10 +11721,11 @@
         row.className = `artist-result-row${c.is_id_exact ? " is-id-exact" : ""}`;
         row.dataset.artistId = String(c.id || "");
         const idExactBadge = c.is_id_exact ? `<span class="artist-id-exact-badge">ID 精准匹配</span>` : "";
+        const countTitleAttr = c.album_ep_ok && c.album_ep_more ? ` title="${escapeHtml(ARTIST_COUNT_MORE_TIP)}"` : "";
         row.innerHTML = `
           <img src="${escapeHtml(c.avatar)}" alt="" />
           <div class="artist-result-info">
-            <div class="artist-result-name"><span>${escapeHtml(c.name)}</span>${idExactBadge}<span data-role="count" style="font-size:12px;font-weight:400;color:#667085">ID: ${escapeHtml(c.id)} · ${escapeHtml(formatArtistCountTag(c))}</span></div>
+            <div class="artist-result-name"><span>${escapeHtml(c.name)}</span>${idExactBadge}<span data-role="count"${countTitleAttr} style="font-size:12px;font-weight:400;color:#667085">ID: ${escapeHtml(c.id)} · ${escapeHtml(formatArtistCountTag(c))}</span></div>
             <div class="artist-result-sub" data-role="works">${escapeHtml(formatArtistWorksTag(c))}</div>
             <div class="artist-result-sub"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">打开网易云艺人主页核实 ↗</a></div>
           </div>
@@ -13093,11 +13142,17 @@
     $("closeNoRefTracklistModal").addEventListener("click", () => $("noRefTracklistModal").classList.add("hidden"));
 
     modalIds.forEach((id) => {
-      $(id).addEventListener("click", (e) => {
-        if (e.target === $(id)) {
+      const el = $(id);
+      let downOnBackdrop = false;
+      el.addEventListener("mousedown", (e) => {
+        downOnBackdrop = e.target === el;
+      });
+      el.addEventListener("click", (e) => {
+        if (downOnBackdrop && e.target === el) {
           if (id === "artistModal") closeArtistModal();
-          else $(id).classList.add("hidden");
+          else el.classList.add("hidden");
         }
+        downOnBackdrop = false;
       });
     });
     const onKeyDown = (e) => {
