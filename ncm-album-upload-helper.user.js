@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.37
+// @version      2.0.38
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1310,6 +1310,96 @@
     return [1, fallbackIdx];
   }
 
+  function parseDiscogsTracklist(tracklist) {
+    const tracks = [];
+    const discHeadings = {};
+    let currentDisc = 1;
+    let trkCounter = 0;
+    let hasExplicitNumericDisc = false;
+    const rawSideKeys = [];
+
+    for (const item of tracklist || []) {
+      const tt = item.type_ || "track";
+      if (tt === "heading") {
+        const hTitle = String(item.title || "").trim();
+        const md = hTitle.match(/(?:CD|Disc)\s*(\d+)/i);
+        if (md) {
+          currentDisc = parseInt(md[1], 10);
+          if (currentDisc > 1) hasExplicitNumericDisc = true;
+          trkCounter = 0;
+        }
+        if (hTitle) {
+          discHeadings[currentDisc] = discHeadings[currentDisc] ? `${discHeadings[currentDisc]} / ${hTitle}` : hTitle;
+        }
+        continue;
+      }
+      if (tt !== "track") continue;
+      trkCounter++;
+      const posStr = String(item.position || "").trim();
+      let [dNum, tNum] = parseDiscogsPos(posStr, trkCounter);
+      if (dNum > 1) hasExplicitNumericDisc = true;
+      if (dNum === 1 && currentDisc > 1) dNum = currentDisc;
+
+      // Capture vinyl/cassette letter side prefix (e.g. A1/A2/B1/B2/C1/D1 or A/B/AA)
+      const sm = posStr.match(/^([A-Z]{1,2})\s*[-.]?\s*(\d*)$/i);
+      const sidePrefix = sm && !/^cd$/i.test(sm[1]) ? sm[1].toUpperCase() : "";
+      rawSideKeys.push(sidePrefix);
+
+      const tArtists = (item.artists || [])
+        .map((a) => ({
+          name: cleanDiscogsArtist(a.name),
+          ncm_id: null,
+          ncm_name: null,
+          unlinked: true,
+          _raw_name: String(a.name || "").trim(),
+          _anv: cleanDiscogsArtist(a.anv || ""),
+          _discogs_id: a.id ? String(a.id) : null,
+        }))
+        .filter((x) => x.name);
+      tracks.push({
+        disc: dNum,
+        track_number: tNum,
+        title: String(item.title || "").trim(),
+        duration_sec: parseMinSec(item.duration),
+        artists: tArtists,
+      });
+    }
+
+    // If no explicit numeric multi-disc (CD1/Disc 2/1-1) exists, map distinct vinyl/tape letter sides (A/B/C/D)
+    // to raw discs 1..N with "Side X" headings so smart disc engine detects & clearly reports auto-merge!
+    if (!hasExplicitNumericDisc && tracks.length >= 2) {
+      const sideOrder = [];
+      const sideMap = new Map();
+      for (const sk of rawSideKeys) {
+        if (!sk) continue;
+        if (!sideMap.has(sk)) {
+          sideOrder.push(sk);
+          sideMap.set(sk, sideOrder.length);
+        }
+      }
+      if (sideOrder.length >= 2) {
+        let lastSideDisc = 1;
+        const sideCounters = {};
+        for (let i = 0; i < tracks.length; i++) {
+          const sk = rawSideKeys[i];
+          const sd = sk ? sideMap.get(sk) : lastSideDisc;
+          lastSideDisc = sd;
+          sideCounters[sd] = (sideCounters[sd] || 0) + 1;
+          tracks[i].disc = sd;
+          tracks[i].track_number = sideCounters[sd];
+        }
+        sideOrder.forEach((sk, idx) => {
+          const d = idx + 1;
+          const sideLabel = `Side ${sk}`;
+          if (!discHeadings[d]) discHeadings[d] = sideLabel;
+          else if (!discHeadings[d].toLowerCase().includes("side")) discHeadings[d] = `${sideLabel} · ${discHeadings[d]}`;
+        });
+      }
+    }
+
+    return { tracks, discHeadings };
+  }
+
   function parseDiscogsRateRemaining(headersStr) {
     const m = String(headersStr || "").match(/^x-discogs-ratelimit-remaining:\s*(\d+)/im);
     return m ? parseInt(m[1], 10) : null;
@@ -1357,47 +1447,7 @@
     const primary = images.find((im) => im.type === "primary") || images[0];
     const coverUrl = primary ? primary.uri || primary.resource_url : null;
 
-    const tracks = [];
-    const discHeadings = {};
-    let currentDisc = 1;
-    let trkCounter = 0;
-    for (const item of data.tracklist || []) {
-      const tt = item.type_ || "track";
-      if (tt === "heading") {
-        const hTitle = String(item.title || "").trim();
-        const md = hTitle.match(/(?:CD|Disc)\s*(\d+)/i);
-        if (md) {
-          currentDisc = parseInt(md[1], 10);
-          trkCounter = 0;
-        }
-        if (hTitle) {
-          discHeadings[currentDisc] = discHeadings[currentDisc] ? `${discHeadings[currentDisc]} / ${hTitle}` : hTitle;
-        }
-        continue;
-      }
-      if (tt !== "track") continue;
-      trkCounter++;
-      let [dNum, tNum] = parseDiscogsPos(item.position, trkCounter);
-      if (dNum === 1 && currentDisc > 1) dNum = currentDisc;
-      const tArtists = (item.artists || [])
-        .map((a) => ({
-          name: cleanDiscogsArtist(a.name),
-          ncm_id: null,
-          ncm_name: null,
-          unlinked: true,
-          _raw_name: String(a.name || "").trim(),
-          _anv: cleanDiscogsArtist(a.anv || ""),
-          _discogs_id: a.id ? String(a.id) : null,
-        }))
-        .filter((x) => x.name);
-      tracks.push({
-        disc: dNum,
-        track_number: tNum,
-        title: String(item.title || "").trim(),
-        duration_sec: parseMinSec(item.duration),
-        artists: tArtists,
-      });
-    }
+    const { tracks, discHeadings } = parseDiscogsTracklist(data.tracklist || []);
 
     const mediaFormats = (data.formats || [])
       .flatMap((f) => [f.name, ...(f.descriptions || []), f.qty && Number(f.qty) > 1 ? `${f.qty}x${f.name}` : ""])
@@ -6755,21 +6805,37 @@
     };
   }
 
+  function formatLabelDiscogs(rawLabel, customUpperWords = "") {
+    const s = String(rawLabel || "").trim();
+    if (!s) return "";
+    if (/^no\s+label$/i.test(s)) return "No Label";
+    return formatTrackTitle(s, "title_all", customUpperWords || "");
+  }
+
+  function formatDetectedAlbumArtistPhrase(profile) {
+    const alb = String((profile && profile.album) || "").trim();
+    const art = String((profile && profile.artist) || "").trim();
+    const parts = [];
+    if (alb) parts.push(`专辑名称为「${alb}」`);
+    if (art) parts.push(`艺人名称为「${art}」`);
+    return parts.length ? `检测到${parts.join("，")}，` : "";
+  }
+
   function isFormMatchingCandidate(formSnap, candidate, expectedDate = "") {
     if (!formSnap || !candidate) return false;
-    const norm = (s) => String(s || "").trim();
-    if (norm(formSnap.title) !== norm(candidate.title)) return false;
+    const normLow = (s) => String(s || "").trim().toLowerCase();
+    if (normLow(formSnap.title) !== normLow(candidate.title)) return false;
     if (normalizeNcmAlbumType(formSnap.type) !== normalizeNcmAlbumType(candidate.release_type)) return false;
-    const candLabel = norm(candidate.normalized_label || candidate.label);
-    if (norm(formSnap.company) !== candLabel) return false;
-    const expDate = norm(expectedDate || candidate.release_date);
-    if (expDate && norm(formSnap.date) !== expDate) return false;
+    const candLabel = normLow(candidate.normalized_label || candidate.label);
+    if (normLow(formSnap.company) !== candLabel) return false;
+    const expDate = normLow(expectedDate || candidate.release_date);
+    if (expDate && normLow(formSnap.date) !== expDate) return false;
     if (candidate.is_various_artists) {
       if (!formSnap.isVA) return false;
     } else {
       if (formSnap.isVA) return false;
-      const fa = (formSnap.artists || []).map((a) => norm(a).toLowerCase()).filter(Boolean);
-      const ca = (candidate.artists || []).map((a) => norm(a).toLowerCase()).filter(Boolean);
+      const fa = (formSnap.artists || []).map((a) => normLow(a)).filter(Boolean);
+      const ca = (candidate.artists || []).map((a) => normLow(a)).filter(Boolean);
       if (fa.length !== ca.length || fa.some((x, i) => x !== ca[i])) return false;
     }
     const cTracks = candidate.tracks || [];
@@ -6777,9 +6843,19 @@
       if (!formSnap.hasReferenceTracklist) return false;
       const fTracks = formSnap.tracks || [];
       if (fTracks.length !== cTracks.length) return false;
+      const smartEval = evaluateSmartDiscSplit(cTracks, {
+        platform: candidate.platform,
+        media_formats: candidate.media_formats,
+        disc_headings: candidate.disc_headings,
+        raw_type: candidate.raw_type,
+        edition_note: candidate.edition_note,
+      });
+      const allowAutoMergedSingleDisc = smartEval.isMultiDiscRaw && !smartEval.keepMultiDisc;
       for (let i = 0; i < cTracks.length; i++) {
-        if ((parseInt(fTracks[i].disc || 1, 10) || 1) !== (parseInt(cTracks[i].disc || 1, 10) || 1)) return false;
-        if (norm(fTracks[i].title) !== norm(cTracks[i].title)) return false;
+        const fDisc = parseInt(fTracks[i].disc || 1, 10) || 1;
+        const cDisc = parseInt(cTracks[i].disc || 1, 10) || 1;
+        if (fDisc !== cDisc && !(allowAutoMergedSingleDisc && fDisc === 1)) return false;
+        if (normLow(fTracks[i].title) !== normLow(cTracks[i].title)) return false;
       }
     }
     return true;
@@ -9119,6 +9195,9 @@
       flex-shrink: 0; padding: 6px 10px; background: #f8fafc; border-radius: 6px; font-size: 12px;
     }
     .cache-row span { min-width: 0; overflow-wrap: anywhere; }
+    .priority-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; margin-bottom: 8px; }
+    .priority-head-title { margin: 0; font-size: 13.5px; color: #334155; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .priority-head-note { font-size: 11.5px; font-weight: 400; color: #64748b; }
     .priority-list { display: flex; flex-direction: column; gap: 6px; }
     .priority-row {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -9669,7 +9748,7 @@
               <label>跨碟曲序编号方式</label>
               <select id="sTrackNumberMode">
                 <option value="per_disc">跨碟重置为 1（推荐，与网易云分碟一致）</option>
-                <option value="continuous">跨碟连续递增（如 CD2 接续 CD1 编号）</option>
+                <option value="continuous">跨碟连续递增（如 Disc 2 接续 Disc 1 编号）</option>
               </select>
             </div>
             <div class="field">
@@ -9683,9 +9762,9 @@
             </div>
           </div>
           <div class="divider"></div>
-          <div class="label-row" style="margin-bottom:8px;">
-            <h4 class="sub-title" style="margin:0;">资料源优先级与可信度排序（可拖拽调整顺序，越靠前越优先用于首版、日期补全与来源链接）</h4>
-            <button id="btnResetPriority" type="button" class="btn btn-ghost btn-xs">↺ 恢复默认</button>
+          <div class="priority-head-row">
+            <h4 class="priority-head-title">资料源优先级与可信度排序<span class="priority-head-note">（可拖拽调整顺序，越靠前越优先用于首版、日期补全与来源链接）</span></h4>
+            <button id="btnResetPriority" type="button" class="btn btn-ghost btn-xs hidden" style="flex-shrink:0;">↺ 恢复默认</button>
           </div>
           <div id="sourcePriorityList" class="priority-list"></div>
           <div class="divider"></div>
@@ -10575,13 +10654,14 @@
         const tagStr = tags.length ? ` · 识别特征：${tags.join(" / ")}` : "";
         const losslessStr = p.allLossless ? "全部无损" : p.losslessCount ? `含 ${p.losslessCount} 首无损` : "非无损";
 
+        const detectedPhrase = formatDetectedAlbumArtistPhrase(p);
         bar.classList.add("active");
         btn.textContent = "🔄 更换本地参考文件夹";
-        hint.textContent = `✅ 已载入「${fName}」：${p.trackCount} 曲（${p.discCount} 碟 · ${losslessStr}${tagStr}）— 检索时自动比对全平台与 Discogs 多版本推荐最佳匹配（步骤 ② 已同步，无需重导）`;
+        hint.textContent = `✅ 已载入文件夹「${fName}」：${detectedPhrase}曲目数量为 ${p.trackCount} 首（${p.discCount} 碟 · ${losslessStr}${tagStr}）— 检索时自动比对全平台与 Discogs 多版本推荐最佳匹配（步骤 ② 已同步，无需重导）`;
         if (clearBtn) clearBtn.classList.remove("hidden");
         if (step2Btn) step2Btn.textContent = "🔄 更换本地音频文件夹";
         if (step2Lbl) {
-          step2Lbl.textContent = `✅ 已载入「${fName}」：${state.localFiles.length} 个音频，${state.localCovers.length} 张本地/内嵌封面${
+          step2Lbl.textContent = `✅ 已载入文件夹「${fName}」：${detectedPhrase}曲目数量为 ${state.localFiles.length} 首，${state.localCovers.length} 张本地/内嵌封面${
             state.hasReferenceTracklist ? "（已自动复用步骤 ① 提前导入的音频）" : "（无参考曲目表，匹配度显示为「无法匹配」；在步骤 ① 检索后将自动匹配）"
           }`;
         }
@@ -11106,7 +11186,7 @@
         validateDateInputUI(true);
         updateDateResolutionInfo(dr);
       } else if (field === "label") {
-        $("fCompany").value = c.normalized_label || c.label || "";
+        $("fCompany").value = formatLabelDiscogs(c.normalized_label || c.label || "", state.settings.custom_uppercase_words);
       } else if (field === "release_type") {
         $("fType").value = normalizeNcmAlbumType(c.release_type);
       } else if (field === "tracks") {
@@ -11266,7 +11346,7 @@
       $("btnRestoreOrigAlbumTitle").classList.add("hidden");
       autoResize($("fTitle"));
       $("fType").value = normalizeNcmAlbumType(c.release_type);
-      $("fCompany").value = c.normalized_label || c.label || "";
+      $("fCompany").value = formatLabelDiscogs(c.normalized_label || c.label || "", state.settings.custom_uppercase_words);
       const dr = resolveReleaseDate(c, state.candidates, state.settings.source_priority);
       const finalDate = overrideDate || dr.final_date || "";
       $("fDate").value = finalDate;
@@ -11727,33 +11807,21 @@
       const box = $("discSmartBanner");
       if (!box) return;
       const info = state.discSmartInfo;
-      if (!state.hasReferenceTracklist || !info || !state.tracks.length) {
+      // Only show banner when smart disc engine auto-merged a multi-disc reference into a single disc
+      if (!state.hasReferenceTracklist || !info || !state.tracks.length || info.appliedMultiDisc || info.manualAdjusted) {
         box.classList.add("hidden");
         box.innerHTML = "";
         return;
       }
-      const curDiscCount = new Set(state.tracks.map((t) => parseInt(t.disc || 1, 10) || 1)).size;
-      let textHtml = "";
-      let btnsHtml = "";
-      if (info.manualAdjusted) {
-        textHtml = `<span>💿 已手动调整分碟（当前 ${curDiscCount} 碟；参考资料原为 ${info.rawDiscCount} 碟）</span>`;
-        btnsHtml = `<span class="disc-smart-actions"><button type="button" class="btn btn-secondary btn-xs" data-disc-act="restore">恢复原始 ${info.rawDiscCount} 碟</button><button type="button" class="btn btn-secondary btn-xs" data-disc-act="merge">合并为单碟</button></span>`;
-      } else if (info.appliedMultiDisc) {
-        textHtml = `<span>💿 智能分碟：已保留参考资料的 ${info.rawDiscCount} 碟结构（${escapeHtml(info.reason)}）</span>`;
-        btnsHtml = `<span class="disc-smart-actions"><button type="button" class="btn btn-secondary btn-xs" data-disc-act="merge">合并为单碟</button></span>`;
-      } else {
-        textHtml = `<span>💿 智能分碟：参考资料原为 ${info.rawDiscCount} 碟（${escapeHtml(info.reason)}）</span>`;
-        btnsHtml = `<span class="disc-smart-actions"><button type="button" class="btn btn-secondary btn-xs" data-disc-act="restore">恢复原始 ${info.rawDiscCount} 碟</button></span>`;
-      }
-      box.innerHTML = `${textHtml}${btnsHtml}`;
+      box.innerHTML =
+        `<span>💿 智能分碟：参考资料原为 ${info.rawDiscCount} 碟（${escapeHtml(info.reason)}）</span>` +
+        `<span class="disc-smart-actions"><button type="button" class="btn btn-secondary btn-xs" data-disc-act="restore">恢复原始 ${info.rawDiscCount} 碟</button></span>`;
       box.querySelectorAll("button[data-disc-act]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const act = btn.dataset.discAct;
-          const wantMulti = act === "restore";
-          state.tracks = applySmartDiscDecision(state.tracks, wantMulti, state.settings.track_number_mode);
+          state.tracks = applySmartDiscDecision(state.tracks, true, state.settings.track_number_mode);
           rescoreBoundTracks(state.tracks);
           state.appliedSwapRecords = [];
-          info.appliedMultiDisc = wantMulti;
+          info.appliedMultiDisc = true;
           info.manualAdjusted = false;
           markBestMatchModified();
           renderTracks();
@@ -12913,6 +12981,13 @@
       const wrap = $("sourcePriorityList");
       if (!wrap) return;
       const list = state.settingsPriorityDraft;
+      const resetBtn = $("btnResetPriority");
+      if (resetBtn) {
+        const isDefault =
+          list.length === DEFAULT_SOURCE_PRIORITY.length &&
+          list.every((p, i) => p === DEFAULT_SOURCE_PRIORITY[i]);
+        resetBtn.classList.toggle("hidden", isDefault);
+      }
       wrap.innerHTML = "";
       let dragFromIdx = -1;
       const clearDragClasses = () => {
