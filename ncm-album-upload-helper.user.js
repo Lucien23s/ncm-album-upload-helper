@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.34
+// @version      2.0.35
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -971,7 +971,7 @@
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
       const flat = desc.replace(/\s+/g, " ").trim();
-      const snippet = flat.length > 92 ? `${flat.slice(0, 92)}…` : flat;
+      const snippet = flat.length > 420 ? `${flat.slice(0, 420)}…` : flat;
       out.push({
         platform: c.platform,
         title: String(c.title || "未命名专辑").trim(),
@@ -8123,7 +8123,12 @@
     .search-field { flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 4px; }
     .search-field label { font-size: 12px; font-weight: 600; color: #344054; line-height: 1.25; }
     .search-field input { width: 100%; box-sizing: border-box; flex: none; min-width: 0; }
-    .desc-empty-hint { font-size: 12px; color: #94a3b8; font-weight: 400; }
+    .desc-empty-hint {
+      display: inline-flex; align-items: center;
+      padding: 2px 9px; border-radius: 6px;
+      background: #fff7ed; border: 1px solid #fdba74; color: #c2410c;
+      font-size: 12px; font-weight: 600; line-height: 1.4;
+    }
     .direct-url-bar { display: flex; gap: 8px; margin-top: 8px; align-items: center; flex-wrap: wrap; }
     .direct-url-bar input { flex: 1; min-width: 240px; font-size: 13px; padding: 6px 10px; }
 
@@ -8196,7 +8201,7 @@
 
     .desc-quote-menu {
       position: absolute; top: calc(100% + 4px); right: 0; left: auto; z-index: 46;
-      width: 440px; max-width: min(460px, 80vw); max-height: 300px; overflow-y: auto;
+      width: 460px; max-width: min(480px, 82vw); max-height: 390px; overflow-y: auto;
       background: #fff; border: 1px solid #e5e8f0; border-radius: 8px;
       box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16); padding: 6px;
       display: flex; flex-direction: column; gap: 4px;
@@ -8217,8 +8222,9 @@
     .desc-quote-meta { flex-shrink: 0; font-size: 11px; color: #64748b; }
     .desc-quote-sub { font-size: 11px; color: #475569; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .desc-quote-preview {
-      font-size: 11px; color: #64748b; line-height: 1.4;
-      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+      font-size: 11px; color: #64748b; line-height: 1.45;
+      display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden;
+      word-break: break-word;
     }
 
     .cand-cell { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -8481,7 +8487,7 @@
     .artist-chip.locked { background: #fef9c3; border-color: #fde047; color: #854d0e; }
     .artist-status-tag { font-size: 11px; padding: 1px 6px; border-radius: 999px; font-weight: 600; }
     .artist-chip.bound .artist-status-tag { background: #dcfce7; color: #15803d; }
-    .artist-chip.unlinked .artist-status-tag { background: #e2e8f0; color: #475569; }
+    .artist-chip.unlinked .artist-status-tag { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; }
     .chip-btn { border: none; background: transparent; cursor: pointer; padding: 0 3px; font-size: 12px; }
     .inline-add { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
     .inline-add input[type="text"] { max-width: 300px; }
@@ -8650,8 +8656,10 @@
     .mode-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
     .cover-meta-info { margin-top: 8px; font-size: 12px; color: #475467; }
 
+    .tracks-footer-actions { display: flex; align-items: center; justify-content: flex-start; gap: 8px; margin-top: 10px; }
     .progress-wrap { height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-bottom: 10px; }
     .progress-bar { height: 100%; background: linear-gradient(90deg, #e60026, #fb7185); transition: width 0.3s; }
+    .log-box-label { font-size: 12px; font-weight: 600; color: #475467; margin: 2px 0 6px; }
     .log-box { margin: 0; padding: 12px; background: #0f172a; color: #e2e8f0; border-radius: 8px; font-size: 12px; max-height: 220px; overflow-y: auto; white-space: pre-wrap; font-family: Consolas, monospace; }
 
     /* Inner Modals + Fixed Outer Close Button */
@@ -8931,8 +8939,8 @@
                       <div id="subtitlePresetWrap" class="ext-check-wrap">
                         <button id="btnSubtitlePresetMenu" type="button" class="btn btn-ghost btn-xs">✨ 一键填入指定格式 ▾</button>
                         <div id="subtitlePresetMenu" class="subtitle-preset-menu hidden">
-                          <button type="button" class="title-fmt-opt" data-preset="game">🎮 游戏原声带（游戏《XXX》原声带）</button>
-                          <button type="button" class="title-fmt-opt" data-preset="movie">🎬 影视原声带（电影《XXX》原声带）</button>
+                          <button type="button" class="title-fmt-opt" data-preset="game">🎮 游戏《XXX》原声带</button>
+                          <button type="button" class="title-fmt-opt" data-preset="movie">🎬 电影《XXX》原声带</button>
                         </div>
                       </div>
                     </div>
@@ -8943,7 +8951,7 @@
                 <div class="field" style="margin-top:10px;">
                   <div class="label-row">
                     <label>专辑介绍</label>
-                    <span id="albumDescEmptyHint" class="desc-empty-hint">未从当前获取的信息来源中检索到专辑介绍</span>
+                    <span id="albumDescEmptyHint" class="desc-empty-hint hidden">未从当前获取的信息来源中检索到专辑介绍</span>
                     <div id="albumDescWrap" class="ext-check-wrap hidden">
                       <button id="btnAlbumDescMenu" type="button" class="btn btn-ghost btn-xs">📝 引用专辑介绍 ▾</button>
                       <div id="albumDescMenu" class="desc-quote-menu hidden"></div>
@@ -8965,7 +8973,6 @@
                   <h2>② 导入本地音频文件夹 & 曲目匹配（支持分碟与单曲艺人）</h2>
                   <span id="overallMatchBadge" class="match-summary-badge hidden"></span>
                 </div>
-                <button id="btnAddTrack" type="button" class="btn btn-secondary btn-sm">+ 手动加一首</button>
               </div>
               <div class="search-bar">
                 <input id="audioFolderInput" type="file" webkitdirectory multiple class="hidden" />
@@ -8999,13 +9006,17 @@
                       <th style="min-width:140px;">曲风</th>
                       <th style="min-width:175px;">匹配的本地音频文件</th>
                       <th style="width:98px;">匹配度</th>
-                      <th style="width:42px;">删</th>
+                      <th style="width:58px;text-align:center;">操作</th>
                     </tr>
                   </thead>
                   <tbody id="tracksBody">
                     <tr><td colspan="11" class="empty-cell">请先在步骤 ① 选用版本，或点击上方「选择本地音频文件夹」</td></tr>
                   </tbody>
                 </table>
+              </div>
+
+              <div class="tracks-footer-actions">
+                <button id="btnAddTrack" type="button" class="btn btn-secondary btn-sm">+ 手动加一首</button>
               </div>
 
               <div class="title-format-bar">
@@ -9046,10 +9057,11 @@
             <!-- Step 4 -->
             <section class="card">
               <div class="card-header">
-                <h2>④ 一键填入当前上传页（停在“提交审核”前由你确认）</h2>
+                <h2>④ 一键填入当前上传页（会停在“提交审核”前由你确认）</h2>
                 <button id="btnStartAutofill" type="button" class="btn btn-success">🚀 一键填入当前页面</button>
               </div>
               <div class="progress-wrap"><div id="progressBar" class="progress-bar" style="width:0%"></div></div>
+              <div class="log-box-label">工作日志</div>
               <pre id="uploadLogs" class="log-box">就绪。点击上方按钮后将收起工作台，直接在当前日常浏览器页面完成填表与歌曲上传，并停在“提交审核”前。</pre>
             </section>
           </div>
@@ -9189,7 +9201,7 @@
         <div class="modal-content">
           <div class="modal-header"><h3 id="subtitlePresetTitle">填入作品名称</h3></div>
           <div class="field">
-            <label id="subtitlePresetLabel">请输入名称（无需手打书名号）</label>
+            <label id="subtitlePresetLabel">请输入名称</label>
             <input id="subtitlePresetInput" type="text" placeholder="例如：穿越火线" />
           </div>
           <div id="subtitlePresetPreview" class="preset-preview-box">预览：—</div>
@@ -9328,6 +9340,7 @@
       settings: loadSettings(),
       artistCache: loadArtistCache(),
       candidates: [],
+      hasSearchedMetadata: false,
       platformStatuses: [],
       lastSearchQuery: { album: "", artist: "" },
       selectedCandidateIdx: 0,
@@ -10057,7 +10070,7 @@
         wrap.classList.add("hidden");
         menu.classList.add("hidden");
         menu.innerHTML = "";
-        if (emptyHint) emptyHint.classList.remove("hidden");
+        if (emptyHint) emptyHint.classList.toggle("hidden", !state.hasSearchedMetadata);
         return;
       }
       if (emptyHint) emptyHint.classList.add("hidden");
@@ -10413,6 +10426,7 @@
       try {
         const data = await aggregateMetadata(album, artist, state.settings, localCtx);
         state.candidates = data.candidates;
+        state.hasSearchedMetadata = true;
         state.discogsProbeStats = data.discogs_probe_stats || null;
         state.expandedCandTracks.clear();
         state.platformStatuses = data.platform_statuses || [];
@@ -10475,6 +10489,7 @@
         const exIdx = state.candidates.findIndex((c) => c.url === cand.url);
         if (exIdx >= 0) state.candidates[exIdx] = cand;
         else state.candidates.push(cand);
+        state.hasSearchedMetadata = true;
         renderAlbumDescMenu();
         if (cov && !state.webCovers.some((c) => c.url === cov.url)) {
           state.webCovers.push(cov);
@@ -10997,7 +11012,7 @@
           noRefWarn.textContent = "⚠️ 当前未导入本地音频，请选择本地音频文件夹！";
           noRefWarn.classList.remove("hidden");
         } else if (!hasRef) {
-          noRefWarn.textContent = "⚠️ 当前未选用参考曲目列表，请返回上方选用资料，否则只能使用本地匹配方式！";
+          noRefWarn.textContent = "⚠️ 当前未选用参考曲目列表，请返回上方选用在线参考资料，否则只能使用本地匹配方式！";
           noRefWarn.classList.remove("hidden");
         } else {
           noRefWarn.classList.add("hidden");
@@ -11407,7 +11422,7 @@
           <td><button type="button" class="btn ${trGenreCustom ? "btn-ghost" : "btn-secondary"} btn-xs track-genre-btn" data-act="edit-tr-genre">${escapeHtml(trGenreLabel)}</button></td>
           <td>${state.localFiles.length ? `<select data-k="file_id" style="font-size:12px;padding:5px;">${fileOpts}</select>` : `<span style="font-size:12px;color:#94a3b8">未导入本地音频</span>`}</td>
           <td>${confHtml}</td>
-          <td><button type="button" class="btn btn-secondary btn-xs" data-act="del">✕</button></td>`;
+          <td style="text-align:center;"><button type="button" class="btn btn-secondary btn-xs" data-act="del" style="white-space:nowrap;">删除</button></td>`;
 
         tr.querySelectorAll("input[data-k], textarea[data-k]").forEach((inp) => {
           if (inp.tagName === "TEXTAREA") {
@@ -12590,6 +12605,7 @@
       $("extCheckWrap").classList.add("hidden");
       $("otherRefWrap").classList.add("hidden");
       state.candidates = [];
+      state.hasSearchedMetadata = false;
       renderAlbumDescMenu();
       state.platformStatuses = [];
       state.lastSearchQuery = { album: "", artist: "" };
@@ -12806,7 +12822,7 @@
       state.subtitlePresetKind = kind;
       const isGame = kind === "game";
       $("subtitlePresetTitle").textContent = isGame ? "🎮 一键填入游戏原声带" : "🎬 一键填入影视原声带";
-      $("subtitlePresetLabel").textContent = isGame ? "请输入游戏名称（无需手打书名号）" : "请输入影视/电影名称（无需手打书名号）";
+      $("subtitlePresetLabel").textContent = isGame ? "请输入游戏名称" : "请输入影视/电影名称";
       $("subtitlePresetInput").placeholder = isGame ? "例如：穿越火线" : "例如：银翼杀手";
       $("subtitlePresetInput").value = "";
       $("subtitlePresetPreview").textContent = `预览：${isGame ? "游戏《XXX》原声带" : "电影《XXX》原声带"}`;
