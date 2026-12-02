@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.33
+// @version      2.0.34
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -6244,6 +6244,24 @@
     };
   }
 
+  function formatLoadedFolderDisplayName(folderName, profile) {
+    const raw = String(folderName || "").trim();
+    const artist = String((profile && profile.artist) || "").trim();
+    const album = String((profile && profile.album) || "").trim();
+    if (!raw || raw === "已选目录") {
+      if (artist && album) return `${artist} - ${album}`;
+      return raw || "已选目录";
+    }
+    if (/[-–—]/.test(raw)) return raw;
+    if (artist && album) {
+      const escArt = artist.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const escAlb = album.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const m = raw.match(new RegExp(`^(${escArt})\\s+(${escAlb}.*)$`, "i"));
+      if (m) return `${m[1]} - ${m[2]}`;
+    }
+    return raw;
+  }
+
   const LOW_EDITION_MATCH_THRESHOLD = 75;
 
   function evaluateCandidateAgainstLocal(candidate, localFiles, trackNumberMode = "per_disc") {
@@ -8101,6 +8119,11 @@
 
     .search-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .search-bar input { flex: 1; min-width: 200px; }
+    .search-bar-labeled { align-items: flex-end; }
+    .search-field { flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 4px; }
+    .search-field label { font-size: 12px; font-weight: 600; color: #344054; line-height: 1.25; }
+    .search-field input { width: 100%; box-sizing: border-box; flex: none; min-width: 0; }
+    .desc-empty-hint { font-size: 12px; color: #94a3b8; font-weight: 400; }
     .direct-url-bar { display: flex; gap: 8px; margin-top: 8px; align-items: center; flex-wrap: wrap; }
     .direct-url-bar input { flex: 1; min-width: 240px; font-size: 13px; padding: 6px 10px; }
 
@@ -8774,13 +8797,19 @@
                 <span id="preImportHint" class="pre-import-hint">可选：提前导入后检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 无需重复导入</span>
                 <button id="btnClearPreImport" type="button" class="btn btn-ghost btn-xs hidden">✕ 清除本地参考</button>
               </div>
-              <div class="search-bar">
-                <input id="searchAlbum" type="text" placeholder="输入专辑名（必填）" />
-                <input id="searchArtist" type="text" placeholder="艺人名（可选，填了更精准）" />
+              <div class="search-bar search-bar-labeled">
+                <div class="search-field">
+                  <label for="searchAlbum">专辑名称</label>
+                  <input id="searchAlbum" type="text" placeholder="必填" />
+                </div>
+                <div class="search-field">
+                  <label for="searchArtist">艺人名称</label>
+                  <input id="searchArtist" type="text" placeholder="可选，填了更精准" />
+                </div>
                 <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
               </div>
               <div class="direct-url-bar">
-                <input id="directReleaseUrl" type="text" placeholder="（可选）直接粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz 专辑网址解析补充..." />
+                <input id="directReleaseUrl" type="text" placeholder="（可选）直接粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz 的专辑页链接进行资料补充" />
                 <button id="btnParseDirectUrl" type="button" class="btn btn-secondary btn-sm">🔗 解析专辑直链</button>
               </div>
               <div id="searchStatus" class="status-msg"></div>
@@ -8851,7 +8880,7 @@
               </div>
               <div class="form-grid-row2">
                 <div class="field">
-                  <label>* 语种（可多选；纯音乐/未知/其他仅可单选）</label>
+                  <label>* 语种（可多选，纯音乐/未知/其他三者仅可单选）</label>
                   <div id="albumLangPicker" class="lang-picker">
                     <input id="fLanguage" type="hidden" value="纯音乐" />
                     <div id="albumLangDisplay" class="lang-display" tabindex="0"></div>
@@ -8914,6 +8943,7 @@
                 <div class="field" style="margin-top:10px;">
                   <div class="label-row">
                     <label>专辑介绍</label>
+                    <span id="albumDescEmptyHint" class="desc-empty-hint">未从当前获取的信息来源中检索到专辑介绍</span>
                     <div id="albumDescWrap" class="ext-check-wrap hidden">
                       <button id="btnAlbumDescMenu" type="button" class="btn btn-ghost btn-xs">📝 引用专辑介绍 ▾</button>
                       <div id="albumDescMenu" class="desc-quote-menu hidden"></div>
@@ -8942,7 +8972,7 @@
                 <button id="btnPickFolder" type="button" class="btn btn-primary">📁 选择本地音频文件夹并智能匹配</button>
                 <span id="pickedFolderLabel" class="sub-hint" style="margin:0;">直接弹出系统资源管理器选择文件夹，自动识别分碟 / 音频属性标签 / 内嵌封面与无损校验</span>
               </div>
-              <div id="noRefSelectedWarn" class="no-ref-selected-warn">⚠️ 当前未选用参考曲目列表，请返回上方选用资料，否则只能使用本地匹配方式！</div>
+              <div id="noRefSelectedWarn" class="no-ref-selected-warn">⚠️ 当前未导入本地音频，请选择本地音频文件夹！</div>
               <div id="tracklistSourceBar" class="tracklist-source-bar">
                 <div id="tracklistModeSwitch" class="seg-switch" role="group" aria-label="切换曲目列表匹配模式">
                   <button type="button" class="seg-btn" data-tl-mode="reference">与选用的参考资料匹配</button>
@@ -9160,7 +9190,7 @@
           <div class="modal-header"><h3 id="subtitlePresetTitle">填入作品名称</h3></div>
           <div class="field">
             <label id="subtitlePresetLabel">请输入名称（无需手打书名号）</label>
-            <input id="subtitlePresetInput" type="text" placeholder="例如：黑神话：悟空" />
+            <input id="subtitlePresetInput" type="text" placeholder="例如：穿越火线" />
           </div>
           <div id="subtitlePresetPreview" class="preset-preview-box">预览：—</div>
           <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px;">
@@ -9631,7 +9661,7 @@
       } else if (activeEx) {
         ruleEl.textContent = `已选「${activeEx}」（仅可单独存在，取消后可多选其他语种）`;
       } else {
-        ruleEl.textContent = "可多选；「纯音乐/未知/其他」仅可单选";
+        ruleEl.textContent = "可多选，「纯音乐/未知/其他」三者仅可单选";
       }
       mainPane.appendChild(ruleEl);
 
@@ -9899,7 +9929,7 @@
         chip.className = `artist-chip ${isVA ? "locked" : isLinked ? "bound" : "unlinked"}`;
         const statusBadge = isLinked
           ? `<span class="artist-status-tag">已关联艺人链接 · ID: ${escapeHtml(a.ncm_id)}</span>`
-          : `<span class="artist-status-tag">未关联艺人链接</span>`;
+          : `<span class="artist-status-tag">⚠️ 未关联艺人链接</span>`;
         const displayName = a.ncm_name && a.ncm_name !== a.name ? `${a.name} → ${a.ncm_name}` : a.name;
         if (isVA) {
           chip.innerHTML = `<span><strong>${escapeHtml(displayName)}</strong></span>${statusBadge}<span>🔒</span>`;
@@ -10020,14 +10050,17 @@
       const wrap = $("albumDescWrap");
       const menu = $("albumDescMenu");
       const btn = $("btnAlbumDescMenu");
+      const emptyHint = $("albumDescEmptyHint");
       if (!wrap || !menu || !btn) return;
       const items = collectQuotableDescriptions(state.candidates);
       if (!items.length) {
         wrap.classList.add("hidden");
         menu.classList.add("hidden");
         menu.innerHTML = "";
+        if (emptyHint) emptyHint.classList.remove("hidden");
         return;
       }
+      if (emptyHint) emptyHint.classList.add("hidden");
       wrap.classList.remove("hidden");
       btn.textContent = `📝 引用专辑介绍 (${items.length}) ▾`;
       menu.innerHTML = "";
@@ -10108,7 +10141,7 @@
 
       if (state.localFiles && state.localFiles.length) {
         const p = state.localProfile || buildLocalAudioProfile(state.localFiles, state.localFolderName);
-        const fName = state.localFolderName || "已选目录";
+        const fName = formatLoadedFolderDisplayName(state.localFolderName, p);
         const tags = [];
         if (p.year) tags.push(`${p.year}年`);
         if (p.label) tags.push(p.label);
@@ -10960,7 +10993,15 @@
       const isLocalMode = !isRefMode && hasLocal;
 
       if (noRefWarn) {
-        noRefWarn.classList.toggle("hidden", hasRef);
+        if (!hasLocal) {
+          noRefWarn.textContent = "⚠️ 当前未导入本地音频，请选择本地音频文件夹！";
+          noRefWarn.classList.remove("hidden");
+        } else if (!hasRef) {
+          noRefWarn.textContent = "⚠️ 当前未选用参考曲目列表，请返回上方选用资料，否则只能使用本地匹配方式！";
+          noRefWarn.classList.remove("hidden");
+        } else {
+          noRefWarn.classList.add("hidden");
+        }
       }
 
       if (refBtn) {
@@ -12548,8 +12589,8 @@
       updateDateResolutionInfo(null);
       $("extCheckWrap").classList.add("hidden");
       $("otherRefWrap").classList.add("hidden");
-      $("albumDescWrap").classList.add("hidden");
       state.candidates = [];
+      renderAlbumDescMenu();
       state.platformStatuses = [];
       state.lastSearchQuery = { album: "", artist: "" };
       state.selectedCandidateIdx = -1;
@@ -12766,7 +12807,7 @@
       const isGame = kind === "game";
       $("subtitlePresetTitle").textContent = isGame ? "🎮 一键填入游戏原声带" : "🎬 一键填入影视原声带";
       $("subtitlePresetLabel").textContent = isGame ? "请输入游戏名称（无需手打书名号）" : "请输入影视/电影名称（无需手打书名号）";
-      $("subtitlePresetInput").placeholder = isGame ? "例如：黑神话：悟空" : "例如：银翼杀手 2049";
+      $("subtitlePresetInput").placeholder = isGame ? "例如：穿越火线" : "例如：银翼杀手";
       $("subtitlePresetInput").value = "";
       $("subtitlePresetPreview").textContent = `预览：${isGame ? "游戏《XXX》原声带" : "电影《XXX》原声带"}`;
       $("subtitlePresetModal").classList.remove("hidden");
@@ -13059,6 +13100,9 @@
     });
 
     $("btnClearFinalMeta").addEventListener("click", () => {
+      if (!confirm("确定要一键清空「最终定稿信息」中的所有已填内容吗？")) {
+        return;
+      }
       $("fTitle").value = "";
       state.origAlbumTitle = null;
       $("btnRestoreOrigAlbumTitle").classList.add("hidden");
