@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.36
+// @version      2.0.37
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -362,14 +362,29 @@
     return storeGet(STORAGE_ARTIST_CACHE_KEY, {}) || {};
   }
 
-  function rememberArtistStore(aliasName, ncmId, ncmName) {
-    const key = (aliasName || "").trim().toLowerCase();
+  function normalizeArtistCacheAlias(rawAlias, customUpperWords = "") {
+    const s = String(rawAlias || "").trim();
+    if (!s) return "";
+    return formatTrackTitle(s, "title_all", customUpperWords || "");
+  }
+
+  function rememberArtistStore(aliasName, ncmId, ncmName, customUpperWords = "") {
+    const clean = String(aliasName || "").trim();
+    const key = clean.toLowerCase();
     if (!key || !ncmId) return loadArtistCache();
     const cache = loadArtistCache();
+    let maxTs = 0;
+    for (const v of Object.values(cache)) {
+      const ts = Number((v && v.updated_at) || 0);
+      if (ts > maxTs) maxTs = ts;
+    }
+    const nextTs = Math.max(Date.now(), maxTs + 1);
+    const effectiveUpper = customUpperWords || (loadSettings().custom_uppercase_words || "");
     cache[key] = {
-      alias: aliasName.trim(),
+      alias: normalizeArtistCacheAlias(clean, effectiveUpper),
       ncm_id: String(ncmId).trim(),
-      ncm_name: (ncmName || aliasName).trim(),
+      ncm_name: String(ncmName || clean).trim(),
+      updated_at: nextTs,
     };
     storeSet(STORAGE_ARTIST_CACHE_KEY, cache);
     return cache;
@@ -382,10 +397,16 @@
     return cache;
   }
 
-  function getSortedArtistCacheEntries(cacheObj, query = "") {
-    const rawEntries = Object.entries(cacheObj || {}).filter(
-      ([key, val]) => key && val && typeof val === "object" && String(val.ncm_id || "").trim()
-    );
+  function getSortedArtistCacheEntries(cacheObj, query = "", customUpperWords = "") {
+    const rawEntries = Object.entries(cacheObj || {})
+      .filter(([key, val]) => key && val && typeof val === "object" && String(val.ncm_id || "").trim())
+      .map(([key, val]) => [
+        key,
+        {
+          ...val,
+          alias: normalizeArtistCacheAlias(val.alias || key, customUpperWords),
+        },
+      ]);
     const q = String(query || "").trim().toLowerCase();
     const filtered = q
       ? rawEntries.filter(([key, val]) => {
@@ -405,15 +426,44 @@
     return filtered;
   }
 
-  function serializeArtistCacheBackup(cacheObj) {
-    const sorted = getSortedArtistCacheEntries(cacheObj);
+  function getRecentArtistCacheEntries(cacheObj, limit = 3, customUpperWords = "") {
+    const cap = Math.max(0, parseInt(limit || 3, 10) || 3);
+    if (!cap) return [];
+    const indexed = Object.entries(cacheObj || {})
+      .filter(([key, val]) => key && val && typeof val === "object" && String(val.ncm_id || "").trim())
+      .map(([key, val], idx) => ({
+        key,
+        idx,
+        ts: Number(val.updated_at || 0) || 0,
+        val: {
+          ...val,
+          alias: normalizeArtistCacheAlias(val.alias || key, customUpperWords),
+        },
+      }));
+    indexed.sort((a, b) => (b.ts - a.ts) || (b.idx - a.idx));
+    const out = [];
+    const seenIds = new Set();
+    for (const item of indexed) {
+      const nid = String(item.val.ncm_id || "").trim();
+      if (seenIds.has(nid)) continue;
+      seenIds.add(nid);
+      out.push([item.key, item.val]);
+      if (out.length >= cap) break;
+    }
+    return out;
+  }
+
+  function serializeArtistCacheBackup(cacheObj, customUpperWords = "") {
+    const sorted = getSortedArtistCacheEntries(cacheObj, "", customUpperWords);
     const artists = {};
     for (const [key, val] of sorted) {
-      artists[key] = {
-        alias: String(val.alias || key).trim(),
+      const rec = {
+        alias: normalizeArtistCacheAlias(val.alias || key, customUpperWords),
         ncm_id: String(val.ncm_id || "").trim(),
         ncm_name: String(val.ncm_name || val.alias || key).trim(),
       };
+      if (Number(val.updated_at) > 0) rec.updated_at = Number(val.updated_at);
+      artists[key] = rec;
     }
     return JSON.stringify(
       {
@@ -428,7 +478,7 @@
     );
   }
 
-  function parseArtistCacheBackup(rawText) {
+  function parseArtistCacheBackup(rawText, customUpperWords = "") {
     let parsed;
     try {
       parsed = JSON.parse(String(rawText || ""));
@@ -452,18 +502,21 @@
         skipped += 1;
         return;
       }
-      const alias = String(item.alias || rawKey || item.ncm_name || item.name || "").trim();
+      const rawAlias = String(item.alias || rawKey || item.ncm_name || item.name || "").trim();
+      const alias = normalizeArtistCacheAlias(rawAlias, customUpperWords);
       const ncmId = String(item.ncm_id ?? item.id ?? "").trim();
       const ncmName = String(item.ncm_name || item.name || alias).trim();
       if (!alias || !/^\d+$/.test(ncmId)) {
         skipped += 1;
         return;
       }
-      entries[alias.toLowerCase()] = {
+      const rec = {
         alias,
         ncm_id: ncmId,
         ncm_name: ncmName || alias,
       };
+      if (Number(item.updated_at) > 0) rec.updated_at = Number(item.updated_at);
+      entries[rawAlias.toLowerCase()] = rec;
     };
 
     if (Array.isArray(source)) {
@@ -513,21 +566,25 @@
   }
 
   function serializeFullBackup(settingsObj, artistCacheObj) {
-    const sorted = getSortedArtistCacheEntries(artistCacheObj);
+    const normSettings = normalizeSettingsObject(settingsObj);
+    const customUpper = normSettings.custom_uppercase_words || "";
+    const sorted = getSortedArtistCacheEntries(artistCacheObj, "", customUpper);
     const artists = {};
     for (const [key, val] of sorted) {
-      artists[key] = {
-        alias: String(val.alias || key).trim(),
+      const rec = {
+        alias: normalizeArtistCacheAlias(val.alias || key, customUpper),
         ncm_id: String(val.ncm_id || "").trim(),
         ncm_name: String(val.ncm_name || val.alias || key).trim(),
       };
+      if (Number(val.updated_at) > 0) rec.updated_at = Number(val.updated_at);
+      artists[key] = rec;
     }
     return JSON.stringify(
       {
         schema: "ncm-album-helper-backup",
         version: 2,
         exported_at: new Date().toISOString(),
-        settings: normalizeSettingsObject(settingsObj),
+        settings: normSettings,
         artist_cache_count: sorted.length,
         artists,
       },
@@ -558,7 +615,8 @@
       let skipped = 0;
       if (parsed.artists && typeof parsed.artists === "object") {
         const artistRes = parseArtistCacheBackup(
-          JSON.stringify({ schema: "ncm-album-helper-artist-cache", artists: parsed.artists })
+          JSON.stringify({ schema: "ncm-album-helper-artist-cache", artists: parsed.artists }),
+          settings.custom_uppercase_words || ""
         );
         if (artistRes.ok) {
           entries = artistRes.entries;
@@ -9042,6 +9100,16 @@
       border: 1px solid #bbf7d0; background: #f0fdf4; color: #166534;
     }
     .cache-feedback.error { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+    .cache-recent-box {
+      margin-bottom: 10px; padding: 8px 10px; border-radius: 8px;
+      background: #f0f9ff; border: 1px solid #bae6fd;
+    }
+    .cache-recent-head {
+      font-size: 12px; font-weight: 700; color: #0369a1; margin-bottom: 6px;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .cache-recent-list { display: flex; flex-direction: column; gap: 5px; }
+    .cache-recent-box .cache-row { background: #fff; border: 1px solid #e0f2fe; }
     .cache-list {
       display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto;
       padding-right: 2px;
@@ -9627,8 +9695,8 @@
               <span id="customUpperWordsCount" class="cache-count-badge">0 个词</span>
             </div>
           </div>
-          <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【可选，逗号 / 空格 / 换行分隔；在 Discogs / RYM 规范化时强制保持全大写，随全量备份一同导入导出】</div>
-          <textarea id="sCustomUpperWords" rows="2" placeholder="如：UR, KMS, EPM, R&S, ACID"></textarea>
+          <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【可选，逗号 / 空格 / 换行分隔，作用是在使用 Discogs / RYM 规范化时强制保持全大写，可随全量备份一同导入导出】</div>
+          <textarea id="sCustomUpperWords" rows="2" placeholder="例如：UR KMS EPM R&S"></textarea>
           <div class="divider"></div>
           <div class="label-row" style="margin-bottom:4px;flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -9636,7 +9704,8 @@
               <span id="artistCacheCount" class="cache-count-badge">0 条</span>
             </div>
           </div>
-          <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【按艺人名字典序排列，映射方式：搜索关键词 → 网易云数据库中艺人名 (ID: XXX)】</div>
+          <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【按艺人名字典序排列，搜索关键词一律按 Discogs 规则化，映射方式：搜索关键词 → 网易云数据库中艺人名 (ID: XXX)】</div>
+          <div id="artistCacheRecentBox" class="cache-recent-box hidden"></div>
           <div class="cache-toolbar">
             <input id="artistCacheSearch" type="search" placeholder="🔍 搜索已记忆的艺人别名、网易云艺人名或 ID" />
           </div>
@@ -12315,8 +12384,11 @@
         row.querySelector("button").addEventListener("click", () => {
           const binding = { name: c.name, ncm_id: c.id, ncm_name: c.name, unlinked: false };
           commitArtistToTarget(binding);
-          state.artistCache = rememberArtistStore(c.name, c.id, c.name);
-          if (q && !/^\d+$/.test(q)) state.artistCache = rememberArtistStore(q, c.id, c.name);
+          const upperWords = state.settings.custom_uppercase_words || "";
+          state.artistCache = rememberArtistStore(c.name, c.id, c.name, upperWords);
+          if (q && !/^\d+$/.test(q) && q.toLowerCase() !== String(c.name || "").trim().toLowerCase()) {
+            state.artistCache = rememberArtistStore(q, c.id, c.name, upperWords);
+          }
         });
         container.appendChild(row);
       });
@@ -12763,17 +12835,42 @@
 
     function renderArtistCacheList() {
       const wrap = $("artistCacheList");
+      const recentBox = $("artistCacheRecentBox");
       const countEl = $("artistCacheCount");
       const searchEl = $("artistCacheSearch");
       const query = searchEl ? searchEl.value.trim() : "";
-      const allEntries = getSortedArtistCacheEntries(state.artistCache, "");
-      const entries = query ? getSortedArtistCacheEntries(state.artistCache, query) : allEntries;
+      const upperWords = ($("sCustomUpperWords") && $("sCustomUpperWords").value) || state.settings.custom_uppercase_words || "";
+      const allEntries = getSortedArtistCacheEntries(state.artistCache, "", upperWords);
+      const entries = query ? getSortedArtistCacheEntries(state.artistCache, query, upperWords) : allEntries;
 
       if (countEl) {
         countEl.textContent = query
           ? `显示 ${entries.length} / 共 ${allEntries.length} 条`
           : `共 ${allEntries.length} 条`;
       }
+
+      if (recentBox) {
+        const recentEntries = getRecentArtistCacheEntries(state.artistCache, 3, upperWords);
+        if (!recentEntries.length) {
+          recentBox.classList.add("hidden");
+          recentBox.innerHTML = "";
+        } else {
+          recentBox.classList.remove("hidden");
+          recentBox.innerHTML = `<div class="cache-recent-head"><span>🕒 最近记忆（最新 ${recentEntries.length} 条）</span></div><div class="cache-recent-list"></div>`;
+          const rList = recentBox.querySelector(".cache-recent-list");
+          recentEntries.forEach(([key, val]) => {
+            const row = document.createElement("div");
+            row.className = "cache-row";
+            row.innerHTML = `<span><strong>${escapeHtml(val.alias)}</strong> → ${escapeHtml(val.ncm_name)} (ID: ${escapeHtml(val.ncm_id)})</span><button type="button" class="btn btn-secondary btn-xs">删除</button>`;
+            row.querySelector("button").addEventListener("click", () => {
+              state.artistCache = deleteArtistStore(key);
+              renderArtistCacheList();
+            });
+            rList.appendChild(row);
+          });
+        }
+      }
+
       if (!allEntries.length) {
         wrap.innerHTML = `<div class="empty-cell">尚无记忆记录，绑定艺人 ID 后会自动记住</div>`;
         return;
@@ -13665,7 +13762,10 @@
       alert("设置已保存！");
     });
 
-    $("sCustomUpperWords").addEventListener("input", updateCustomUpperWordsCount);
+    $("sCustomUpperWords").addEventListener("input", () => {
+      updateCustomUpperWordsCount();
+      renderArtistCacheList();
+    });
     $("artistCacheSearch").addEventListener("input", renderArtistCacheList);
 
     $("btnExportBackup").addEventListener("click", () => {
