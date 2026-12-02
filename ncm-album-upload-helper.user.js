@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.35
+// @version      2.0.36
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1300,15 +1300,20 @@
     const coverUrl = primary ? primary.uri || primary.resource_url : null;
 
     const tracks = [];
+    const discHeadings = {};
     let currentDisc = 1;
     let trkCounter = 0;
     for (const item of data.tracklist || []) {
       const tt = item.type_ || "track";
       if (tt === "heading") {
-        const md = String(item.title || "").match(/(?:CD|Disc)\s*(\d+)/i);
+        const hTitle = String(item.title || "").trim();
+        const md = hTitle.match(/(?:CD|Disc)\s*(\d+)/i);
         if (md) {
           currentDisc = parseInt(md[1], 10);
           trkCounter = 0;
+        }
+        if (hTitle) {
+          discHeadings[currentDisc] = discHeadings[currentDisc] ? `${discHeadings[currentDisc]} / ${hTitle}` : hTitle;
         }
         continue;
       }
@@ -1336,6 +1341,10 @@
       });
     }
 
+    const mediaFormats = (data.formats || [])
+      .flatMap((f) => [f.name, ...(f.descriptions || []), f.qty && Number(f.qty) > 1 ? `${f.qty}x${f.name}` : ""])
+      .map((s) => String(s || "").trim())
+      .filter(Boolean);
     const fmts = (data.formats || []).map((f) => f.name).filter(Boolean).join("/");
     const note = [editionNote, data.country || "", fmts, relDate].filter(Boolean).join(" · ");
 
@@ -1351,6 +1360,8 @@
       normalized_label: normalizeLabel(label),
       release_type: relType,
       raw_type: rawType,
+      media_formats: mediaFormats,
+      disc_headings: discHeadings,
       is_various_artists: isVA,
       is_first_release: !!isFirst,
       edition_note: note,
@@ -2535,6 +2546,8 @@
       normalized_label: normalizeLabel(label),
       release_type: relType,
       raw_type: rawType,
+      media_formats: ["Digital"],
+      disc_headings: {},
       is_various_artists: isVA,
       is_first_release: false,
       edition_note: `Apple Music (${cc})${relDate ? ` · ${relDate}` : ""}`,
@@ -2753,7 +2766,11 @@
 
     const normAlbArt = normSearchText(artists.join(" "));
     const tracks = [];
+    const mediaFormats = [];
+    const discHeadings = {};
     (detail.media || []).forEach((medium, dIdx) => {
+      if (medium && medium.format) mediaFormats.push(String(medium.format).trim());
+      if (medium && medium.title) discHeadings[dIdx + 1] = String(medium.title).trim();
       (medium.tracks || []).forEach((trk, tIdx) => {
         const rec = trk.recording || {};
         const durMs = trk.length || rec.length;
@@ -2804,6 +2821,8 @@
       normalized_label: normalizeLabel(label),
       release_type: relType,
       raw_type: rawType,
+      media_formats: mediaFormats,
+      disc_headings: discHeadings,
       is_various_artists: isVA,
       is_first_release: false,
       edition_note: note,
@@ -2953,6 +2972,8 @@
       normalized_label: normalizeLabel(label),
       release_type: relType,
       raw_type: rawType,
+      media_formats: ["Digital"],
+      disc_headings: {},
       is_various_artists: isVA,
       is_first_release: false,
       edition_note: `Spotify · ${data.release_date || ""}`,
@@ -3505,6 +3526,8 @@
       normalized_label: normLabel,
       release_type: relType,
       raw_type: rawType,
+      media_formats: ["Digital"],
+      disc_headings: {},
       is_various_artists: isVA,
       is_first_release: false,
       edition_note: `${notePrefix ? `${notePrefix} · ` : ""}Deezer${relDate ? ` · ${relDate}` : ""}`,
@@ -4904,6 +4927,231 @@
     });
   }
 
+  function normalizeContiguousDiscs(tracks, mode = "per_disc") {
+    const list = tracks || [];
+    if (!list.length) return [];
+    let mappedDisc = 1;
+    let prevRaw = Math.max(1, parseInt(list[0].disc || 1, 10) || 1);
+    const normalized = list.map((t, idx) => {
+      const curRaw = Math.max(1, parseInt(t.disc || 1, 10) || 1);
+      if (idx > 0 && curRaw > prevRaw) {
+        mappedDisc += 1;
+      }
+      prevRaw = curRaw;
+      return {
+        ...t,
+        disc: mappedDisc,
+        _disc_track_number: null,
+        _global_track_number: null,
+      };
+    });
+    return renumberTracks(normalized, mode);
+  }
+
+  function toggleDiscSplitAt(tracks, splitIdx, mode = "per_disc") {
+    const base = normalizeContiguousDiscs(tracks, mode);
+    const idx = parseInt(splitIdx, 10);
+    if (!base.length || !Number.isInteger(idx) || idx < 1 || idx >= base.length) return base;
+    const isAlreadySplit = base[idx].disc > base[idx - 1].disc;
+    const delta = isAlreadySplit ? -1 : 1;
+    const updated = base.map((t, i) => ({
+      ...t,
+      disc: i >= idx ? Math.max(1, t.disc + delta) : t.disc,
+      _disc_track_number: null,
+      _global_track_number: null,
+    }));
+    return renumberTracks(updated, mode);
+  }
+
+  function evaluateSmartDiscSplit(tracks, ctx = {}) {
+    const list = normalizeContiguousDiscs(tracks || [], "per_disc");
+    if (!list.length) {
+      return { isMultiDiscRaw: false, rawDiscCount: 0, keepMultiDisc: false, rule: "empty", reason: "" };
+    }
+    const groupMap = new Map();
+    const rawHeadings = (ctx && ctx.disc_headings) || {};
+    for (const t of list) {
+      const d = t.disc || 1;
+      if (!groupMap.has(d)) {
+        groupMap.set(d, {
+          disc: d,
+          tracks: [],
+          count: 0,
+          totalDur: 0,
+          maxTrackDur: 0,
+          heading: String(rawHeadings[d] || rawHeadings[String(d)] || "").trim(),
+        });
+      }
+      const g = groupMap.get(d);
+      g.tracks.push(t);
+      g.count += 1;
+      const dur = Number(t.duration_sec) || 0;
+      if (dur > 0) {
+        g.totalDur += dur;
+        if (dur > g.maxTrackDur) g.maxTrackDur = dur;
+      }
+    }
+    const discGroups = Array.from(groupMap.values()).sort((a, b) => a.disc - b.disc);
+    const rawDiscCount = discGroups.length;
+    // Strict invariant: NEVER auto-split if original reference source has only 1 disc
+    if (rawDiscCount <= 1) {
+      return { isMultiDiscRaw: false, rawDiscCount: 1, keepMultiDisc: false, rule: "single_raw", reason: "" };
+    }
+
+    const SIDE_HEADING_RE = /\b(?:this\s+side|that\s+side|logo\s+side|info\s+side|other\s+side|side\s+[a-z0-9]+|[ab]\s*side)\b/i;
+    const VINYL_TAPE_RE = /\b(?:vinyl|lp|12"|10"|7"|12\s*inch|10\s*inch|7\s*inch|cassette|shellac|flexi|lathe|acetate|8-track)\b/i;
+    const DIGITAL_CD_RE = /\b(?:cd|cdr|cd-r|sacd|dvd|blu-ray|file|digital|flac|wav|mp3|alac|aiff|web)\b/i;
+    const DJ_MIX_RE = /\b(?:continuous\s*(?:dj\s*)?mix|dj\s*mix|megamix|full\s*mix|non[\s-]*stop(?:\s*mix)?|album\s*mix|live\s*mix|live\s*set|mixed\s+by|dj\s+set|continuous\s+play)\b/i;
+    const DJ_MIX_STRICT_RE = /\b(?:continuous\s*(?:dj\s*)?mix|dj\s*mix|megamix|non[\s-]*stop(?:\s*mix)?)\b/i;
+    const BONUS_DISC_RE = /\b(?:bonus|remix(?:es|ed)?|instrumental(?:s)?|acapella(?:s)?|a\s*cappella|acoustic|live|demo(?:s)?|b[\s-]*side(?:s)?|outtake(?:s)?|dub(?:s|plate)?|unmixed|mixed|radio\s*edit(?:s)?|rarities|extras?)\b/i;
+
+    const allHeadings = Object.values(rawHeadings).map((x) => String(x || "").trim()).filter(Boolean);
+    const hasSideHeading = allHeadings.some((h) => SIDE_HEADING_RE.test(h));
+    const fmtText = [
+      ...(Array.isArray(ctx.media_formats) ? ctx.media_formats : []),
+      ctx.raw_type || "",
+      ctx.edition_note || "",
+    ].join(" ");
+    const isVinylOrTapeOnly = VINYL_TAPE_RE.test(fmtText) && !DIGITAL_CD_RE.test(fmtText);
+    const isPhysicalSideNoise = hasSideHeading || isVinylOrTapeOnly;
+
+    const totalTracks = list.length;
+    const totalDuration = discGroups.reduce((s, g) => s + g.totalDur, 0);
+    const nonTrivialDiscs = discGroups.filter((g) => g.totalDur >= 300 || g.count >= 2).length;
+
+    // Layer 1: Respect local folder's matching multi-disc structure
+    const localDiscCount = parseInt(ctx.localDiscCount || 0, 10) || 0;
+    if (localDiscCount >= 2 && localDiscCount === rawDiscCount) {
+      return {
+        isMultiDiscRaw: true,
+        rawDiscCount,
+        keepMultiDisc: true,
+        rule: "local_match",
+        reason: `与本地音频文件夹的 ${localDiscCount} 碟结构一致`,
+      };
+    }
+
+    // Layer 2 Condition A: Explicit DJ Mix / Continuous Mix disc with >= 30 min (1800s); regular long singles NEVER trigger!
+    const djMixDisc = discGroups.find((g) => {
+      const text = `${g.heading} ${g.tracks.map((t) => t.title || "").join(" ")}`;
+      if (g.totalDur >= 1800 && DJ_MIX_RE.test(text)) return true;
+      if (g.totalDur === 0 && g.count <= 2 && DJ_MIX_STRICT_RE.test(text)) return true;
+      return false;
+    });
+
+    // Layer 2 Condition B: Total duration exceeds standard CD capacity (>= 78 min = 4680s)
+    const exceedsCdCapacity = totalDuration >= 4680 && nonTrivialDiscs >= 2;
+
+    // Layer 2 Condition C (user-specified): Non-vinyl/tape with totalTracks >= 12 AND every disc >= 4 tracks
+    const balancedMultiDisc = !isPhysicalSideNoise && totalTracks >= 12 && discGroups.every((g) => g.count >= 4);
+
+    // Layer 2 Condition D: Main album Disc 1 + distinct Bonus/Remix/Instrumental/Live/Demo secondary disc
+    const disc1 = discGroups[0];
+    const disc1Substantial = disc1 && (disc1.count >= 5 || disc1.totalDur >= 1500);
+    const disc1BonusRatio = disc1 && disc1.count ? disc1.tracks.filter((t) => BONUS_DISC_RE.test(t.title || "")).length / disc1.count : 0;
+    const bonusDisc = disc1Substantial
+      ? discGroups.slice(1).find((g) => {
+          if (g.heading && BONUS_DISC_RE.test(g.heading)) return true;
+          const bCount = g.tracks.filter((t) => BONUS_DISC_RE.test(t.title || "")).length;
+          return g.count > 0 && bCount > g.count / 2 && disc1BonusRatio < 0.5;
+        })
+      : null;
+
+    // Layer 0: Vinyl/Tape physical side split defaults to merging unless substantive exception applies
+    if (isPhysicalSideNoise) {
+      if (djMixDisc) {
+        return {
+          isMultiDiscRaw: true,
+          rawDiscCount,
+          keepMultiDisc: true,
+          rule: "dj_mix",
+          reason: `Disc ${djMixDisc.disc} 含 ≥30 分钟 DJ Mix 独立碟`,
+        };
+      }
+      if (bonusDisc) {
+        return {
+          isMultiDiscRaw: true,
+          rawDiscCount,
+          keepMultiDisc: true,
+          rule: "bonus_disc",
+          reason: `Disc ${bonusDisc.disc} 为独立 Bonus / Remix / 附加版本副碟`,
+        };
+      }
+      if (totalDuration >= 4800 && discGroups.every((g) => g.count >= 4)) {
+        return {
+          isMultiDiscRaw: true,
+          rawDiscCount,
+          keepMultiDisc: true,
+          rule: "long_vinyl_set",
+          reason: `大型多片套装（总时长 ${Math.round(totalDuration / 60)} 分钟且各碟均 ≥4 首）`,
+        };
+      }
+      return {
+        isMultiDiscRaw: true,
+        rawDiscCount,
+        keepMultiDisc: false,
+        rule: "vinyl_merge",
+        reason: hasSideHeading ? "黑胶/磁带物理翻面分碟，已自动合并为单碟" : "黑胶/磁带物理分片，已自动合并为单碟",
+      };
+    }
+
+    if (djMixDisc) {
+      return {
+        isMultiDiscRaw: true,
+        rawDiscCount,
+        keepMultiDisc: true,
+        rule: "dj_mix",
+        reason: `Disc ${djMixDisc.disc} 含 ≥30 分钟 DJ Mix 独立碟`,
+      };
+    }
+    if (exceedsCdCapacity) {
+      return {
+        isMultiDiscRaw: true,
+        rawDiscCount,
+        keepMultiDisc: true,
+        rule: "cd_capacity",
+        reason: `总时长 ${Math.round(totalDuration / 60)} 分钟（超过单张 CD 78 分钟容量）`,
+      };
+    }
+    if (balancedMultiDisc) {
+      return {
+        isMultiDiscRaw: true,
+        rawDiscCount,
+        keepMultiDisc: true,
+        rule: "balanced_multi",
+        reason: `共 ${totalTracks} 首且各碟均 ≥4 首，符合完整多碟结构`,
+      };
+    }
+    if (bonusDisc) {
+      return {
+        isMultiDiscRaw: true,
+        rawDiscCount,
+        keepMultiDisc: true,
+        rule: "bonus_disc",
+        reason: `Disc ${bonusDisc.disc} 为独立 Bonus / Remix / 附加版本副碟`,
+      };
+    }
+
+    // Layer 3: Default merge for redundant short/sparse multi-disc splits
+    return {
+      isMultiDiscRaw: true,
+      rawDiscCount,
+      keepMultiDisc: false,
+      rule: "short_merge",
+      reason: `曲目较少或短碟拆分（共 ${totalTracks} 首${totalDuration ? ` / ${Math.round(totalDuration / 60)} 分钟` : ""}），已自动合并为单碟`,
+    };
+  }
+
+  function applySmartDiscDecision(tracks, keepMultiDisc, mode = "per_disc") {
+    const list = (tracks || []).map((t) => ({
+      ...t,
+      disc: keepMultiDisc ? Math.max(1, parseInt(t._raw_disc || t.disc || 1, 10) || 1) : 1,
+      _disc_track_number: null,
+      _global_track_number: null,
+    }));
+    return keepMultiDisc ? normalizeContiguousDiscs(list, mode) : renumberTracks(list, mode);
+  }
+
   function collectDuplicateAudioBindings(tracks) {
     const byFile = new Map();
     (tracks || []).forEach((t, idx) => {
@@ -6300,8 +6548,17 @@
 
     const candDiscs = new Set(matchedTracks.map((t) => parseInt(t.disc || 1, 10) || 1)).size;
     const localDiscs = new Set(pool.map((f) => parseInt(f.disc || 1, 10) || 1)).size;
+    const smartDiscEval = evaluateSmartDiscSplit(numbered, {
+      platform: candidate.platform,
+      media_formats: candidate.media_formats,
+      disc_headings: candidate.disc_headings,
+      raw_type: candidate.raw_type,
+      edition_note: candidate.edition_note,
+      localDiscCount: localDiscs,
+    });
+    const smartCandDiscs = smartDiscEval.isMultiDiscRaw && !smartDiscEval.keepMultiDisc ? 1 : candDiscs;
     const exactTrackCount = trackCount === localCount;
-    const discCountMatch = candDiscs === localDiscs;
+    const discCountMatch = candDiscs === localDiscs || smartCandDiscs === localDiscs;
 
     const confSum = matchedTracks.reduce((acc, t) => acc + (t._file ? Number(t.match_confidence) || 0 : 0), 0);
     const avgTrackConf = confSum / Math.max(1, trackCount);
@@ -8106,6 +8363,10 @@
     .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .brand .dot { width: 11px; height: 11px; border-radius: 50%; background: #e60026; }
     .brand h1 { margin: 0; font-size: 16px; font-weight: 700; }
+    .author-contact {
+      font-size: 12px; color: #64748b; font-weight: 500;
+      padding: 2px 8px; border-radius: 999px; background: #f8fafc; border: 1px solid #e2e8f0;
+    }
     .badge { background: #fef2f2; color: #e60026; border: 1px solid #fecaca; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
     .topbar-actions { display: flex; gap: 8px; align-items: center; }
 
@@ -8326,7 +8587,67 @@
     }
     .data-table th { background: #f8fafc; color: #475467; font-weight: 600; white-space: nowrap; }
     .data-table tr.selected-row { background: #fff5f5; }
-    #tracksBody td { padding: 10px 8px; }
+    #tracksBody td { padding: 8px 5px; }
+    .tracks-table-wrap { position: relative; overflow-x: auto; }
+    .tracks-table { table-layout: fixed; width: 100%; }
+    .tracks-table th { padding: 8px 5px; font-size: 12px; }
+    .tracks-table td { padding: 8px 5px; font-size: 12px; }
+    .tracks-table select[data-k="file_id"] { width: 100%; max-width: 100%; min-width: 0; font-size: 11.5px; padding: 4px 5px; }
+    .tracks-table textarea[data-k="title"] { font-size: 12.5px; padding: 5px 7px; }
+    .tracks-table .track-artist-controls { gap: 4px; }
+    .tracks-table .track-inherit-toggle { font-size: 11px; gap: 3px; }
+    .tracks-table .track-genre-btn { font-size: 11px; padding: 4px 6px !important; min-height: 27px; }
+    .tracks-table tr.disc-boundary-row td { border-top: 2.5px solid #6366f1 !important; }
+    .disc-num-cell { text-align: center; }
+    .disc-num-badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 28px; height: 26px; padding: 0 5px; border-radius: 6px;
+      font-size: 12px; font-weight: 700; user-select: none; cursor: default;
+      border: 1px solid #bfdbfe; background: #eff6ff; color: #1d4ed8;
+    }
+    .disc-num-badge.disc-c-1 { border-color: #c4b5fd; background: #f5f3ff; color: #6d28d9; }
+    .disc-num-badge.disc-c-2 { border-color: #a7f3d0; background: #ecfdf5; color: #047857; }
+    .disc-num-badge.disc-c-3 { border-color: #fcd34d; background: #fffbeb; color: #b45309; }
+    .tracks-table .track-num-badge { min-width: 28px; height: 26px; font-size: 12px; }
+    .track-split-overlay {
+      position: absolute; left: 0; right: 0; height: 0; z-index: 22;
+      pointer-events: none;
+    }
+    .track-split-line {
+      position: absolute; left: 0; right: 0; top: -4px; height: 8px;
+      pointer-events: auto; cursor: pointer;
+    }
+    .track-split-line::after {
+      content: ""; position: absolute; left: 0; right: 0; top: 3px; height: 2px;
+      background: #3b82f6; box-shadow: 0 0 6px rgba(59, 130, 246, 0.45);
+    }
+    .track-split-pill {
+      position: absolute; left: 36px; top: -11px; z-index: 2;
+      display: inline-flex; align-items: center; gap: 3px;
+      padding: 2px 9px; border-radius: 999px; border: 1px solid #2563eb;
+      background: #2563eb; color: #fff; font-family: inherit;
+      font-size: 11px; font-weight: 700; line-height: 1.4;
+      cursor: pointer; pointer-events: auto; white-space: nowrap;
+      box-shadow: 0 3px 10px rgba(37, 99, 235, 0.35);
+      transition: transform 0.1s, background 0.12s;
+    }
+    .track-split-pill:hover { background: #1d4ed8; transform: scale(1.03); }
+    .track-split-overlay.is-unsplit .track-split-line::after {
+      background: #ea580c; box-shadow: 0 0 6px rgba(234, 88, 12, 0.45);
+    }
+    .track-split-overlay.is-unsplit .track-split-pill {
+      background: #ea580c; border-color: #c2410c;
+      box-shadow: 0 3px 10px rgba(234, 88, 12, 0.35);
+    }
+    .track-split-overlay.is-unsplit .track-split-pill:hover { background: #c2410c; }
+    .disc-smart-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      margin-top: 8px; padding: 7px 11px; border-radius: 8px;
+      background: #f0f9ff; border: 1px solid #bae6fd; color: #0369a1;
+      font-size: 12px; line-height: 1.45;
+    }
+    .disc-smart-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .tracks-split-tip { font-size: 12px; color: #64748b; }
     .empty-cell { text-align: center; color: #667085; padding: 18px !important; }
 
     .genre-picker { position: relative; }
@@ -8777,6 +9098,7 @@
             <div class="brand">
               <span class="dot"></span>
               <h1>网易云音乐专辑上传助手</h1>
+              <span class="author-contact">作者联系方式（B站/小红书/网易云）：我有麒麟腿</span>
             </div>
             <div class="topbar-actions">
               <button id="btnOpenSettings" type="button" class="btn btn-secondary btn-sm">⚙️ 设置与记忆库</button>
@@ -8987,36 +9309,55 @@
                 </div>
                 <span id="tracklistSourceText">📋 当前选用的在线参考曲目列表：尚未选用</span>
               </div>
+              <div id="discSmartBanner" class="disc-smart-banner hidden"></div>
               <div id="audioWarnings" class="warn-box hidden"></div>
               <div id="oversizedAudioBanner" class="danger-box hidden"></div>
               <div id="swapSuggestBanner" class="swap-suggest-banner hidden"></div>
               <div id="titleDiffSuggestBanner" class="title-diff-banner hidden"></div>
 
-              <div class="table-wrap" style="margin-top:12px;">
-                <table class="data-table">
+              <div id="tracksTableWrap" class="table-wrap tracks-table-wrap" style="margin-top:12px;">
+                <table class="data-table tracks-table">
+                  <colgroup>
+                    <col style="width:32px;" />
+                    <col style="width:40px;" />
+                    <col style="width:40px;" />
+                    <col style="width:24%;" />
+                    <col style="width:62px;" />
+                    <col style="width:152px;" />
+                    <col style="width:92px;" />
+                    <col style="width:92px;" />
+                    <col style="width:19%;" />
+                    <col style="width:68px;" />
+                    <col style="width:50px;" />
+                  </colgroup>
                   <thead>
                     <tr>
-                      <th style="width:28px;text-align:center;" title="按住左侧手柄拖动调整曲目顺序">排序</th>
-                      <th style="width:52px;">碟号</th>
-                      <th style="width:52px;text-align:center;" title="曲序已锁定自动计算，请拖动左侧 ⋮⋮ 调整顺序或修改碟号">曲序</th>
-                      <th style="min-width:170px;">标准歌曲名（将填入网易云）</th>
-                      <th id="tracksDurationHeader" style="width:68px;white-space:nowrap;">官方时长</th>
-                      <th style="min-width:215px;">单曲艺人（VA / 合作曲可精准绑定）</th>
-                      <th style="min-width:124px;">语种</th>
-                      <th style="min-width:140px;">曲风</th>
-                      <th style="min-width:175px;">匹配的本地音频文件</th>
-                      <th style="width:98px;">匹配度</th>
-                      <th style="width:58px;text-align:center;">操作</th>
+                      <th style="text-align:center;" title="按住左侧手柄拖动调整曲目顺序">排序</th>
+                      <th style="text-align:center;" title="碟号已锁定：将鼠标移至两首曲目之间的横线上可点击「分碟 / 取消分碟」">碟号</th>
+                      <th style="text-align:center;" title="曲序已锁定自动计算，请拖动左侧 ⋮⋮ 调整顺序或通过行间横线分碟">曲序</th>
+                      <th title="将填入网易云的标准歌曲名">标准歌曲名</th>
+                      <th id="tracksDurationHeader" style="text-align:center;white-space:nowrap;">官方时长</th>
+                      <th title="VA / 合作曲可精准绑定单曲艺人">单曲艺人</th>
+                      <th>语种</th>
+                      <th>曲风</th>
+                      <th title="匹配的本地音频文件">本地音频文件</th>
+                      <th style="text-align:center;">匹配度</th>
+                      <th style="text-align:center;">操作</th>
                     </tr>
                   </thead>
                   <tbody id="tracksBody">
                     <tr><td colspan="11" class="empty-cell">请先在步骤 ① 选用版本，或点击上方「选择本地音频文件夹」</td></tr>
                   </tbody>
                 </table>
+                <div id="trackSplitOverlay" class="track-split-overlay hidden">
+                  <div class="track-split-line"></div>
+                  <button type="button" id="btnTrackSplitToggle" class="track-split-pill">✂ 在此分碟</button>
+                </div>
               </div>
 
               <div class="tracks-footer-actions">
                 <button id="btnAddTrack" type="button" class="btn btn-secondary btn-sm">+ 手动加一首</button>
+                <span class="tracks-split-tip">💡 提示：将鼠标移至两首曲目之间的横线上，可点击「分碟 / 取消分碟」</span>
               </div>
 
               <div class="title-format-bar">
@@ -9359,6 +9700,8 @@
       hasScannedAudio: false,
       hasReferenceTracklist: false,
       referenceTracklistInfo: null, // { label, candidate, tracks }
+      discSmartInfo: null, // { rawDiscCount, keepMultiDisc, appliedMultiDisc, reason, manualAdjusted }
+      draggingTrackIdx: -1,
       appliedSwapRecords: [],
       expandedCandTracks: new Set(),
       webCovers: [],
@@ -10586,18 +10929,39 @@
     }
 
     function applyTracksFromCandidate(c) {
-      let nextTracks = renumberTracks(
-        (c.tracks || []).map((t) => ({
-          ...t,
-          _ref_title: t.title || "",
-          _orig_title: t.title || "",
-          language: null,
-          genres: null,
-          inherit_album_artists: !($("fIsVA").checked || c.is_various_artists),
-          artists: (t.artists || []).map((a) => bindArtistFromCache(a.name)),
-        })),
-        state.settings.track_number_mode
-      );
+      const rawTracks = (c.tracks || []).map((t) => ({
+        ...t,
+        _raw_disc: Math.max(1, parseInt(t.disc || 1, 10) || 1),
+        _ref_title: t.title || "",
+        _orig_title: t.title || "",
+        language: null,
+        genres: null,
+        inherit_album_artists: !($("fIsVA").checked || c.is_various_artists),
+        artists: (t.artists || []).map((a) => bindArtistFromCache(a.name)),
+      }));
+      const localDiscs = state.localProfile ? state.localProfile.discCount : 0;
+      const smartEval = evaluateSmartDiscSplit(rawTracks, {
+        platform: c.platform,
+        media_formats: c.media_formats,
+        disc_headings: c.disc_headings,
+        raw_type: c.raw_type,
+        edition_note: c.edition_note,
+        localDiscCount: localDiscs,
+      });
+      let nextTracks = smartEval.isMultiDiscRaw
+        ? applySmartDiscDecision(rawTracks, smartEval.keepMultiDisc, state.settings.track_number_mode)
+        : normalizeContiguousDiscs(rawTracks, state.settings.track_number_mode);
+
+      state.discSmartInfo = smartEval.isMultiDiscRaw
+        ? {
+            rawDiscCount: smartEval.rawDiscCount,
+            keepMultiDisc: smartEval.keepMultiDisc,
+            appliedMultiDisc: smartEval.keepMultiDisc,
+            reason: smartEval.reason,
+            manualAdjusted: false,
+          }
+        : null;
+
       state.hasReferenceTracklist = nextTracks.length > 0;
       if (nextTracks.length > 0) {
         const subDesc = c.edition_note ? ` · ${c.edition_note}` : c.release_date ? ` · ${c.release_date}` : "";
@@ -11271,10 +11635,70 @@
       box.classList.remove("hidden");
     }
 
+    function hideTrackSplitOverlay() {
+      const ov = $("trackSplitOverlay");
+      if (!ov) return;
+      ov.classList.add("hidden");
+      ov.dataset.splitIdx = "";
+    }
+
+    function rescoreBoundTracks(tracks) {
+      if (!state.hasReferenceTracklist || !state.localFiles.length) return;
+      const afMap = new Map(state.localFiles.map((f) => [f.id, f]));
+      (tracks || []).forEach((trk) => {
+        if (trk.file_id && afMap.has(trk.file_id)) {
+          const [sc, iss] = scoreAudioMatch(trk, afMap.get(trk.file_id));
+          trk.match_confidence = sc;
+          trk.match_issues = iss;
+        }
+      });
+    }
+
+    function renderDiscSmartBanner() {
+      const box = $("discSmartBanner");
+      if (!box) return;
+      const info = state.discSmartInfo;
+      if (!state.hasReferenceTracklist || !info || !state.tracks.length) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+      }
+      const curDiscCount = new Set(state.tracks.map((t) => parseInt(t.disc || 1, 10) || 1)).size;
+      let textHtml = "";
+      let btnsHtml = "";
+      if (info.manualAdjusted) {
+        textHtml = `<span>💿 已手动调整分碟（当前 ${curDiscCount} 碟；参考资料原为 ${info.rawDiscCount} 碟）</span>`;
+        btnsHtml = `<span class="disc-smart-actions"><button type="button" class="btn btn-secondary btn-xs" data-disc-act="restore">恢复原始 ${info.rawDiscCount} 碟</button><button type="button" class="btn btn-secondary btn-xs" data-disc-act="merge">合并为单碟</button></span>`;
+      } else if (info.appliedMultiDisc) {
+        textHtml = `<span>💿 智能分碟：已保留参考资料的 ${info.rawDiscCount} 碟结构（${escapeHtml(info.reason)}）</span>`;
+        btnsHtml = `<span class="disc-smart-actions"><button type="button" class="btn btn-secondary btn-xs" data-disc-act="merge">合并为单碟</button></span>`;
+      } else {
+        textHtml = `<span>💿 智能分碟：参考资料原为 ${info.rawDiscCount} 碟（${escapeHtml(info.reason)}）</span>`;
+        btnsHtml = `<span class="disc-smart-actions"><button type="button" class="btn btn-secondary btn-xs" data-disc-act="restore">恢复原始 ${info.rawDiscCount} 碟</button></span>`;
+      }
+      box.innerHTML = `${textHtml}${btnsHtml}`;
+      box.querySelectorAll("button[data-disc-act]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const act = btn.dataset.discAct;
+          const wantMulti = act === "restore";
+          state.tracks = applySmartDiscDecision(state.tracks, wantMulti, state.settings.track_number_mode);
+          rescoreBoundTracks(state.tracks);
+          state.appliedSwapRecords = [];
+          info.appliedMultiDisc = wantMulti;
+          info.manualAdjusted = false;
+          markBestMatchModified();
+          renderTracks();
+        });
+      });
+      box.classList.remove("hidden");
+    }
+
     function renderTracks() {
       hideFloatingTip();
       hideTrackTitleMenu();
+      hideTrackSplitOverlay();
       renderTracklistSourceBar();
+      renderDiscSmartBanner();
       renderOverallMatchBadge();
       renderAudioWarnings();
       renderOversizedBanner();
@@ -11401,12 +11825,17 @@
           : `<textarea class="auto-wrap-input" rows="1" data-k="title">${escapeHtml(t.title || "")}</textarea>`;
 
         const inheritChecked = !isVA && t.inherit_album_artists !== false;
+        const curDisc = Math.max(1, parseInt(t.disc || 1, 10) || 1);
+        const prevDisc = idx > 0 ? Math.max(1, parseInt(state.tracks[idx - 1].disc || 1, 10) || 1) : curDisc;
+        if (idx > 0 && curDisc > prevDisc) {
+          tr.classList.add("disc-boundary-row");
+        }
         tr.innerHTML = `
           <td class="drag-handle-cell"><span class="drag-handle" title="按住拖动调整曲目顺序">⋮⋮</span></td>
-          <td><input type="number" min="1" value="${t.disc || 1}" style="width:46px;padding:5px;" data-k="disc" /></td>
-          <td class="track-num-cell"><span class="track-num-badge" title="曲序已锁定自动计算，请拖动左侧 ⋮⋮ 调整顺序或修改碟号">${t.track_number || idx + 1}</span></td>
+          <td class="disc-num-cell"><span class="disc-num-badge disc-c-${(curDisc - 1) % 4}" title="碟号已锁定：将鼠标移至两首曲目之间的横线上可点击「分碟 / 取消分碟」">${curDisc}</span></td>
+          <td class="track-num-cell"><span class="track-num-badge" title="曲序已锁定自动计算，请拖动左侧 ⋮⋮ 调整顺序或通过行间横线分碟">${t.track_number || idx + 1}</span></td>
           <td>${titleCellHtml}</td>
-          <td>${fmtDuration(t.duration_sec)}</td>
+          <td style="text-align:center;">${fmtDuration(t.duration_sec)}</td>
           <td>
             <div class="track-artist-cell">
               <div class="track-artist-controls">
@@ -11420,8 +11849,8 @@
           </td>
           <td><button type="button" class="btn ${trLangCustom ? "btn-ghost" : "btn-secondary"} btn-xs track-genre-btn" data-act="edit-tr-lang">${escapeHtml(trLangLabel)}</button></td>
           <td><button type="button" class="btn ${trGenreCustom ? "btn-ghost" : "btn-secondary"} btn-xs track-genre-btn" data-act="edit-tr-genre">${escapeHtml(trGenreLabel)}</button></td>
-          <td>${state.localFiles.length ? `<select data-k="file_id" style="font-size:12px;padding:5px;">${fileOpts}</select>` : `<span style="font-size:12px;color:#94a3b8">未导入本地音频</span>`}</td>
-          <td>${confHtml}</td>
+          <td>${state.localFiles.length ? `<select data-k="file_id">${fileOpts}</select>` : `<span style="font-size:11.5px;color:#94a3b8">未导入本地音频</span>`}</td>
+          <td style="text-align:center;">${confHtml}</td>
           <td style="text-align:center;"><button type="button" class="btn btn-secondary btn-xs" data-act="del" style="white-space:nowrap;">删除</button></td>`;
 
         tr.querySelectorAll("input[data-k], textarea[data-k]").forEach((inp) => {
@@ -11435,27 +11864,9 @@
           }
           inp.addEventListener("change", () => {
             const k = inp.dataset.k;
-            t[k] = k === "title" ? inp.value.replace(/[\r\n]+/g, " ").trim() : Math.max(1, parseInt(inp.value, 10) || 1);
-            markBestMatchModified();
-            if (k === "disc") {
-              state.appliedSwapRecords = [];
-              state.tracks.forEach((trk) => {
-                trk._disc_track_number = null;
-                trk._global_track_number = null;
-              });
-              state.tracks = renumberTracks(state.tracks, state.settings.track_number_mode);
-              if (state.hasReferenceTracklist && state.localFiles.length) {
-                const afMap = new Map(state.localFiles.map((f) => [f.id, f]));
-                state.tracks.forEach((trk) => {
-                  if (trk.file_id && afMap.has(trk.file_id)) {
-                    const [sc, iss] = scoreAudioMatch(trk, afMap.get(trk.file_id));
-                    trk.match_confidence = sc;
-                    trk.match_issues = iss;
-                  }
-                });
-              }
-              renderTracks();
-            } else if (k === "title") {
+            if (k === "title") {
+              t.title = inp.value.replace(/[\r\n]+/g, " ").trim();
+              markBestMatchModified();
               renderTitleDiffSuggestBanner();
             }
           });
@@ -11519,12 +11930,11 @@
           state.appliedSwapRecords = [];
           if (!state.tracks.length) {
             state.hasReferenceTracklist = false;
+            state.discSmartInfo = null;
           } else {
-            state.tracks.forEach((trk) => {
-              trk._disc_track_number = null;
-              trk._global_track_number = null;
-            });
-            state.tracks = renumberTracks(state.tracks, state.settings.track_number_mode);
+            state.tracks = normalizeContiguousDiscs(state.tracks, state.settings.track_number_mode);
+            rescoreBoundTracks(state.tracks);
+            if (state.discSmartInfo) state.discSmartInfo.manualAdjusted = true;
           }
           markBestMatchModified();
           renderTracks();
@@ -11540,6 +11950,8 @@
         }
         tr.addEventListener("dragstart", (e) => {
           dragTrackFrom = idx;
+          state.draggingTrackIdx = idx;
+          hideTrackSplitOverlay();
           tr.classList.add("dragging");
           if (e.dataTransfer) {
             e.dataTransfer.effectAllowed = "move";
@@ -11565,6 +11977,7 @@
           e.preventDefault();
           const fromIdx = dragTrackFrom;
           dragTrackFrom = -1;
+          state.draggingTrackIdx = -1;
           tr.draggable = false;
           clearTrackDragIndicators();
           if (fromIdx < 0 || fromIdx === idx) return;
@@ -11575,28 +11988,17 @@
           const targetDisc = parseInt(state.tracks[idx]?.disc || 1, 10) || 1;
           let reordered = reorderArrayItem(state.tracks, fromIdx, insertIdx);
           if (reordered[insertIdx]) reordered[insertIdx].disc = targetDisc;
-          reordered.forEach((trk) => {
-            trk._disc_track_number = null;
-            trk._global_track_number = null;
-          });
-          reordered = renumberTracks(reordered, state.settings.track_number_mode);
-          if (state.hasReferenceTracklist && state.localFiles.length) {
-            const afMap = new Map(state.localFiles.map((f) => [f.id, f]));
-            reordered.forEach((trk) => {
-              if (trk.file_id && afMap.has(trk.file_id)) {
-                const [sc, iss] = scoreAudioMatch(trk, afMap.get(trk.file_id));
-                trk.match_confidence = sc;
-                trk.match_issues = iss;
-              }
-            });
-          }
+          reordered = normalizeContiguousDiscs(reordered, state.settings.track_number_mode);
+          rescoreBoundTracks(reordered);
           state.tracks = reordered;
           state.appliedSwapRecords = [];
+          if (state.discSmartInfo) state.discSmartInfo.manualAdjusted = true;
           markBestMatchModified();
           renderTracks();
         });
         tr.addEventListener("dragend", () => {
           dragTrackFrom = -1;
+          state.draggingTrackIdx = -1;
           tr.draggable = false;
           clearTrackDragIndicators();
         });
@@ -12647,6 +13049,7 @@
       state.tracks = [];
       state.hasReferenceTracklist = false;
       state.referenceTracklistInfo = null;
+      state.discSmartInfo = null;
       state.appliedSwapRecords = [];
       state.localFiles = [];
       state.localFolderName = "";
@@ -13105,10 +13508,77 @@
         language: null,
         genres: null,
       });
-      state.tracks = renumberTracks(state.tracks, state.settings.track_number_mode);
+      state.tracks = normalizeContiguousDiscs(state.tracks, state.settings.track_number_mode);
       markBestMatchModified();
       renderTracks();
     });
+
+    // Zero-height hover-line disc split / unsplit interaction inside #tracksTableWrap
+    const tracksTableWrapEl = $("tracksTableWrap");
+    const trackSplitOverlayEl = $("trackSplitOverlay");
+    const btnTrackSplitToggleEl = $("btnTrackSplitToggle");
+    if (tracksTableWrapEl && trackSplitOverlayEl && btnTrackSplitToggleEl) {
+      tracksTableWrapEl.addEventListener("mousemove", (e) => {
+        if (state.draggingTrackIdx >= 0 || !state.tracks || state.tracks.length < 2) {
+          hideTrackSplitOverlay();
+          return;
+        }
+        // Keep overlay stable while pointer is directly over the pill or split line
+        if (trackSplitOverlayEl.contains(e.target) && !trackSplitOverlayEl.classList.contains("hidden")) {
+          return;
+        }
+        const rows = Array.from($("tracksBody").querySelectorAll("tr[data-track-idx]"));
+        if (rows.length < 2) {
+          hideTrackSplitOverlay();
+          return;
+        }
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        let bestY = 0;
+        for (let i = 1; i < rows.length; i++) {
+          const topY = rows[i].getBoundingClientRect().top;
+          const dist = Math.abs(e.clientY - topY);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+            bestY = topY;
+          }
+        }
+        if (bestIdx >= 1 && bestDist <= 8) {
+          const wrapRect = tracksTableWrapEl.getBoundingClientRect();
+          const tblEl = tracksTableWrapEl.querySelector("table");
+          const relTop = Math.round(bestY - wrapRect.top);
+          const isAlreadySplit = (state.tracks[bestIdx].disc || 1) > (state.tracks[bestIdx - 1].disc || 1);
+          const prevDisc = state.tracks[bestIdx - 1].disc || 1;
+          trackSplitOverlayEl.style.top = `${relTop}px`;
+          if (tblEl) trackSplitOverlayEl.style.width = `${tblEl.scrollWidth}px`;
+          trackSplitOverlayEl.dataset.splitIdx = String(bestIdx);
+          trackSplitOverlayEl.classList.toggle("is-unsplit", isAlreadySplit);
+          btnTrackSplitToggleEl.textContent = isAlreadySplit
+            ? `✕ 取消分碟（合并回 Disc ${prevDisc}）`
+            : `✂ 在此分碟（下方设为 Disc ${prevDisc + 1}）`;
+          btnTrackSplitToggleEl.title = isAlreadySplit
+            ? `点击取消此处分碟，将下方曲目合并至 Disc ${prevDisc}`
+            : `点击此处将下方曲目拆分为 Disc ${prevDisc + 1}`;
+          trackSplitOverlayEl.classList.remove("hidden");
+        } else {
+          hideTrackSplitOverlay();
+        }
+      });
+      tracksTableWrapEl.addEventListener("mouseleave", hideTrackSplitOverlay);
+      trackSplitOverlayEl.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const splitIdx = parseInt(trackSplitOverlayEl.dataset.splitIdx || "", 10);
+        if (!Number.isInteger(splitIdx) || splitIdx < 1 || splitIdx >= state.tracks.length) return;
+        state.tracks = toggleDiscSplitAt(state.tracks, splitIdx, state.settings.track_number_mode);
+        rescoreBoundTracks(state.tracks);
+        state.appliedSwapRecords = [];
+        if (state.discSmartInfo) state.discSmartInfo.manualAdjusted = true;
+        markBestMatchModified();
+        hideTrackSplitOverlay();
+        renderTracks();
+      });
+    }
 
     $("coverModeBtns").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-mode]");
@@ -13159,8 +13629,9 @@
         if (mode === "local") {
           if (!state.localFiles.length || !state.hasReferenceTracklist) return;
           state.hasReferenceTracklist = false;
+          state.discSmartInfo = null;
           state.appliedSwapRecords = [];
-          state.tracks = buildLocalSynthesizedTracks(state.localFiles);
+          state.tracks = normalizeContiguousDiscs(buildLocalSynthesizedTracks(state.localFiles), state.settings.track_number_mode);
           $("btnRestoreOrigTitles").classList.add("hidden");
           markBestMatchModified();
           renderPreImportBar();
@@ -13173,7 +13644,7 @@
     });
 
     const wbBodyEl = shadow.querySelector(".wb-body");
-    if (wbBodyEl) wbBodyEl.addEventListener("scroll", () => { hideFloatingTip(); hideTrackTitleMenu(); }, { passive: true });
+    if (wbBodyEl) wbBodyEl.addEventListener("scroll", () => { hideFloatingTip(); hideTrackTitleMenu(); hideTrackSplitOverlay(); }, { passive: true });
 
     $("btnToggleDiscogsToken").addEventListener("click", () => {
       const inp = $("sDiscogsToken");
