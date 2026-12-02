@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.38
+// @version      2.0.39
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1304,46 +1304,129 @@
 
   function parseDiscogsPos(position, fallbackIdx) {
     const pos = String(position || "").trim();
-    const m = pos.match(/^(?:CD|Disc\s*)?(\d+)\s*[-.]\s*(\d+)$/i);
-    if (m) return [parseInt(m[1], 10), parseInt(m[2], 10)];
-    if (/^\d+$/.test(pos)) return [1, parseInt(pos, 10)];
-    return [1, fallbackIdx];
+    // Explicit numeric disc-track (1-1, 2.3, CD1-1, Disc 2-4, LP1-2)
+    let m = pos.match(/^(?:CD|Disc\s*|Disk\s*|LP\s*)?(\d+)\s*[-.]\s*(\d+)$/i);
+    if (m) return [parseInt(m[1], 10), parseInt(m[2], 10), true];
+    // Explicit numeric disc + vinyl side letter (1-A1, 2-B2, LP1-A)
+    m = pos.match(/^(?:LP\s*|Disc\s*|Disk\s*)?(\d+)\s*[-.]\s*[A-Z]{1,2}(\d*)$/i);
+    if (m) return [parseInt(m[1], 10), m[2] ? parseInt(m[2], 10) : fallbackIdx, true];
+    if (/^\d+$/.test(pos)) return [1, parseInt(pos, 10), false];
+    return [1, fallbackIdx, false];
   }
 
-  function parseDiscogsTracklist(tracklist) {
+  const DISCOGS_DISC_HEADING_RE =
+    /\b(?:cd\s*\d*|disc\s*\d*|disk\s*\d*|dvd\s*\d*|blu-?ray\s*\d*|bd\s*\d*|lp\s*\d*|record\s*\d*|vinyl\s*\d*|tape\s*\d*|cassette\s*\d*|this\s+side|that\s+side|logo\s+side|info\s+side|other\s+side|side\s+[a-z0-9]+|face\s+[a-z0-9]+|seite\s+[a-z0-9]+|(?:aa|[a-d])\s+side|bonus\s+(?:cd|disc|disk|dvd|lp|record|vinyl))\b|(?:^|\s)(?:7"|10"|12")(?:\s|$)/i;
+
+  function parseDiscogsTracklist(tracklist, formats = null) {
+    const items = Array.isArray(tracklist) ? tracklist : [];
     const tracks = [];
     const discHeadings = {};
-    let currentDisc = 1;
-    let trkCounter = 0;
-    let hasExplicitNumericDisc = false;
-    const rawSideKeys = [];
+    let totalMediaQty = 0;
+    if (Array.isArray(formats) && formats.length) {
+      for (const f of formats) {
+        const q = parseInt(f && f.qty, 10);
+        totalMediaQty += Number.isFinite(q) && q > 0 ? q : 1;
+      }
+    }
 
-    for (const item of tracklist || []) {
+    // Count distinct Discogs heading blocks that have tracks after them
+    let headingBlocksWithTracks = 0;
+    let inHeadingRun = false;
+    for (let i = 0; i < items.length; i++) {
+      const tt = (items[i] && items[i].type_) || "track";
+      if (tt === "heading") {
+        inHeadingRun = true;
+      } else if (tt === "track") {
+        if (inHeadingRun) {
+          headingBlocksWithTracks += 1;
+          inHeadingRun = false;
+        }
+      }
+    }
+
+    let currentDisc = 1;
+    let tracksInCurrentDisc = 0;
+    let trkCounter = 0;
+    let prevPosStr = "";
+    let hasHeadingSplit = false;
+    let hasExplicitNumericDisc = false;
+    const rawMediaPrefixes = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
       const tt = item.type_ || "track";
       if (tt === "heading") {
         const hTitle = String(item.title || "").trim();
-        const md = hTitle.match(/(?:CD|Disc)\s*(\d+)/i);
-        if (md) {
-          currentDisc = parseInt(md[1], 10);
-          if (currentDisc > 1) hasExplicitNumericDisc = true;
+        // Find next track after this heading; ignore trailing footnote headings with no tracks
+        let nextTrackItem = null;
+        for (let j = i + 1; j < items.length; j++) {
+          if (((items[j] && items[j].type_) || "track") === "track") {
+            nextTrackItem = items[j];
+            break;
+          }
+        }
+        if (!nextTrackItem) continue;
+
+        const nextPosStr = String(nextTrackItem.position || "").trim();
+        const md = hTitle.match(/\b(?:CD|Disc|Disk)\s*(\d+)\b/i);
+        const explicitHeadingDisc = md ? parseInt(md[1], 10) : 0;
+
+        if (tracksInCurrentDisc > 0) {
+          const [prevDisc, , prevExplicit] = parseDiscogsPos(prevPosStr, 0);
+          const [nextDisc, , nextExplicit] = parseDiscogsPos(nextPosStr, 0);
+
+          let startsNewDisc = false;
+          if (prevExplicit && nextExplicit) {
+            // Both adjacent tracks carry explicit disc numbers (e.g. 1-3 -> 1-4 vs 1-10 -> 2-1)
+            startsNewDisc = nextDisc !== prevDisc;
+          } else {
+            const isDiscHeading = DISCOGS_DISC_HEADING_RE.test(hTitle);
+            const isContinuousPlain =
+              /^\d+$/.test(prevPosStr) &&
+              /^\d+$/.test(nextPosStr) &&
+              parseInt(nextPosStr, 10) === parseInt(prevPosStr, 10) + 1;
+            const matchesMultiMediaHeadingCount =
+              totalMediaQty >= 2 && headingBlocksWithTracks >= 2 && headingBlocksWithTracks <= totalMediaQty;
+            startsNewDisc = isDiscHeading || !isContinuousPlain || matchesMultiMediaHeadingCount;
+          }
+
+          if (startsNewDisc) {
+            currentDisc = explicitHeadingDisc > currentDisc ? explicitHeadingDisc : currentDisc + 1;
+            tracksInCurrentDisc = 0;
+            trkCounter = 0;
+            hasHeadingSplit = true;
+          } else {
+            // Inline sub-heading inside the same disc (e.g. "Bonus Tracks" before 11, 12 on 1xCD)
+            continue;
+          }
+        } else if (explicitHeadingDisc > currentDisc) {
+          currentDisc = explicitHeadingDisc;
           trkCounter = 0;
         }
+
         if (hTitle) {
           discHeadings[currentDisc] = discHeadings[currentDisc] ? `${discHeadings[currentDisc]} / ${hTitle}` : hTitle;
         }
         continue;
       }
       if (tt !== "track") continue;
-      trkCounter++;
-      const posStr = String(item.position || "").trim();
-      let [dNum, tNum] = parseDiscogsPos(posStr, trkCounter);
-      if (dNum > 1) hasExplicitNumericDisc = true;
-      if (dNum === 1 && currentDisc > 1) dNum = currentDisc;
 
-      // Capture vinyl/cassette letter side prefix (e.g. A1/A2/B1/B2/C1/D1 or A/B/AA)
-      const sm = posStr.match(/^([A-Z]{1,2})\s*[-.]?\s*(\d*)$/i);
-      const sidePrefix = sm && !/^cd$/i.test(sm[1]) ? sm[1].toUpperCase() : "";
-      rawSideKeys.push(sidePrefix);
+      trkCounter++;
+      tracksInCurrentDisc++;
+      const posStr = String(item.position || "").trim();
+      let [dNum, tNum, isExplicitPosDisc] = parseDiscogsPos(posStr, trkCounter);
+      if (isExplicitPosDisc && dNum > 1) hasExplicitNumericDisc = true;
+      if (!isExplicitPosDisc && currentDisc > 1) {
+        dNum = currentDisc;
+      } else if (isExplicitPosDisc && dNum > currentDisc) {
+        currentDisc = dNum;
+      }
+      prevPosStr = posStr;
+
+      // Explicit multi-medium track position prefixes (e.g. CD-1..CD-10, DVD-1..DVD-3) when Discogs has no headings
+      const mm = posStr.match(/^(CD|DVD|BD|BLURAY|SACD|VHS|TAPE|DATA)\s*[-.]\s*(\d+)$/i);
+      rawMediaPrefixes.push(mm ? mm[1].toUpperCase() : "");
 
       const tArtists = (item.artists || [])
         .map((a) => ({
@@ -1365,34 +1448,31 @@
       });
     }
 
-    // If no explicit numeric multi-disc (CD1/Disc 2/1-1) exists, map distinct vinyl/tape letter sides (A/B/C/D)
-    // to raw discs 1..N with "Side X" headings so smart disc engine detects & clearly reports auto-merge!
-    if (!hasExplicitNumericDisc && tracks.length >= 2) {
-      const sideOrder = [];
-      const sideMap = new Map();
-      for (const sk of rawSideKeys) {
-        if (!sk) continue;
-        if (!sideMap.has(sk)) {
-          sideOrder.push(sk);
-          sideMap.set(sk, sideOrder.length);
+    // Fallback ONLY for explicit multi-medium prefixes (CD-1 / DVD-1 / BD-1) without headings or numeric discs
+    if (!hasHeadingSplit && !hasExplicitNumericDisc && tracks.length >= 2) {
+      const prefixOrder = [];
+      const prefixMap = new Map();
+      for (const mp of rawMediaPrefixes) {
+        if (!mp) continue;
+        if (!prefixMap.has(mp)) {
+          prefixOrder.push(mp);
+          prefixMap.set(mp, prefixOrder.length);
         }
       }
-      if (sideOrder.length >= 2) {
-        let lastSideDisc = 1;
-        const sideCounters = {};
+      if (prefixOrder.length >= 2) {
+        let lastDisc = 1;
+        const counters = {};
         for (let i = 0; i < tracks.length; i++) {
-          const sk = rawSideKeys[i];
-          const sd = sk ? sideMap.get(sk) : lastSideDisc;
-          lastSideDisc = sd;
-          sideCounters[sd] = (sideCounters[sd] || 0) + 1;
-          tracks[i].disc = sd;
-          tracks[i].track_number = sideCounters[sd];
+          const mp = rawMediaPrefixes[i];
+          const md = mp ? prefixMap.get(mp) : lastDisc;
+          lastDisc = md;
+          counters[md] = (counters[md] || 0) + 1;
+          tracks[i].disc = md;
+          tracks[i].track_number = counters[md];
         }
-        sideOrder.forEach((sk, idx) => {
+        prefixOrder.forEach((mp, idx) => {
           const d = idx + 1;
-          const sideLabel = `Side ${sk}`;
-          if (!discHeadings[d]) discHeadings[d] = sideLabel;
-          else if (!discHeadings[d].toLowerCase().includes("side")) discHeadings[d] = `${sideLabel} · ${discHeadings[d]}`;
+          if (!discHeadings[d]) discHeadings[d] = mp;
         });
       }
     }
@@ -1447,7 +1527,7 @@
     const primary = images.find((im) => im.type === "primary") || images[0];
     const coverUrl = primary ? primary.uri || primary.resource_url : null;
 
-    const { tracks, discHeadings } = parseDiscogsTracklist(data.tracklist || []);
+    const { tracks, discHeadings } = parseDiscogsTracklist(data.tracklist || [], data.formats || []);
 
     const mediaFormats = (data.formats || [])
       .flatMap((f) => [f.name, ...(f.descriptions || []), f.qty && Number(f.qty) > 1 ? `${f.qty}x${f.name}` : ""])
@@ -5106,7 +5186,7 @@
       return { isMultiDiscRaw: false, rawDiscCount: 1, keepMultiDisc: false, rule: "single_raw", reason: "" };
     }
 
-    const SIDE_HEADING_RE = /\b(?:this\s+side|that\s+side|logo\s+side|info\s+side|other\s+side|side\s+[a-z0-9]+|[ab]\s*side)\b/i;
+    const SIDE_HEADING_RE = /\b(?:this\s+side|that\s+side|logo\s+side|info\s+side|other\s+side|side\s+[a-z0-9]+|face\s+[a-z0-9]+|seite\s+[a-z0-9]+|(?:aa|[a-d])\s+side)\b/i;
     const VINYL_TAPE_RE = /\b(?:vinyl|lp|12"|10"|7"|12\s*inch|10\s*inch|7\s*inch|cassette|shellac|flexi|lathe|acetate|8-track)\b/i;
     const DIGITAL_CD_RE = /\b(?:cd|cdr|cd-r|sacd|dvd|blu-ray|file|digital|flac|wav|mp3|alac|aiff|web)\b/i;
     const DJ_MIX_RE = /\b(?:continuous\s*(?:dj\s*)?mix|dj\s*mix|megamix|full\s*mix|non[\s-]*stop(?:\s*mix)?|album\s*mix|live\s*mix|live\s*set|mixed\s+by|dj\s+set|continuous\s+play)\b/i;
