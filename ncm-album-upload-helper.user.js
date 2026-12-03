@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.41
+// @version      2.0.42
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -9791,7 +9791,7 @@
           </div>
           <div id="settingsFeedback" class="cache-feedback hidden" style="margin-bottom:10px;"></div>
           <div class="settings-cred-box">
-            <h4 class="settings-cred-title">资料访问凭据配置<span class="settings-cred-note">（可选，填后支持关键词搜索，不填也可通过直链解析补充资料）</span></h4>
+            <h4 class="settings-cred-title">资料访问凭据配置<span class="settings-cred-note">（可选，填后支持关键词直接搜索，不填也可通过直链解析补充资料）</span></h4>
             <div class="form-grid">
               <div class="field field-span-all">
                 <div class="label-row">
@@ -9810,8 +9810,8 @@
           <div class="form-grid">
             <div class="field"><label>默认曲风</label><select id="sDefaultGenre"></select></div>
             <div class="field"><label>默认语种</label><select id="sDefaultLang"></select></div>
-            <div class="field">
-              <label>封面拉伸阈值（默认 1.15）</label>
+            <div class="field" title="步骤 ③「自动推荐」模式：原图长边÷短边 ≤ 该阈值时自动拉伸 1:1，高于该阈值时自动改用黑/白底留边填充">
+              <label>自动推荐处理策略的封面长宽比阈值（默认 1.15）</label>
               <input id="sThreshold" type="number" step="0.01" min="1.0" max="2.0" />
             </div>
             <div class="field">
@@ -12378,8 +12378,10 @@
           b.classList.toggle("btn-active", b.dataset.mode === mode);
         });
         const modeLabel = { stretch: "拉伸 1:1", pad_black: "黑底填充", pad_white: "白底填充" }[res.applied_mode] || res.applied_mode;
+        const origRatio = Math.max(res.orig_width, res.orig_height) / Math.max(1, Math.min(res.orig_width, res.orig_height));
+        const ratioText = res.orig_width !== res.orig_height ? `（长宽比 ${origRatio.toFixed(2)}）` : "";
         $("coverMetaInfo").innerHTML = `
-          <div>原图：${res.orig_width}×${res.orig_height} → 输出：<strong>${res.final_width}×${res.final_height}</strong>（${modeLabel}）</div>
+          <div>原图：${res.orig_width}×${res.orig_height}${ratioText} → 输出：<strong>${res.final_width}×${res.final_height}</strong>（${modeLabel}）</div>
           ${res.warning ? `<div class="cover-warn">⚠️ ${escapeHtml(res.warning)}</div>` : ""}`;
       } catch (e) {
         $("processedCoverBox").innerHTML = `<span class="cover-warn">处理失败: ${escapeHtml(e.message)}</span>`;
