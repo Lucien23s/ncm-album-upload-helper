@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.40
+// @version      2.0.41
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -9283,6 +9283,14 @@
       flex-shrink: 0; padding: 6px 10px; background: #f8fafc; border-radius: 6px; font-size: 12px;
     }
     .cache-row span { min-width: 0; overflow-wrap: anywhere; }
+    .settings-cred-box {
+      margin-bottom: 14px; padding: 12px 14px; border-radius: 10px;
+      background: #f8fafc; border: 1px solid #e2e8f0;
+    }
+    .settings-cred-title {
+      margin: 0 0 10px; font-size: 13.5px; font-weight: 700; color: #334155; line-height: 1.4;
+    }
+    .settings-cred-note { font-size: 11.5px; font-weight: 400; color: #64748b; }
     .priority-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; margin-bottom: 8px; }
     .priority-head-title { margin: 0; font-size: 13.5px; color: #334155; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .priority-head-note { font-size: 11.5px; font-weight: 400; color: #64748b; }
@@ -9782,19 +9790,24 @@
             </div>
           </div>
           <div id="settingsFeedback" class="cache-feedback hidden" style="margin-bottom:10px;"></div>
-          <div class="form-grid">
-            <div class="field field-span-all">
-              <div class="label-row">
-                <label>Discogs Personal Access Token</label>
-                <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener" style="font-size:11px;color:#2563eb;text-decoration:none;white-space:nowrap;">获取 Token ↗</a>
+          <div class="settings-cred-box">
+            <h4 class="settings-cred-title">资料访问凭据配置<span class="settings-cred-note">（可选，填后支持关键词搜索，不填也可通过直链解析补充资料）</span></h4>
+            <div class="form-grid">
+              <div class="field field-span-all">
+                <div class="label-row">
+                  <label>Discogs Personal Access Token</label>
+                  <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener" style="font-size:11px;color:#2563eb;text-decoration:none;white-space:nowrap;">获取 Token ↗</a>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input id="sDiscogsToken" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="粘贴 Discogs Token" style="flex:1;" />
+                  <button id="btnToggleDiscogsToken" type="button" class="btn btn-secondary btn-xs" title="显示 / 隐藏 Token">👁</button>
+                </div>
               </div>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <input id="sDiscogsToken" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="粘贴 Discogs Token" style="flex:1;" />
-                <button id="btnToggleDiscogsToken" type="button" class="btn btn-secondary btn-xs" title="显示 / 隐藏 Token">👁</button>
-              </div>
+              <div class="field"><label>Spotify Client ID</label><input id="sSpotifyId" type="text" autocomplete="off" data-lpignore="true" spellcheck="false" placeholder="可选" /></div>
+              <div class="field"><label>Spotify Client Secret</label><input id="sSpotifySecret" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="可选" /></div>
             </div>
-            <div class="field"><label>Spotify Client ID（可选，填后支持关键词搜索；不填也可直链解析）</label><input id="sSpotifyId" type="text" autocomplete="off" data-lpignore="true" spellcheck="false" placeholder="可选" /></div>
-            <div class="field"><label>Spotify Client Secret（可选）</label><input id="sSpotifySecret" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="可选" /></div>
+          </div>
+          <div class="form-grid">
             <div class="field"><label>默认曲风</label><select id="sDefaultGenre"></select></div>
             <div class="field"><label>默认语种</label><select id="sDefaultLang"></select></div>
             <div class="field">
