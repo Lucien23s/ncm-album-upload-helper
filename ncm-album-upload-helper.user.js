@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.47
+// @version      2.0.48
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -9757,12 +9757,10 @@
     .artist-results { display: flex; flex-direction: column; gap: 8px; }
     .artist-result-row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border: 1px solid #e5e8f0; border-radius: 8px; }
     .artist-result-row.is-id-exact { border-color: #86efac; background: #f0fdf4; }
-    .artist-result-row.is-song-discovered { border-color: #bfdbfe; background: #f8fbff; }
     .artist-result-row img { width: 48px; height: 48px; border-radius: 6px; object-fit: cover; background: #f1f5f9; }
     .artist-result-info { flex: 1; min-width: 0; word-break: break-word; overflow-wrap: anywhere; }
     .artist-result-name { font-weight: 700; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .artist-id-exact-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #dcfce7; color: #15803d; border: 1px solid #86efac; line-height: 1.4; }
-    .artist-song-found-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #eff6ff; color: #1d4ed8; border: 1px solid #93c5fd; line-height: 1.4; }
     .artist-fuzzy-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #f5f3ff; color: #6d28d9; border: 1px solid #c4b5fd; line-height: 1.4; }
     .artist-result-sub { font-size: 12px; color: #667085; }
     .artist-summary-inline { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -9894,8 +9892,8 @@
               </div>
               <div id="preImportBar" class="pre-import-bar">
                 <input id="audioFolderInput" type="file" webkitdirectory multiple class="hidden" />
-                <button id="btnPrePickFolder" type="button" class="btn btn-secondary btn-sm">📁 提前导入本地音频文件夹（智能寻版）</button>
-                <span id="preImportHint" class="pre-import-hint">可选：导入本地音频后，检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 自动同步曲目匹配</span>
+                <button id="btnPrePickFolder" type="button" class="btn btn-secondary btn-sm">📁 导入本地音频文件夹</button>
+                <span id="preImportHint" class="pre-import-hint">导入本地音频后，检索将自动比对全平台与 Discogs 多版本并推荐最佳匹配，步骤 ② 自动同步曲目匹配</span>
                 <button id="btnClearPreImport" type="button" class="btn btn-ghost btn-xs hidden">✕ 清除本地参考</button>
               </div>
               <div class="search-bar search-bar-labeled">
@@ -10067,7 +10065,7 @@
                   <span id="overallMatchBadge" class="match-summary-badge hidden"></span>
                 </div>
               </div>
-              <div id="noRefSelectedWarn" class="no-ref-selected-warn">⚠️ 当前未导入本地音频，请选择本地音频文件夹！</div>
+              <div id="noRefSelectedWarn" class="no-ref-selected-warn">⚠️ 当前未导入本地音频，请返回上方选择本地音频文件夹！</div>
               <div id="tracklistSourceBar" class="tracklist-source-bar">
                 <div id="tracklistModeSwitch" class="seg-switch" role="group" aria-label="切换曲目列表匹配模式">
                   <button type="button" class="seg-btn" data-tl-mode="reference">与选用的参考资料匹配</button>
@@ -11262,13 +11260,13 @@
 
         const detectedPhrase = formatDetectedAlbumArtistPhrase(p);
         bar.classList.add("active");
-        btn.textContent = "🔄 更换本地参考文件夹";
+        btn.textContent = "🔄 更换本地音频文件夹";
         hint.textContent = `✅ 已载入文件夹「${fName}」：${detectedPhrase}曲目数量为 ${p.trackCount} 首（${p.discCount} 碟 · ${losslessStr}${tagStr}）— 检索时自动比对全平台与 Discogs 多版本推荐最佳匹配`;
         if (clearBtn) clearBtn.classList.remove("hidden");
       } else {
         bar.classList.remove("active");
-        btn.textContent = "📁 提前导入本地音频文件夹（智能寻版）";
-        hint.textContent = "可选：导入本地音频后，检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 自动同步曲目匹配";
+        btn.textContent = "📁 导入本地音频文件夹";
+        hint.textContent = "导入本地音频后，检索将自动比对全平台与 Discogs 多版本并推荐最佳匹配，步骤 ② 自动同步曲目匹配";
         if (clearBtn) clearBtn.classList.add("hidden");
       }
     }
@@ -12129,7 +12127,7 @@
 
       if (noRefWarn) {
         if (!hasLocal) {
-          noRefWarn.textContent = "⚠️ 当前未导入本地音频，请选择本地音频文件夹！";
+          noRefWarn.textContent = "⚠️ 当前未导入本地音频，请返回上方选择本地音频文件夹！";
           noRefWarn.classList.remove("hidden");
         } else if (!hasRef) {
           noRefWarn.textContent = "⚠️ 当前未选用参考曲目列表，请返回上方选用在线参考资料，否则只能使用本地匹配方式！";
@@ -13039,7 +13037,6 @@
       const extraNotes = [];
       if (data.corrected_query) extraNotes.push(`已按网易云纠错词「${data.corrected_query}」检索`);
       else if (data.fuzzy_matched_count > 0) extraNotes.push("已按相似度自动容错查找");
-      if (data.song_discovered_count > 0) extraNotes.push(`含 ${data.song_discovered_count} 位单曲反查艺人`);
       const extraNote = extraNotes.length ? `（${extraNotes.join("，")}）` : "";
       const baseText = data.capped
         ? `共匹配 ${data.raw_total} 位，已精选前 ${data.total} 位${extraNote}（最多 ${NCM_ARTIST_MAX_RESULTS} 位），当前第 ${data.page} / ${data.total_pages} 页（按名称相似度 → 有专辑优先 → 最早年份老优先排序）`
@@ -13078,13 +13075,9 @@
       container.innerHTML = "";
       (items || []).forEach((c) => {
         const row = document.createElement("div");
-        row.className = `artist-result-row${c.is_id_exact ? " is-id-exact" : c.is_song_discovered ? " is-song-discovered" : ""}`;
+        row.className = `artist-result-row${c.is_id_exact ? " is-id-exact" : ""}`;
         row.dataset.artistId = String(c.id || "");
         const idExactBadge = c.is_id_exact ? `<span class="artist-id-exact-badge">ID 精准匹配</span>` : "";
-        const songFoundBadge =
-          !c.is_id_exact && c.is_song_discovered
-            ? `<span class="artist-song-found-badge" title="该艺人未出现在网易云艺人检索中，已通过单曲歌手栏反查其有效主页">单曲反查</span>`
-            : "";
         const fuzzyBadge =
           !c.is_id_exact && c.is_fuzzy_match
             ? `<span class="artist-fuzzy-badge" title="原始关键词无精确命中，已通过缩写归一化/容错降级按名称相似度找回">近似匹配</span>`
@@ -13093,7 +13086,7 @@
         row.innerHTML = `
           <img src="${escapeHtml(c.avatar)}" alt="" />
           <div class="artist-result-info">
-            <div class="artist-result-name"><span>${escapeHtml(c.name)}</span>${idExactBadge}${songFoundBadge}${fuzzyBadge}<span data-role="count"${countTitleAttr} style="font-size:12px;font-weight:400;color:#667085">ID: ${escapeHtml(c.id)} · ${escapeHtml(formatArtistCountTag(c))}</span></div>
+            <div class="artist-result-name"><span>${escapeHtml(c.name)}</span>${idExactBadge}${fuzzyBadge}<span data-role="count"${countTitleAttr} style="font-size:12px;font-weight:400;color:#667085">ID: ${escapeHtml(c.id)} · ${escapeHtml(formatArtistCountTag(c))}</span></div>
             <div class="artist-result-sub" data-role="works">${escapeHtml(formatArtistWorksTag(c))}</div>
             <div class="artist-result-sub"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">打开网易云艺人主页核实 ↗</a></div>
           </div>
@@ -13208,7 +13201,7 @@
           $("ncmArtistSummary").classList.add("hidden");
           const greyNames = (data.grey_song_matches || []).slice(0, 2);
           $("ncmArtistResults").innerHTML = greyNames.length
-            ? `<div class="empty-cell">未找到可关联主页的网易云艺人（已通过单曲反查，「${escapeHtml(greyNames.join("、"))}」在单曲中均为灰色无主页状态，请在下方以未关联添加）</div>`
+            ? `<div class="empty-cell">未找到可关联主页的网易云艺人（「${escapeHtml(greyNames.join("、"))}」在单曲中均为灰色无主页状态，请在下方以未关联添加）</div>`
             : `<div class="empty-cell">未找到匹配的网易云艺人</div>`;
           renderUnlinkedFooter(q, false);
           return;
