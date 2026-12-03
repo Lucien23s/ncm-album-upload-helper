@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.45
+// @version      2.0.46
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -4534,6 +4534,127 @@
     return `${title} (${parts.join(" · ")})`;
   }
 
+  function isFuzzyArtistNameMatch(query, name, aliases = []) {
+    const q = String(query || "").trim();
+    const nm = String(name || "").trim();
+    if (!q || !nm) return false;
+    const sim = computeArtistNameSimilarity(q, nm, aliases);
+    if (sim >= 0.68) return true;
+    const qLow = q.toLowerCase();
+    const targets = [nm, ...(aliases || [])]
+      .map((x) => String(x || "").trim().toLowerCase())
+      .filter(Boolean);
+    for (const t of targets) {
+      if (Math.min(qLow.length, t.length) >= 4 && damerauLevenshteinDist(qLow, t) <= 2) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function buildNcmFuzzyFallbackQueries(query, maxQueries = 4) {
+    const q = String(query || "").trim().replace(/\s+/g, " ");
+    const qLow = q.toLowerCase();
+    if (!q || /^\d+$/.test(q) || q.length < 3) return [];
+
+    const out = [];
+    const seen = new Set([qLow]);
+    const cap = Math.max(1, parseInt(maxQueries || 4, 10) || 4);
+    const push = (cand) => {
+      if (out.length >= cap) return;
+      const s = String(cand || "").trim().replace(/\s+/g, " ");
+      if (!s || s.length < 2) return;
+      const k = s.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(s);
+    };
+
+    // 1) High-precision shorthand & punctuation normalization (e.g. "words 2 be heard" -> "words 2 b heard")
+    const punctClean = q.replace(/[-_/.]+/g, " ").replace(/\s+/g, " ").trim();
+    if (punctClean.toLowerCase() !== qLow) push(punctClean);
+
+    const shortContracted = punctClean
+      .replace(/\b(?:to|too)\b/gi, "2")
+      .replace(/\bbe\b/gi, "b")
+      .replace(/\bfor\b/gi, "4")
+      .replace(/\byou\b/gi, "u")
+      .replace(/\band\b/gi, "&")
+      .replace(/(\d)([a-zA-Z])\b/g, "$1 $2");
+    push(shortContracted);
+
+    if (/\b(?:2|4|b|u)\b|&/i.test(punctClean)) {
+      const expanded = punctClean
+        .replace(/&/g, " and ")
+        .replace(/\b2\b/g, "to")
+        .replace(/\bb\b/gi, "be")
+        .replace(/\b4\b/g, "for")
+        .replace(/\bu\b/gi, "you");
+      push(expanded);
+    }
+
+    if (/^the\s+/i.test(punctClean)) {
+      push(punctClean.replace(/^the\s+/i, ""));
+    }
+
+    const tokens = punctClean.split(/\s+/).filter(Boolean);
+    if (tokens.length === 1) {
+      const w = tokens[0];
+      const dedup = w.replace(/([a-zA-Z])\1+/g, "$1");
+      if (dedup.length >= 4 && dedup.toLowerCase() !== w.toLowerCase()) push(dedup);
+      if (/^[a-zA-Z0-9']+$/.test(w) && w.length >= 5) {
+        const prefLen = Math.max(4, Math.ceil(w.length * 0.6));
+        if (prefLen < w.length) push(w.slice(0, prefLen));
+      }
+      if (/[\u4e00-\u9fff]/.test(w) && w.length >= 3) {
+        push(w.slice(0, w.length - 1));
+        push(w.slice(1));
+      }
+      return out;
+    }
+
+    if (tokens.length === 2) {
+      const byLen = [...tokens].sort((a, b) => b.length - a.length);
+      for (const tok of byLen) {
+        if (tok.length >= 3 || (/[\u4e00-\u9fff]/.test(tok) && tok.length >= 2)) {
+          push(tok);
+        }
+      }
+      return out;
+    }
+
+    // 3+ tokens: drop short/stop tokens first, then last/first token, then top-2 longest tokens
+    const STOP_SHORT = new Set([
+      "a", "an", "the", "of", "in", "on", "at", "to", "too", "be", "b", "for", "and", "or", "&", "n", "2", "4", "u", "vs", "ft", "feat",
+    ]);
+    const dropIdxOrder = tokens
+      .map((t, idx) => ({
+        idx,
+        t,
+        prio: STOP_SHORT.has(t.toLowerCase()) ? 0 : t.length <= 2 ? 1 : idx === tokens.length - 1 ? 2 : idx === 0 ? 3 : 4,
+      }))
+      .sort((a, b) => (a.prio - b.prio) || (a.t.length - b.t.length))
+      .map((x) => x.idx);
+
+    for (const di of dropIdxOrder) {
+      if (out.length >= cap) break;
+      push(tokens.filter((_, i) => i !== di).join(" "));
+    }
+
+    if (out.length < cap) {
+      const top2 = tokens
+        .map((t, idx) => ({ t, idx }))
+        .sort((a, b) => b.t.length - a.t.length)
+        .slice(0, 2)
+        .sort((a, b) => a.idx - b.idx)
+        .map((x) => x.t)
+        .join(" ");
+      push(top2);
+    }
+
+    return out;
+  }
+
   function extractArtistsFromNcmSongs(songs, query, existingIds = null, opts = {}) {
     const q = String(query || "").trim();
     const qLow = q.toLowerCase();
@@ -4545,6 +4666,8 @@
     if (!q || !qCompact) return { artists: [], greyNames: [] };
 
     const broaden = !!(opts && opts.broaden);
+    const fuzzyMode = !!(opts && opts.fuzzyMode);
+    const minSim = typeof (opts && opts.minSim) === "number" ? opts.minSim : 0.78;
     const maxArtists = Math.max(1, parseInt((opts && opts.maxArtists) || 12, 10) || 12);
     const existSet = existingIds instanceof Set ? existingIds : new Set(existingIds || []);
     const foundMap = new Map();
@@ -4568,13 +4691,14 @@
         const nmLow = rawName.toLowerCase();
         const compactExact =
           normCompact(rawName) === qCompact || aliases.some((al) => normCompact(al) === qCompact);
-        const strictMatch = compactExact || sim >= 0.78;
+        const strictMatch = compactExact || sim >= minSim;
+        const fuzzyMatch = fuzzyMode && isFuzzyArtistNameMatch(q, rawName, aliases);
         const broadMatch =
           broaden &&
           qLow.length >= 3 &&
           sim >= 0.58 &&
           (nmLow.includes(qLow) || qLow.includes(nmLow));
-        if (!strictMatch && !broadMatch) continue;
+        if (!strictMatch && !fuzzyMatch && !broadMatch) continue;
 
         const aidNum = parseInt(a.id || 0, 10) || 0;
         if (aidNum <= 0) {
@@ -4638,6 +4762,7 @@
       subcount_refined: false,
       is_id_exact: false,
       is_song_discovered: !!(art && art.is_song_discovered),
+      is_fuzzy_match: !!(art && art.is_fuzzy_match),
       earliest_album_year: null,
       earliest_work_year: (art && art.earliest_work_year) || null,
       top_sub_count: 0,
@@ -4970,9 +5095,85 @@
       }
     }
 
+    const initialCombined = [...directArts, ...verifiedSongArts];
+    const initialBestSim = initialCombined.length
+      ? Math.max(...initialCombined.slice(0, 12).map((a) => computeArtistNameSimilarity(q, a && a.name, a && a.alias)))
+      : 0;
+    const fuzzyAddedArts = [];
+
+    // Trigger similarity-based query relaxation ONLY when direct search returned 0 hits or few weak hits (< 0.86)
+    if (!isNumeric && (initialCombined.length === 0 || (initialCombined.length < 5 && initialBestSim < 0.86)) && !(signal && signal.aborted)) {
+      const relaxedQueries = buildNcmFuzzyFallbackQueries(q, 4);
+      if (relaxedQueries.length) {
+        const seenAllIds = new Set(initialCombined.map((a) => String((a && a.id) || "")).filter(Boolean));
+        if (idArt && idArt.id) seenAllIds.add(String(idArt.id));
+
+        const fuzzyDirectPool = [];
+        const fuzzySongsPool = [];
+        await Promise.all(
+          relaxedQueries.map(async (fq) => {
+            if (signal && signal.aborted) return;
+            const [faRes, fsRes] = await Promise.all([
+              fetchNcmArtistPageRaw(fq, 0, 40, { signal, timeout: 6000 }),
+              fetchNcmSongsPageRaw(fq, 0, 30, { signal, timeout: 6000 }),
+            ]);
+            if (signal && signal.aborted) return;
+            if (faRes && Array.isArray(faRes.arts)) fuzzyDirectPool.push(...faRes.arts);
+            if (fsRes && Array.isArray(fsRes.songs)) fuzzySongsPool.push(...fsRes.songs);
+          })
+        );
+        if (signal && signal.aborted) return null;
+
+        for (const a of fuzzyDirectPool) {
+          const aid = String((a && a.id) || "");
+          if (!aid || seenAllIds.has(aid)) continue;
+          if (!isFuzzyArtistNameMatch(q, a.name, a.alias)) continue;
+          seenAllIds.add(aid);
+          fuzzyAddedArts.push({ ...a, is_fuzzy_match: true });
+        }
+
+        if (fuzzySongsPool.length && !(signal && signal.aborted)) {
+          const fSongExt = extractArtistsFromNcmSongs(fuzzySongsPool, q, seenAllIds, {
+            fuzzyMode: true,
+            minSim: 0.68,
+            broaden: false,
+            maxArtists: 6,
+          });
+          if (fSongExt.greyNames && fSongExt.greyNames.length) {
+            const gSet = new Set(greySongMatches);
+            fSongExt.greyNames.forEach((gn) => gSet.add(gn));
+            greySongMatches = Array.from(gSet);
+          }
+          if (fSongExt.artists.length) {
+            await runWithConcurrency(fSongExt.artists, 6, async (da) => {
+              if (signal && signal.aborted) return;
+              if (seenAllIds.has(da.id)) return;
+              const vd = await ncmApiFetchJson(`/api/v1/artist/${da.id}`, { timeout: 4000, signal });
+              if (signal && signal.aborted) return;
+              if (vd && (!vd.code || vd.code === 200) && vd.artist && vd.artist.id) {
+                seenAllIds.add(da.id);
+                fuzzyAddedArts.push({
+                  ...vd.artist,
+                  id: vd.artist.id,
+                  name: vd.artist.name || da.name,
+                  alias: (vd.artist.alias && vd.artist.alias.length ? vd.artist.alias : da.alias) || [],
+                  img1v1Url: vd.artist.img1v1Url || vd.artist.picUrl || da.fallbackPic || "",
+                  is_song_discovered: true,
+                  is_fuzzy_match: true,
+                  featured_works: buildHotSongsFeaturedWorks(vd.hotSongs, da.sampleWorks),
+                  earliest_work_year: da.earliestYear || null,
+                });
+              }
+            });
+            if (signal && signal.aborted) return null;
+          }
+        }
+      }
+    }
+
     const { list, idExactId } = mergeIdExactAndSearchResults(
       idArt,
-      [...directArts, ...verifiedSongArts],
+      [...directArts, ...verifiedSongArts, ...fuzzyAddedArts],
       q,
       NCM_ARTIST_MAX_RESULTS
     );
@@ -4980,13 +5181,16 @@
     const rawTotal = Math.max(searchTotal, list.length);
     const total = list.length;
     const capped = rawTotal > NCM_ARTIST_MAX_RESULTS;
+    const totalSongDiscovered = list.filter((c) => c.is_song_discovered).length;
+    const totalFuzzyMatched = list.filter((c) => c.is_fuzzy_match).length;
     const entry = {
       rawTotal,
       total,
       capped,
       preRanked: list,
       idExactId,
-      songDiscoveredCount: verifiedSongArts.length,
+      songDiscoveredCount: totalSongDiscovered,
+      fuzzyMatchedCount: totalFuzzyMatched,
       greySongMatches,
     };
     setNcmSearchCache(cacheKey, entry);
@@ -5107,6 +5311,7 @@
       page_size: ps,
       total_pages: totalPages,
       song_discovered_count: entry.songDiscoveredCount || 0,
+      fuzzy_matched_count: entry.fuzzyMatchedCount || 0,
       grey_song_matches: entry.greySongMatches || [],
       has_pending_albums: hasPending,
       pendingPromise: hasPending ? allDonePromise : null,
@@ -9516,6 +9721,7 @@
     .artist-result-name { font-weight: 700; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .artist-id-exact-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #dcfce7; color: #15803d; border: 1px solid #86efac; line-height: 1.4; }
     .artist-song-found-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #eff6ff; color: #1d4ed8; border: 1px solid #93c5fd; line-height: 1.4; }
+    .artist-fuzzy-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #f5f3ff; color: #6d28d9; border: 1px solid #c4b5fd; line-height: 1.4; }
     .artist-result-sub { font-size: 12px; color: #667085; }
     .artist-summary-inline { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .unlinked-footer { margin-top: 12px; padding: 10px 12px; border-top: 1px solid #e5e8f0; background: #f8fafc; border-radius: 0 0 8px 8px; font-size: 13px; color: #475467; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
@@ -12788,10 +12994,13 @@
 
     function renderArtistSummary(data, lateSortCallback = null) {
       const el = $("ncmArtistSummary");
-      const songNote = data.song_discovered_count > 0 ? `（含 ${data.song_discovered_count} 位单曲反查艺人）` : "";
+      const extraNotes = [];
+      if (data.fuzzy_matched_count > 0) extraNotes.push("已按相似度自动容错查找");
+      if (data.song_discovered_count > 0) extraNotes.push(`含 ${data.song_discovered_count} 位单曲反查艺人`);
+      const extraNote = extraNotes.length ? `（${extraNotes.join("，")}）` : "";
       const baseText = data.capped
-        ? `共匹配 ${data.raw_total} 位，已精选前 ${data.total} 位${songNote}（最多 ${NCM_ARTIST_MAX_RESULTS} 位），当前第 ${data.page} / ${data.total_pages} 页（按名称相似度 → 有专辑优先 → 最早年份老优先排序）`
-        : `共找到 ${data.total} 位相关艺人${songNote}，当前第 ${data.page} / ${data.total_pages} 页（按名称相似度 → 有专辑优先 → 最早年份老优先排序）`;
+        ? `共匹配 ${data.raw_total} 位，已精选前 ${data.total} 位${extraNote}（最多 ${NCM_ARTIST_MAX_RESULTS} 位），当前第 ${data.page} / ${data.total_pages} 页（按名称相似度 → 有专辑优先 → 最早年份老优先排序）`
+        : `共找到 ${data.total} 位相关艺人${extraNote}，当前第 ${data.page} / ${data.total_pages} 页（按名称相似度 → 有专辑优先 → 最早年份老优先排序）`;
       el.classList.remove("hidden");
       if (typeof lateSortCallback === "function") {
         el.innerHTML = `<div class="artist-summary-inline"><span>${escapeHtml(baseText)}</span><button type="button" class="btn btn-secondary btn-xs" id="btnApplyLateArtistSort">↻ 新加载完成的同名艺人排名靠前，点击重排</button></div>`;
@@ -12833,11 +13042,15 @@
           !c.is_id_exact && c.is_song_discovered
             ? `<span class="artist-song-found-badge" title="该艺人未出现在网易云艺人检索中，已通过单曲歌手栏反查其有效主页">单曲反查</span>`
             : "";
+        const fuzzyBadge =
+          !c.is_id_exact && c.is_fuzzy_match
+            ? `<span class="artist-fuzzy-badge" title="原始关键词无精确命中，已通过缩写归一化/容错降级按名称相似度找回">近似匹配</span>`
+            : "";
         const countTitleAttr = c.album_ep_ok && c.album_ep_more ? ` title="${escapeHtml(ARTIST_COUNT_MORE_TIP)}"` : "";
         row.innerHTML = `
           <img src="${escapeHtml(c.avatar)}" alt="" />
           <div class="artist-result-info">
-            <div class="artist-result-name"><span>${escapeHtml(c.name)}</span>${idExactBadge}${songFoundBadge}<span data-role="count"${countTitleAttr} style="font-size:12px;font-weight:400;color:#667085">ID: ${escapeHtml(c.id)} · ${escapeHtml(formatArtistCountTag(c))}</span></div>
+            <div class="artist-result-name"><span>${escapeHtml(c.name)}</span>${idExactBadge}${songFoundBadge}${fuzzyBadge}<span data-role="count"${countTitleAttr} style="font-size:12px;font-weight:400;color:#667085">ID: ${escapeHtml(c.id)} · ${escapeHtml(formatArtistCountTag(c))}</span></div>
             <div class="artist-result-sub" data-role="works">${escapeHtml(formatArtistWorksTag(c))}</div>
             <div class="artist-result-sub"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">打开网易云艺人主页核实 ↗</a></div>
           </div>
