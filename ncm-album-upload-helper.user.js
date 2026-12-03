@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.43
+// @version      2.0.44
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -7239,7 +7239,7 @@
       return { allowed: true, level: "ok", maxSide: 0, targetSide: 600, message: null };
     }
     const maxSide = Math.max(w, h);
-    if (maxSide < 300) {
+    if (maxSide <= 300) {
       return {
         allowed: false,
         level: "blocked",
