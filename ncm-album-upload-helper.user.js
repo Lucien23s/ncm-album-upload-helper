@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.46
+// @version      2.0.47
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -4497,8 +4497,24 @@
     return { arts: [], total: 0 };
   }
 
+  function extractNcmRewriteQuery(resultObj, originalQuery = "") {
+    if (!resultObj || typeof resultObj !== "object") return "";
+    const origLow = String(originalQuery || "").trim().toLowerCase();
+    const rw = resultObj.queryRewriteInfo && String(resultObj.queryRewriteInfo.rewriteQuery || "").trim();
+    if (rw && rw.toLowerCase() !== origLow) return rw;
+    const reminders = resultObj.searchQcReminder && Array.isArray(resultObj.searchQcReminder.qcReminders)
+      ? resultObj.searchQcReminder.qcReminders
+      : [];
+    for (const r of reminders) {
+      const part = String((r && r.qcReminderPart) || "");
+      const m = part.match(/[“"「]([^”"」]+)[”"」]/);
+      if (m && m[1] && m[1].trim().toLowerCase() !== origLow) return m[1].trim();
+    }
+    return "";
+  }
+
   async function fetchNcmSongsPageRaw(query, offset = 0, limit = 50, opts = {}) {
-    if (opts.signal && opts.signal.aborted) return { songs: [], total: 0 };
+    if (opts.signal && opts.signal.aborted) return { songs: [], total: 0, rewriteQuery: "" };
     const body = new URLSearchParams({
       s: query,
       type: "1",
@@ -4506,7 +4522,7 @@
       limit: String(limit),
     }).toString();
     for (const ep of ["/api/cloudsearch/pc", "/api/search/get"]) {
-      if (opts.signal && opts.signal.aborted) return { songs: [], total: 0 };
+      if (opts.signal && opts.signal.aborted) return { songs: [], total: 0, rewriteQuery: "" };
       const data = await ncmApiFetchJson(ep, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -4518,10 +4534,11 @@
         const res = data.result || {};
         const songs = res.songs || [];
         const total = parseInt(res.songCount || songs.length, 10) || 0;
-        if (songs.length || total === 0) return { songs, total };
+        const rewriteQuery = extractNcmRewriteQuery(res, query);
+        if (songs.length || total === 0 || rewriteQuery) return { songs, total, rewriteQuery };
       }
     }
-    return { songs: [], total: 0 };
+    return { songs: [], total: 0, rewriteQuery: "" };
   }
 
   function formatNcmFeaturedSongLabel(songTitle, albumName, pubYear) {
@@ -5038,6 +5055,8 @@
     const directArts = [...p1.arts, ...p2.arts];
     let verifiedSongArts = [];
     let greySongMatches = [];
+    let correctedQuery = "";
+    const correctedDirectArts = [];
 
     if (songPromise) {
       const existingIds = new Set(directArts.map((a) => String((a && a.id) || "")).filter(Boolean));
@@ -5050,19 +5069,37 @@
           : await Promise.race([songPromise, new Promise((resolve) => setTimeout(() => resolve(null), 280))]);
       if (signal && signal.aborted) return null;
 
+      // Layer 1: If NetEase song search returned an official server spell-correction (queryRewriteInfo.rewriteQuery),
+      // feed it straight into type=100 artist search to retrieve ALL corrected artists (e.g. kraftworks -> kraftwerk)!
+      const rwQuery = songRes && songRes.rewriteQuery ? String(songRes.rewriteQuery).trim() : "";
+      if (rwQuery && p1.arts.length < 5 && !(signal && signal.aborted)) {
+        const corrPage = await fetchNcmArtistPageRaw(rwQuery, 0, 100, { signal, timeout: 6000 });
+        if (signal && signal.aborted) return null;
+        if (corrPage && Array.isArray(corrPage.arts) && corrPage.arts.length) {
+          correctedQuery = rwQuery;
+          for (const a of corrPage.arts) {
+            const aid = String((a && a.id) || "");
+            if (!aid || existingIds.has(aid)) continue;
+            existingIds.add(aid);
+            correctedDirectArts.push({ ...a, is_fuzzy_match: true });
+          }
+        }
+      }
+
       if (songRes && Array.isArray(songRes.songs)) {
+        const effectiveSongQuery = correctedQuery || q;
         let allSongs = songRes.songs;
-        let songExt = extractArtistsFromNcmSongs(allSongs, q, existingIds, {
-          broaden: p1.arts.length === 0,
+        let songExt = extractArtistsFromNcmSongs(allSongs, effectiveSongQuery, existingIds, {
+          broaden: p1.arts.length === 0 && correctedDirectArts.length === 0,
           maxArtists: 8,
         });
         // If artist search returned 0 and page 1 of songs found no valid clickable artist, probe page 2 of songs
-        if (p1.arts.length === 0 && !songExt.artists.length && songRes.total > allSongs.length && !(signal && signal.aborted)) {
+        if (p1.arts.length === 0 && correctedDirectArts.length === 0 && !songExt.artists.length && songRes.total > allSongs.length && !(signal && signal.aborted)) {
           const songRes2 = await fetchNcmSongsPageRaw(q, allSongs.length, 50, { signal });
           if (signal && signal.aborted) return null;
           if (songRes2 && Array.isArray(songRes2.songs) && songRes2.songs.length) {
             allSongs = [...allSongs, ...songRes2.songs];
-            songExt = extractArtistsFromNcmSongs(allSongs, q, existingIds, {
+            songExt = extractArtistsFromNcmSongs(allSongs, effectiveSongQuery, existingIds, {
               broaden: true,
               maxArtists: 8,
             });
@@ -5084,6 +5121,7 @@
                 alias: (vd.artist.alias && vd.artist.alias.length ? vd.artist.alias : da.alias) || [],
                 img1v1Url: vd.artist.img1v1Url || vd.artist.picUrl || da.fallbackPic || "",
                 is_song_discovered: true,
+                is_fuzzy_match: !!correctedQuery,
                 featured_works: buildHotSongsFeaturedWorks(vd.hotSongs, da.sampleWorks),
                 earliest_work_year: da.earliestYear || null,
               });
@@ -5095,14 +5133,15 @@
       }
     }
 
-    const initialCombined = [...directArts, ...verifiedSongArts];
+    const rankQuery = correctedQuery || q;
+    const initialCombined = [...directArts, ...correctedDirectArts, ...verifiedSongArts];
     const initialBestSim = initialCombined.length
-      ? Math.max(...initialCombined.slice(0, 12).map((a) => computeArtistNameSimilarity(q, a && a.name, a && a.alias)))
+      ? Math.max(...initialCombined.slice(0, 12).map((a) => computeArtistNameSimilarity(rankQuery, a && a.name, a && a.alias)))
       : 0;
     const fuzzyAddedArts = [];
 
-    // Trigger similarity-based query relaxation ONLY when direct search returned 0 hits or few weak hits (< 0.86)
-    if (!isNumeric && (initialCombined.length === 0 || (initialCombined.length < 5 && initialBestSim < 0.86)) && !(signal && signal.aborted)) {
+    // Layer 2: Trigger client-side query relaxation ONLY when direct + server spell-correction still yielded 0 or few weak hits (< 0.86)
+    if (!isNumeric && !correctedQuery && (initialCombined.length === 0 || (initialCombined.length < 5 && initialBestSim < 0.86)) && !(signal && signal.aborted)) {
       const relaxedQueries = buildNcmFuzzyFallbackQueries(q, 4);
       if (relaxedQueries.length) {
         const seenAllIds = new Set(initialCombined.map((a) => String((a && a.id) || "")).filter(Boolean));
@@ -5173,11 +5212,11 @@
 
     const { list, idExactId } = mergeIdExactAndSearchResults(
       idArt,
-      [...directArts, ...verifiedSongArts, ...fuzzyAddedArts],
-      q,
+      [...directArts, ...correctedDirectArts, ...verifiedSongArts, ...fuzzyAddedArts],
+      rankQuery,
       NCM_ARTIST_MAX_RESULTS
     );
-    const searchTotal = Math.max(p1.total, p2.total, directArts.length);
+    const searchTotal = Math.max(p1.total, p2.total, directArts.length, correctedDirectArts.length);
     const rawTotal = Math.max(searchTotal, list.length);
     const total = list.length;
     const capped = rawTotal > NCM_ARTIST_MAX_RESULTS;
@@ -5191,6 +5230,7 @@
       idExactId,
       songDiscoveredCount: totalSongDiscovered,
       fuzzyMatchedCount: totalFuzzyMatched,
+      correctedQuery,
       greySongMatches,
     };
     setNcmSearchCache(cacheKey, entry);
@@ -5258,9 +5298,10 @@
       }
     }
 
-    const plan = planArtistAlbumFetchBatches(windowCandidates, q, NCM_ARTIST_ALBUM_EP_CACHE);
+    const sortQuery = entry.correctedQuery || q;
+    const plan = planArtistAlbumFetchBatches(windowCandidates, sortQuery, NCM_ARTIST_ALBUM_EP_CACHE);
     const syncPreRankedOrder = () => {
-      const sortedAll = sortNcmArtistCandidates(windowCandidates, q);
+      const sortedAll = sortNcmArtistCandidates(windowCandidates, sortQuery);
       const baseById = new Map(entry.preRanked.slice(start, start + enrichCount).map((b) => [b.id, b]));
       const reorderedBase = sortedAll.map((s) => baseById.get(s.id) || s);
       entry.preRanked.splice(start, enrichCount, ...reorderedBase);
@@ -5300,7 +5341,7 @@
 
     if (signal && signal.aborted) return null;
 
-    const sortedNow = hasPending ? sortNcmArtistCandidates(windowCandidates, q) : syncPreRankedOrder();
+    const sortedNow = hasPending ? sortNcmArtistCandidates(windowCandidates, sortQuery) : syncPreRankedOrder();
     const items = sortedNow.slice(0, ps);
     return {
       items,
@@ -5312,6 +5353,7 @@
       total_pages: totalPages,
       song_discovered_count: entry.songDiscoveredCount || 0,
       fuzzy_matched_count: entry.fuzzyMatchedCount || 0,
+      corrected_query: entry.correctedQuery || "",
       grey_song_matches: entry.greySongMatches || [],
       has_pending_albums: hasPending,
       pendingPromise: hasPending ? allDonePromise : null,
@@ -12995,7 +13037,8 @@
     function renderArtistSummary(data, lateSortCallback = null) {
       const el = $("ncmArtistSummary");
       const extraNotes = [];
-      if (data.fuzzy_matched_count > 0) extraNotes.push("已按相似度自动容错查找");
+      if (data.corrected_query) extraNotes.push(`已按网易云纠错词「${data.corrected_query}」检索`);
+      else if (data.fuzzy_matched_count > 0) extraNotes.push("已按相似度自动容错查找");
       if (data.song_discovered_count > 0) extraNotes.push(`含 ${data.song_discovered_count} 位单曲反查艺人`);
       const extraNote = extraNotes.length ? `（${extraNotes.join("，")}）` : "";
       const baseText = data.capped
