@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.42
+// @version      2.0.43
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -287,10 +287,10 @@
     spotify_client_id: "",
     spotify_client_secret: "",
     source_priority: [...DEFAULT_SOURCE_PRIORITY],
-    cover_stretch_threshold: 1.15,
+    cover_stretch_threshold: 1.2,
     cover_min_size: 600,
-    default_genre: "电子",
-    default_language: "纯音乐",
+    default_genre: "",
+    default_language: "",
     default_title_format: "title_all", // title_all / title_rym / lower / upper
     custom_uppercase_words: "",
     track_number_mode: "per_disc", // per_disc (跨碟重置为1) / continuous (跨碟连续递增)
@@ -332,12 +332,12 @@
     merged.spotify_client_secret = String(merged.spotify_client_secret || "").trim();
     merged.source_priority = normalizeSourcePriority(merged.source_priority);
     const thrCover = parseFloat(merged.cover_stretch_threshold);
-    merged.cover_stretch_threshold = Number.isFinite(thrCover) && thrCover >= 1.0 && thrCover <= 2.0 ? thrCover : 1.15;
+    merged.cover_stretch_threshold = Number.isFinite(thrCover) && thrCover >= 1.0 && thrCover <= 2.0 ? thrCover : 1.2;
     merged.cover_min_size = 600;
     const rawGenre = rawObj && Object.prototype.hasOwnProperty.call(rawObj, "default_genre") ? rawObj.default_genre : DEFAULT_SETTINGS.default_genre;
-    merged.default_genre = rawGenre === "" ? "" : NCM_GENRES.includes(rawGenre) ? rawGenre : "电子";
+    merged.default_genre = rawGenre === "" ? "" : NCM_GENRES.includes(rawGenre) ? rawGenre : "";
     const rawLang = rawObj && Object.prototype.hasOwnProperty.call(rawObj, "default_language") ? rawObj.default_language : DEFAULT_SETTINGS.default_language;
-    merged.default_language = rawLang === "" ? "" : isValidNcmLanguage(rawLang) ? String(rawLang).trim() : "纯音乐";
+    merged.default_language = rawLang === "" ? "" : isValidNcmLanguage(rawLang) ? String(rawLang).trim() : "";
     merged.default_title_format = ["title_all", "title_rym", "lower", "upper"].includes(merged.default_title_format)
       ? merged.default_title_format
       : "title_all";
@@ -7234,11 +7234,40 @@
     });
   }
 
+  function evaluateCoverResolution(w, h) {
+    if (!w || !h) {
+      return { allowed: true, level: "ok", maxSide: 0, targetSide: 600, message: null };
+    }
+    const maxSide = Math.max(w, h);
+    if (maxSide < 300) {
+      return {
+        allowed: false,
+        level: "blocked",
+        maxSide,
+        targetSide: 600,
+        message: `分辨率 ${w}×${h} 低于 300×300，不允许使用`,
+      };
+    }
+    if (maxSide < 600) {
+      return {
+        allowed: true,
+        level: "warn",
+        maxSide,
+        targetSide: 600,
+        message: `分辨率 ${w}×${h} 低于 600×600 基准，建议换用高清封面`,
+      };
+    }
+    return {
+      allowed: true,
+      level: "ok",
+      maxSide,
+      targetSide: maxSide,
+      message: null,
+    };
+  }
+
   function coverSizeWarning(w, h) {
-    if (!w || !h) return null;
-    if (Math.min(w, h) < 500) return `分辨率 ${w}×${h} 明显低于 600×600 基准，建议换用高清封面`;
-    if (Math.min(w, h) < 600) return `分辨率 ${w}×${h} 略低于 600×600，导出时将自动放大至 600×600`;
-    return null;
+    return evaluateCoverResolution(w, h).message;
   }
 
   async function buildLocalCoverCandidate(blob, source, label) {
@@ -7317,7 +7346,12 @@
     const { img, url } = await loadImageFromBlob(blob);
     const ow = img.naturalWidth;
     const oh = img.naturalHeight;
-    const threshold = settings.cover_stretch_threshold || 1.15;
+    const resEval = evaluateCoverResolution(ow, oh);
+    if (!resEval.allowed) {
+      URL.revokeObjectURL(url);
+      throw new Error(resEval.message);
+    }
+    const threshold = settings.cover_stretch_threshold || 1.2;
     const minSize = settings.cover_min_size || 600;
     const ratio = Math.max(ow, oh) / Math.max(1, Math.min(ow, oh));
 
@@ -9182,6 +9216,8 @@
     .cover-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px; }
     .cover-item { border: 2px solid #c7d2fe; border-radius: 8px; overflow: hidden; background: #fff; cursor: pointer; }
     .cover-item.active { border-color: #e60026; box-shadow: 0 0 0 3px rgba(230, 0, 38, 0.14); }
+    .cover-item.disallowed { border-color: #fecaca; background: #fef2f2; opacity: 0.78; cursor: not-allowed; }
+    .cover-item.disallowed .cover-thumb-wrap { filter: grayscale(20%); }
     .cover-thumb-wrap { position: relative; aspect-ratio: 1/1; background: #e0e7ff; border-bottom: 1px solid #c7d2fe; display: flex; align-items: center; justify-content: center; overflow: hidden; }
     .cover-thumb-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; }
     .zoom-btn { position: absolute; right: 6px; bottom: 6px; background: rgba(0,0,0,0.65); color: #fff; border: none; border-radius: 5px; padding: 2px 6px; font-size: 11px; cursor: pointer; }
@@ -9189,6 +9225,13 @@
     .cover-source { font-weight: 700; }
     .cover-dims { color: #667085; }
     .cover-warn { color: #dc2626; font-weight: 600; margin-top: 2px; }
+    .cover-warn-amber { color: #d97706; font-weight: 600; margin-top: 2px; }
+    .cover-warn-red { color: #dc2626; font-weight: 600; margin-top: 2px; }
+    .cover-preview-tip-box {
+      max-width: 300px; margin-bottom: 8px; padding: 6px 9px; border-radius: 7px;
+      background: #f8fafc; border: 1px solid #cbd5e1; color: #475569;
+      font-size: 11.5px; line-height: 1.45;
+    }
     .processed-box {
       width: 100%; max-width: 300px; aspect-ratio: 1/1;
       border: 3px solid #3b82f6; border-radius: 10px; background: #dbeafe;
@@ -9456,7 +9499,7 @@
                 <div class="field">
                   <label>* 语种（可多选，纯音乐/未知/其他三者仅可单选）</label>
                   <div id="albumLangPicker" class="lang-picker">
-                    <input id="fLanguage" type="hidden" value="纯音乐" />
+                    <input id="fLanguage" type="hidden" value="" />
                     <div id="albumLangDisplay" class="lang-display" tabindex="0"></div>
                     <div id="albumLangPopover" class="lang-popover hidden">
                       <div id="albumLangMainPane" class="lang-main-pane"></div>
@@ -9614,14 +9657,16 @@
 
             <!-- Step 3 -->
             <section class="card">
-              <div class="card-header"><h2>③ 封面挑选（点击看原图）& 1:1 智能规范化</h2></div>
+              <div class="card-header" style="margin-bottom:6px;"><h2>③ 封面挑选 & 规范化</h2></div>
+              <div class="sub-hint" style="margin-top:0;margin-bottom:12px;">封面基准尺寸为 600×600，低于基准尺寸一半时不允许使用，略低于时自动拉伸到基准尺寸，高于时则保持原尺寸不变</div>
               <div class="cover-layout">
                 <div>
-                  <div class="sub-hint">已汇聚各平台封面 + 本地文件夹图片 + 音频内嵌封面（基准 600×600）</div>
+                  <div id="coverPoolSourceHint" class="sub-hint hidden">已汇聚各平台封面 + 本地文件夹图片 + 音频内嵌封面，可查看封面原图</div>
                   <div id="coverGrid" class="cover-grid"><div class="empty-cell">暂无封面候选</div></div>
                 </div>
                 <div>
-                  <div class="sub-hint">1:1 上传成品预览</div>
+                  <div class="sub-hint" style="margin-bottom:6px;">1:1 上传成品预览</div>
+                  <div class="cover-preview-tip-box">最终提交时规范为 1:1，系统根据封面尺寸比例自动推荐规范策略（可在设置中调整阈值），也可自行挑选策略</div>
                   <div id="processedCoverBox" class="processed-box"><span class="empty-cell">请在左侧点选一张封面</span></div>
                   <div id="coverModeBtns" class="mode-btns hidden">
                     <button data-mode="auto" type="button" class="btn btn-sm btn-secondary">✨ 自动推荐</button>
@@ -9811,7 +9856,7 @@
             <div class="field"><label>默认曲风</label><select id="sDefaultGenre"></select></div>
             <div class="field"><label>默认语种</label><select id="sDefaultLang"></select></div>
             <div class="field" title="步骤 ③「自动推荐」模式：原图长边÷短边 ≤ 该阈值时自动拉伸 1:1，高于该阈值时自动改用黑/白底留边填充">
-              <label>自动推荐处理策略的封面长宽比阈值（默认 1.15）</label>
+              <label>自动推荐封面规范策略的尺寸比例阈值（默认 1.2）</label>
               <input id="sThreshold" type="number" step="0.01" min="1.0" max="2.0" />
             </div>
             <div class="field">
@@ -9854,7 +9899,7 @@
             </div>
           </div>
           <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【可选，逗号 / 空格 / 换行分隔，作用是在使用 Discogs / RYM 规范化时强制保持全大写，可随全量备份一同导入导出】</div>
-          <textarea id="sCustomUpperWords" rows="2" placeholder="例如：UR KMS EPM R&S"></textarea>
+          <textarea id="sCustomUpperWords" rows="2" placeholder="例如：UR KMS EP R&S"></textarea>
           <div class="divider"></div>
           <div class="label-row" style="margin-bottom:4px;flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -9914,8 +9959,8 @@
       selectedCandidateIdx: 0,
       bestMatchModified: false,
       albumArtists: [],
-      albumLanguages: ["纯音乐"],
-      albumGenres: ["电子"],
+      albumLanguages: [],
+      albumGenres: [],
       tracks: [],
       localFiles: [],
       localFolderName: "",
@@ -10087,7 +10132,7 @@
     function populateSettingsDefaultGenreSelect(selectedGenre) {
       const sel = $("sDefaultGenre");
       if (!sel) return;
-      const val = selectedGenre === "" ? "" : NCM_GENRES.includes(selectedGenre) ? selectedGenre : "电子";
+      const val = selectedGenre === "" ? "" : NCM_GENRES.includes(selectedGenre) ? selectedGenre : "";
       sel.innerHTML =
         `<option value="">（不选择默认选项）</option>` +
         NCM_GENRES.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join("");
@@ -10174,7 +10219,7 @@
     function populateSettingsDefaultLangSelect(selectedLang) {
       const sel = $("sDefaultLang");
       if (!sel) return;
-      const val = selectedLang === "" ? "" : isValidNcmLanguage(selectedLang) ? String(selectedLang).trim() : "纯音乐";
+      const val = selectedLang === "" ? "" : isValidNcmLanguage(selectedLang) ? String(selectedLang).trim() : "";
       const opts = [`<option value="">（不选择默认选项）</option>`].concat(
         NCM_LANGUAGES.map((l) => `<option value="${escapeHtml(l)}">${escapeHtml(l)}</option>`)
       );
@@ -12325,6 +12370,13 @@
         if (cov.width && cov.height) continue;
         try {
           await fetchRemoteCoverBlob(cov);
+          if (state.selectedCover && state.selectedCover.id === cov.id && !evaluateCoverResolution(cov.width, cov.height).allowed) {
+            state.selectedCover = null;
+            state.processedCover = null;
+            $("processedCoverBox").innerHTML = `<span class="empty-cell">请在左侧点选一张封面</span>`;
+            $("coverModeBtns").classList.add("hidden");
+            $("coverMetaInfo").textContent = "";
+          }
           renderCoverPool();
         } catch (_) {}
       }
@@ -12332,17 +12384,24 @@
 
     function renderCoverPool() {
       const grid = $("coverGrid");
+      const srcHint = $("coverPoolSourceHint");
       const all = getAllCovers();
+      if (srcHint) srcHint.classList.toggle("hidden", !all.length);
       if (!all.length) {
         grid.innerHTML = `<div class="empty-cell">暂无封面候选</div>`;
         return;
       }
       grid.innerHTML = "";
       all.forEach((c) => {
+        const resEval = evaluateCoverResolution(c.width, c.height);
+        const disallowed = !resEval.allowed;
         const item = document.createElement("div");
-        item.className = `cover-item ${state.selectedCover && state.selectedCover.id === c.id ? "active" : ""}`;
+        item.className = `cover-item ${!disallowed && state.selectedCover && state.selectedCover.id === c.id ? "active" : ""}${disallowed ? " disallowed" : ""}`;
+        if (disallowed && resEval.message) item.title = resEval.message;
         const dims = c.width && c.height ? `${c.width}×${c.height} (${c.ratio}:1)` : "加载尺寸中...";
         const thumbSrc = c.preview_url || c.url || "";
+        const warnCls = resEval.level === "blocked" ? "cover-warn-red" : "cover-warn-amber";
+        const warnMsg = resEval.message || c.warning || "";
         item.innerHTML = `
           <div class="cover-thumb-wrap">
             ${thumbSrc ? `<img src="${escapeHtml(thumbSrc)}" alt="${escapeHtml(c.source)}" />` : `<span class="sub-hint">加载中</span>`}
@@ -12351,7 +12410,7 @@
           <div class="cover-info">
             <div class="cover-source">${escapeHtml(c.source)}</div>
             <div class="cover-dims">${escapeHtml(dims)}</div>
-            ${c.warning ? `<div class="cover-warn">${escapeHtml(c.warning)}</div>` : ""}
+            ${warnMsg ? `<div class="${warnCls}">${escapeHtml(warnMsg)}</div>` : ""}
           </div>`;
         item.querySelector(".zoom-btn").addEventListener("click", (e) => {
           e.stopPropagation();
@@ -12359,12 +12418,17 @@
           $("lightboxCaption").textContent = `${c.source} · ${c.label || ""} · ${dims}`;
           $("lightboxModal").classList.remove("hidden");
         });
-        item.addEventListener("click", () => selectCover(c, "auto"));
+        if (!disallowed) {
+          item.addEventListener("click", () => selectCover(c, "auto"));
+        }
         grid.appendChild(item);
       });
     }
 
     async function selectCover(cover, mode = "auto") {
+      if (cover && cover.width && cover.height && !evaluateCoverResolution(cover.width, cover.height).allowed) {
+        return;
+      }
       state.selectedCover = cover;
       state.coverMode = mode;
       renderCoverPool();
@@ -12380,11 +12444,17 @@
         const modeLabel = { stretch: "拉伸 1:1", pad_black: "黑底填充", pad_white: "白底填充" }[res.applied_mode] || res.applied_mode;
         const origRatio = Math.max(res.orig_width, res.orig_height) / Math.max(1, Math.min(res.orig_width, res.orig_height));
         const ratioText = res.orig_width !== res.orig_height ? `（长宽比 ${origRatio.toFixed(2)}）` : "";
-        $("coverMetaInfo").innerHTML = `
-          <div>原图：${res.orig_width}×${res.orig_height}${ratioText} → 输出：<strong>${res.final_width}×${res.final_height}</strong>（${modeLabel}）</div>
-          ${res.warning ? `<div class="cover-warn">⚠️ ${escapeHtml(res.warning)}</div>` : ""}`;
+        $("coverMetaInfo").innerHTML = `<div>原图：${res.orig_width}×${res.orig_height}${ratioText} → 输出：<strong>${res.final_width}×${res.final_height}</strong>（${modeLabel}）</div>`;
       } catch (e) {
-        $("processedCoverBox").innerHTML = `<span class="cover-warn">处理失败: ${escapeHtml(e.message)}</span>`;
+        const blocked = cover && cover.width && cover.height && !evaluateCoverResolution(cover.width, cover.height).allowed;
+        if (blocked) {
+          state.selectedCover = null;
+          state.processedCover = null;
+          $("coverModeBtns").classList.add("hidden");
+          $("coverMetaInfo").textContent = "";
+          renderCoverPool();
+        }
+        $("processedCoverBox").innerHTML = `<span class="cover-warn">${blocked ? escapeHtml(e.message) : `处理失败: ${escapeHtml(e.message)}`}</span>`;
       }
     }
 
@@ -13135,9 +13205,9 @@
     function populateSettingsForm(s) {
       $("sDiscogsToken").type = "password";
       $("sDiscogsToken").value = s.discogs_token || "";
-      $("sThreshold").value = s.cover_stretch_threshold || 1.15;
-      populateSettingsDefaultGenreSelect(s.default_genre === "" ? "" : NCM_GENRES.includes(s.default_genre) ? s.default_genre : "电子");
-      populateSettingsDefaultLangSelect(s.default_language === "" ? "" : isValidNcmLanguage(s.default_language) ? s.default_language : "纯音乐");
+      $("sThreshold").value = s.cover_stretch_threshold || 1.2;
+      populateSettingsDefaultGenreSelect(s.default_genre === "" ? "" : NCM_GENRES.includes(s.default_genre) ? s.default_genre : "");
+      populateSettingsDefaultLangSelect(s.default_language === "" ? "" : isValidNcmLanguage(s.default_language) ? s.default_language : "");
       $("sDefaultTitleFormat").value = s.default_title_format || "title_all";
       $("sCustomUpperWords").value = s.custom_uppercase_words || "";
       updateCustomUpperWordsCount();
@@ -13158,10 +13228,10 @@
         spotify_client_id: $("sSpotifyId").value.trim(),
         spotify_client_secret: $("sSpotifySecret").value.trim(),
         source_priority: [...state.settingsPriorityDraft],
-        cover_stretch_threshold: parseFloat($("sThreshold").value) || 1.15,
+        cover_stretch_threshold: parseFloat($("sThreshold").value) || 1.2,
         cover_min_size: 600,
-        default_genre: gVal === "" ? "" : NCM_GENRES.includes(gVal) ? gVal : "电子",
-        default_language: lVal === "" ? "" : isValidNcmLanguage(lVal) ? lVal : "纯音乐",
+        default_genre: gVal === "" ? "" : NCM_GENRES.includes(gVal) ? gVal : "",
+        default_language: lVal === "" ? "" : isValidNcmLanguage(lVal) ? lVal : "",
         default_title_format: $("sDefaultTitleFormat").value || "title_all",
         custom_uppercase_words: $("sCustomUpperWords").value.trim(),
         track_number_mode: $("sTrackNumberMode").value === "continuous" ? "continuous" : "per_disc",
@@ -13217,8 +13287,8 @@
     }
 
     // --- Init Defaults & Event Wiring ---
-    populateSettingsDefaultLangSelect(state.settings.default_language === "" ? "" : isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐");
-    populateSettingsDefaultGenreSelect(state.settings.default_genre === "" ? "" : NCM_GENRES.includes(state.settings.default_genre) ? state.settings.default_genre : "电子");
+    populateSettingsDefaultLangSelect(state.settings.default_language === "" ? "" : isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "");
+    populateSettingsDefaultGenreSelect(state.settings.default_genre === "" ? "" : NCM_GENRES.includes(state.settings.default_genre) ? state.settings.default_genre : "");
 
     state.albumLanguages = state.settings.default_language ? [state.settings.default_language] : [];
     $("fLanguage").value = state.albumLanguages.join(",");
@@ -13467,7 +13537,7 @@
     });
     $("sDefaultLang").addEventListener("change", (e) => {
       if (e.target.value === "__MORE_LANG__") {
-        const prev = state.settings.default_language === "" ? "" : isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "纯音乐";
+        const prev = state.settings.default_language === "" ? "" : isValidNcmLanguage(state.settings.default_language) ? state.settings.default_language : "";
         populateSettingsDefaultLangSelect(prev);
         openLangPickerModal({ type: "settings" }, "all");
       }
