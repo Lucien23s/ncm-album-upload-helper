@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.39
+// @version      2.0.40
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -6901,6 +6901,13 @@
     return parts.length ? `检测到${parts.join("，")}，` : "";
   }
 
+  function classifyOverallMatchBadgeState(rate, hasIssues, threshold = 95) {
+    if (rate >= 100 && !hasIssues) return "perfect";
+    const thr = Number(threshold) || 95;
+    if (rate >= thr) return "good";
+    return "imperfect";
+  }
+
   function isFormMatchingCandidate(formSnap, candidate, expectedDate = "") {
     if (!formSnap || !candidate) return false;
     const normLow = (s) => String(s || "").trim().toLowerCase();
@@ -8804,7 +8811,7 @@
     #tracksBody td { padding: 8px 5px; }
     .tracks-table-wrap { position: relative; overflow-x: auto; }
     .tracks-table { table-layout: fixed; width: 100%; }
-    .tracks-table th { padding: 8px 5px; font-size: 12px; }
+    .tracks-table th { padding: 8px 5px; font-size: 12px; text-align: center; }
     .tracks-table td { padding: 8px 5px; font-size: 12px; }
     .tracks-table select[data-k="file_id"] { width: 100%; max-width: 100%; min-width: 0; font-size: 11.5px; padding: 4px 5px; }
     .tracks-table textarea[data-k="title"] { font-size: 12.5px; padding: 5px 7px; }
@@ -9048,7 +9055,7 @@
     .track-artist-pill.bound { background: #ecfdf3; border-color: #86efac; color: #166534; }
     .track-artist-pill.unlinked { background: #f1f5f9; color: #64748b; }
     .track-artist-pill button { border: none; background: transparent; cursor: pointer; padding: 0 2px; font-size: 11px; }
-    .track-genre-btn { white-space: normal !important; line-height: 1.35; text-align: left; padding: 5px 8px !important; min-height: 30px; width: 100%; justify-content: flex-start; word-break: break-word; }
+    .track-genre-btn { white-space: normal !important; line-height: 1.35; text-align: center; padding: 5px 8px !important; min-height: 30px; width: 100%; justify-content: center; word-break: break-word; }
     .track-title-cell { display: flex; align-items: center; gap: 4px; width: 100%; }
     .track-title-cell textarea { flex: 1; min-width: 0; }
     .track-title-drop-btn {
@@ -9076,6 +9083,7 @@
 
     .match-summary-badge { position: relative; display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
     .match-summary-badge.perfect { background: #ecfdf3; color: #15803d; border: 1px solid #86efac; }
+    .match-summary-badge.good { background: #eff6ff; color: #1d4ed8; border: 1px solid #93c5fd; cursor: help; }
     .match-summary-badge.imperfect { background: #fff7ed; color: #c2410c; border: 1px solid #fdba74; cursor: help; }
     .match-summary-badge.neutral { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; cursor: help; }
     .tooltip-wrap { position: relative; display: inline-flex; align-items: center; gap: 4px; cursor: help; white-space: nowrap; }
@@ -9350,8 +9358,9 @@
                 </div>
               </div>
               <div id="preImportBar" class="pre-import-bar">
+                <input id="audioFolderInput" type="file" webkitdirectory multiple class="hidden" />
                 <button id="btnPrePickFolder" type="button" class="btn btn-secondary btn-sm">📁 提前导入本地音频文件夹（智能寻版）</button>
-                <span id="preImportHint" class="pre-import-hint">可选：提前导入后检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 无需重复导入</span>
+                <span id="preImportHint" class="pre-import-hint">可选：导入本地音频后，检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 自动同步曲目匹配</span>
                 <button id="btnClearPreImport" type="button" class="btn btn-ghost btn-xs hidden">✕ 清除本地参考</button>
               </div>
               <div class="search-bar search-bar-labeled">
@@ -9519,14 +9528,9 @@
             <section class="card">
               <div class="card-header">
                 <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-                  <h2>② 导入本地音频文件夹 & 曲目匹配（支持分碟与单曲艺人）</h2>
+                  <h2>② 曲目匹配</h2>
                   <span id="overallMatchBadge" class="match-summary-badge hidden"></span>
                 </div>
-              </div>
-              <div class="search-bar">
-                <input id="audioFolderInput" type="file" webkitdirectory multiple class="hidden" />
-                <button id="btnPickFolder" type="button" class="btn btn-primary">📁 选择本地音频文件夹并智能匹配</button>
-                <span id="pickedFolderLabel" class="sub-hint" style="margin:0;">直接弹出系统资源管理器选择文件夹，自动识别分碟 / 音频属性标签 / 内嵌封面与无损校验</span>
               </div>
               <div id="noRefSelectedWarn" class="no-ref-selected-warn">⚠️ 当前未导入本地音频，请选择本地音频文件夹！</div>
               <div id="tracklistSourceBar" class="tracklist-source-bar">
@@ -9573,7 +9577,7 @@
                     </tr>
                   </thead>
                   <tbody id="tracksBody">
-                    <tr><td colspan="11" class="empty-cell">请先在步骤 ① 选用版本，或点击上方「选择本地音频文件夹」</td></tr>
+                    <tr><td colspan="11" class="empty-cell">请先在步骤 ① 选用版本，或导入本地音频文件夹</td></tr>
                   </tbody>
                 </table>
                 <div id="trackSplitOverlay" class="track-split-overlay hidden">
@@ -9692,24 +9696,6 @@
           <div id="oversizedBlockList" class="oversized-block-list"></div>
           <div style="margin-top:16px;display:flex;justify-content:flex-end;">
             <button id="btnCloseOversizedBlock" type="button" class="btn btn-primary">返回修正</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- No Reference Tracklist Import Warning Modal -->
-    <div id="noRefTracklistModal" class="modal hidden">
-      <div class="modal-shell" style="max-width:500px;">
-        <button type="button" class="modal-close-outer" id="closeNoRefTracklistModal">✕</button>
-        <div class="modal-content">
-          <div class="modal-header"><h3 style="color:#b45309;">⚠️ 未获取参考曲目列表</h3></div>
-          <p style="margin:0 0 8px;font-size:14px;font-weight:600;color:#1f2430;">未获取参考曲目列表，确定要直接导入文件夹吗？</p>
-          <p style="margin:0;font-size:12px;color:#64748b;line-height:1.55;">
-            如果继续直接导入，将直接依据本地音频的标签 / 文件名生成曲目表，匹配度一栏将显示为 <strong>无法匹配</strong>（仍会正常检测无损格式、支持格式与 500MB 上限；后续若在步骤 ① 补选资料来源，仍可自动重新智能匹配）。
-          </p>
-          <div style="margin-top:16px;display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap;">
-            <button id="btnCancelNoRefImport" type="button" class="btn btn-primary">返回先检索资料</button>
-            <button id="btnConfirmNoRefImport" type="button" class="btn btn-secondary">无视警告，直接导入文件夹</button>
           </div>
         </div>
       </div>
@@ -10719,8 +10705,6 @@
       const btn = $("btnPrePickFolder");
       const hint = $("preImportHint");
       const clearBtn = $("btnClearPreImport");
-      const step2Btn = $("btnPickFolder");
-      const step2Lbl = $("pickedFolderLabel");
       if (!bar || !btn || !hint) return;
 
       if (state.localFiles && state.localFiles.length) {
@@ -10737,21 +10721,13 @@
         const detectedPhrase = formatDetectedAlbumArtistPhrase(p);
         bar.classList.add("active");
         btn.textContent = "🔄 更换本地参考文件夹";
-        hint.textContent = `✅ 已载入文件夹「${fName}」：${detectedPhrase}曲目数量为 ${p.trackCount} 首（${p.discCount} 碟 · ${losslessStr}${tagStr}）— 检索时自动比对全平台与 Discogs 多版本推荐最佳匹配（步骤 ② 已同步，无需重导）`;
+        hint.textContent = `✅ 已载入文件夹「${fName}」：${detectedPhrase}曲目数量为 ${p.trackCount} 首（${p.discCount} 碟 · ${losslessStr}${tagStr}）— 检索时自动比对全平台与 Discogs 多版本推荐最佳匹配`;
         if (clearBtn) clearBtn.classList.remove("hidden");
-        if (step2Btn) step2Btn.textContent = "🔄 更换本地音频文件夹";
-        if (step2Lbl) {
-          step2Lbl.textContent = `✅ 已载入文件夹「${fName}」：${detectedPhrase}曲目数量为 ${state.localFiles.length} 首，${state.localCovers.length} 张本地/内嵌封面${
-            state.hasReferenceTracklist ? "（已自动复用步骤 ① 提前导入的音频）" : "（无参考曲目表，匹配度显示为「无法匹配」；在步骤 ① 检索后将自动匹配）"
-          }`;
-        }
       } else {
         bar.classList.remove("active");
         btn.textContent = "📁 提前导入本地音频文件夹（智能寻版）";
-        hint.textContent = "可选：提前导入后检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 无需重复导入";
+        hint.textContent = "可选：导入本地音频后，检索将自动比对全平台与 Discogs 多版本（防风控深扫）并推荐最佳匹配，步骤 ② 自动同步曲目匹配";
         if (clearBtn) clearBtn.classList.add("hidden");
-        if (step2Btn) step2Btn.textContent = "📁 选择本地音频文件夹并智能匹配";
-        if (step2Lbl) step2Lbl.textContent = "直接弹出系统资源管理器选择文件夹，自动识别分碟 / 音频属性标签 / 内嵌封面与无损校验";
       }
     }
 
@@ -11525,7 +11501,7 @@
         badge.classList.add("hidden");
         return;
       }
-      badge.classList.remove("hidden", "perfect", "imperfect", "neutral");
+      badge.classList.remove("hidden", "perfect", "good", "imperfect", "neutral");
       if (info.unableToMatch) {
         badge.classList.add(info.issues.length ? "imperfect" : "neutral");
         badge.innerHTML = info.issues.length
@@ -11540,9 +11516,18 @@
             </div>`;
         return;
       }
-      if (info.rate >= 100 && !info.issues.length) {
+      const badgeState = classifyOverallMatchBadgeState(info.rate, info.issues.length > 0, state.settings.match_warn_threshold);
+      if (badgeState === "perfect") {
         badge.classList.add("perfect");
         badge.innerHTML = "✅ 整体匹配度：100%（全部无损）";
+      } else if (badgeState === "good") {
+        badge.classList.add("good");
+        badge.innerHTML = `
+          整体匹配度：${info.rate}%（悬停看明细）
+          <div class="tooltip-box">
+            <div style="font-weight:700;margin-bottom:4px;">未达 100% 原因（含无损校验）：</div>
+            ${info.issues.map((x) => `<div>• ${escapeHtml(x)}</div>`).join("")}
+          </div>`;
       } else {
         badge.classList.add("imperfect");
         badge.innerHTML = `
@@ -11806,7 +11791,7 @@
           .map(
             (d) => `
           <div class="title-diff-row">
-            <span>• <strong>${escapeHtml(d.label)}</strong>：本地「${escapeHtml(d.localTitle)}」 → 参考「${escapeHtml(d.refTitle)}」（相似度 ${d.simPct}%）</span>
+            <span>• <strong>${escapeHtml(d.label)}</strong>：本地「${escapeHtml(d.localTitle)}」 是否更改为 参考「${escapeHtml(d.refTitle)}」？（相似度 ${d.simPct}%）</span>
             <span class="seg-switch seg-switch-sm" role="group" aria-label="拼写差异处理">
               <button type="button" class="seg-btn ${d.usingRef ? "active" : ""}" data-td-idx="${d.idx}" data-td-choice="ref" title="采用在线参考曲目名">更改</button>
               <button type="button" class="seg-btn ${d.usingLocal ? "active seg-neutral" : ""}" data-td-idx="${d.idx}" data-td-choice="local" title="保留本地音频曲目名">不更改</button>
@@ -13615,33 +13600,11 @@
       renderCoverPool();
     });
 
-    $("btnPickFolder").addEventListener("click", () => {
-      state.pendingFolderPickOrigin = "step2";
-      if (!state.hasReferenceTracklist && !state.localFiles.length) {
-        $("noRefTracklistModal").classList.remove("hidden");
-        return;
-      }
-      $("audioFolderInput").click();
-    });
-    $("btnCancelNoRefImport").addEventListener("click", () => {
-      $("noRefTracklistModal").classList.add("hidden");
-      if ($("searchAlbum")) {
-        $("searchAlbum").scrollIntoView({ behavior: "smooth", block: "center" });
-        setTimeout(() => $("searchAlbum").focus(), 200);
-      }
-    });
-    $("btnConfirmNoRefImport").addEventListener("click", () => {
-      $("noRefTracklistModal").classList.add("hidden");
-      state.pendingFolderPickOrigin = "step2";
-      $("audioFolderInput").click();
-    });
     $("audioFolderInput").addEventListener("change", async (e) => {
       const files = e.target.files;
       if (!files || !files.length) return;
-      const origin = state.pendingFolderPickOrigin || "step2";
-      $("btnPickFolder").disabled = true;
+      const origin = state.pendingFolderPickOrigin || "step1";
       $("btnPrePickFolder").disabled = true;
-      $("pickedFolderLabel").textContent = `正在扫描 ${files.length} 个文件（解析音频属性标签与内嵌封面）...`;
       $("preImportHint").textContent = `正在扫描 ${files.length} 个本地文件（解析标签、时长与内嵌封面）...`;
       $("audioWarnings").classList.add("hidden");
       try {
@@ -13718,7 +13681,6 @@
         alert("扫描本地文件夹失败：" + err.message);
         renderPreImportBar();
       } finally {
-        $("btnPickFolder").disabled = false;
         $("btnPrePickFolder").disabled = false;
         e.target.value = "";
       }
@@ -14039,7 +14001,7 @@
       if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
     });
 
-    const modalIds = ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "langPickerModal", "subtitlePresetModal", "unlinkedWarnModal", "oversizedBlockModal", "noRefTracklistModal"];
+    const modalIds = ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "langPickerModal", "subtitlePresetModal", "unlinkedWarnModal", "oversizedBlockModal"];
     $("closeLightbox").addEventListener("click", () => $("lightboxModal").classList.add("hidden"));
     $("closeArtistModal").addEventListener("click", closeArtistModal);
     $("closeSettingsModal").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
@@ -14048,7 +14010,6 @@
     $("closeSubtitlePresetModal").addEventListener("click", () => $("subtitlePresetModal").classList.add("hidden"));
     $("closeUnlinkedWarnModal").addEventListener("click", () => $("unlinkedWarnModal").classList.add("hidden"));
     $("closeOversizedBlockModal").addEventListener("click", () => $("oversizedBlockModal").classList.add("hidden"));
-    $("closeNoRefTracklistModal").addEventListener("click", () => $("noRefTracklistModal").classList.add("hidden"));
 
     modalIds.forEach((id) => {
       const el = $(id);
