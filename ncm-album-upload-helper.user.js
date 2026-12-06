@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.49
+// @version      2.0.50
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -1160,10 +1160,10 @@
     const month = parseInt(m[2], 10);
     const day = parseInt(m[3], 10);
     if (year < 1850 || year > 2100) {
-      return { valid: false, error: `发行年份 ${year} 超出合理范围（1850–2100）。` };
+      return { valid: false, error: `发行年份 ${year} 超出合理范围（1850-2100）。` };
     }
     if (month < 1 || month > 12) {
-      return { valid: false, error: `发行时间 “${s}” 的月份 ${m[2]} 不合法（有效范围 01–12）。` };
+      return { valid: false, error: `发行时间 “${s}” 的月份 ${m[2]} 不合法（有效范围 01-12）。` };
     }
     const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
     const daysInMonth = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -1681,7 +1681,7 @@
       .map((s) => String(s || "").trim())
       .filter(Boolean);
     const fmts = (data.formats || []).map((f) => f.name).filter(Boolean).join("/");
-    const truncNote = sanitized.truncatedTracks > 0 ? `已截断前 ${DISCOGS_MAX_TRACKS} 首防卡死（原 ${sanitized.origTrackCount} 首）` : "";
+    const truncNote = sanitized.truncatedTracks > 0 ? `仅展示前 ${DISCOGS_MAX_TRACKS} 首（共 ${sanitized.origTrackCount} 首）` : "";
     const note = [editionNote, data.country || "", fmts, relDate, truncNote].filter(Boolean).join(" · ");
 
     const detailObj = {
@@ -2276,6 +2276,9 @@
       for (let i = 0; i < probeQueue.length; i++) {
         const entry = probeQueue[i];
         if (!entry.id || seenIds.has(entry.id)) continue;
+        if (i >= maxResults && typeof localContext.isStillActive === "function" && !localContext.isStillActive()) {
+          break;
+        }
         // Hard anti-rate-limit guard: keep a safety margin of 4 requests before hitting 0
         if (i > 0 && rateRemaining !== null && rateRemaining <= 4) {
           probeStats.stoppedByRateLimit = true;
@@ -2313,7 +2316,7 @@
         if (typeof localContext.onProgress === "function") {
           const bestSoFar = probed.reduce((m, x) => Math.max(m, (x._local_eval && x._local_eval.matchRate) || 0), 0);
           localContext.onProgress(
-            `Discogs 防风控深度比对中（已比对 ${probeStats.probedCount}/${probeQueue.length} 版，共索引 ${probeStats.indexedVersions} 版，当前最高匹配 ${bestSoFar}%）...`
+            `Discogs 多版本比对中（已比对 ${probeStats.probedCount}/${probeQueue.length} 版，共索引 ${probeStats.indexedVersions} 版，当前最高匹配 ${bestSoFar}%）...`
           );
         }
 
@@ -2393,7 +2396,7 @@
     try {
       if (mRel) {
         if (isDiscogsReleaseBlocked(mRel[1])) {
-          return [null, "该 Discogs 条目属于已知超大数据量畸形页面，为防止浏览器卡死已跳过解析"];
+          return [null, "该 Discogs 条目数据异常，暂不支持解析"];
         }
         const det = await fetchDiscogsReleaseDetail(mRel[1], headers, true, "直链解析", false, { allowOversized: true });
         return det ? [det, null] : [null, `无法获取 Discogs Release ${mRel[1]}`];
@@ -3190,7 +3193,7 @@
         const code = resp ? resp.status : "err";
         return [
           [],
-          `MusicBrainz 服务器繁忙/限流 (HTTP ${code}，已自动重试 5 次；共享代理 IP 较易触发，可点上方「MusicBrainz」标签单独重试)`,
+          `MusicBrainz 服务器繁忙 (HTTP ${code}，可点上方「MusicBrainz」标签单独重试)`,
         ];
       }
       let rels = ((safeJsonParse(resp.text) || {}).releases || []).slice();
@@ -3254,7 +3257,7 @@
         mbid = rels[0].id;
       }
       const det = await fetchMbReleaseDetail(mbid);
-      if (!det) return [null, "获取 MusicBrainz 专辑详情失败（服务器繁忙/限流，请稍后重试）"];
+      if (!det) return [null, "获取 MusicBrainz 专辑详情失败（服务器繁忙，请稍后重试）"];
       det.edition_note = ["直链解析", det.edition_note].filter(Boolean).join(" · ");
       return [det, null];
     } catch (e) {
@@ -3802,6 +3805,13 @@
     return ["专辑", "Album"];
   }
 
+  function formatDeezerHttpError(status, bodyText = "") {
+    if (status === 403) {
+      return "Deezer 拒绝访问 (HTTP 403，当前代理节点或地区不可用，可尝试切换欧美等支持地区节点)";
+    }
+    return `Deezer 搜索失败 (HTTP ${status})`;
+  }
+
   async function deezerGet(path, preferEnglish = true) {
     const headers = preferEnglish ? { "Accept-Language": "en-US,en;q=0.9" } : {};
     return gmRequest(`https://api.deezer.com${path}`, {
@@ -3811,14 +3821,25 @@
     });
   }
 
-  async function fetchDeezerAlbumDetail(albumId, preferEnglish = true, notePrefix = "") {
+  async function fetchDeezerAlbumDetail(albumId, preferEnglish = true, notePrefix = "", opts = {}) {
     const [albResp, trkResp] = await Promise.all([
       deezerGet(`/album/${albumId}`, preferEnglish),
       deezerGet(`/album/${albumId}/tracks?limit=100`, preferEnglish).catch(() => ({ status: 0, text: "" })),
     ]);
-    if (albResp.status !== 200) return null;
+    if (albResp.status !== 200) {
+      if (opts && opts.withError) return { detail: null, error: formatDeezerHttpError(albResp.status, albResp.text) };
+      return null;
+    }
     const dj = safeJsonParse(albResp.text);
-    if (!dj || dj.error || !dj.title) return null;
+    if (!dj || dj.error || !dj.title) {
+      if (opts && opts.withError) {
+        return {
+          detail: null,
+          error: dj && dj.error ? `Deezer 错误: ${dj.error.message || dj.error.code}` : "获取 Deezer 专辑详情失败",
+        };
+      }
+      return null;
+    }
 
     const tj = trkResp.status === 200 ? safeJsonParse(trkResp.text) : null;
     const rawTrackList = (tj && Array.isArray(tj.data) && tj.data.length ? tj.data : (dj.tracks && dj.tracks.data)) || [];
@@ -3856,7 +3877,7 @@
     const coverUrl = upgradeDeezerCoverUrl(dj.cover_xl || dj.cover_big || dj.cover_medium || null);
     const canonicalUrl = String(dj.link || `https://www.deezer.com/album/${albumId}`).trim();
 
-    return {
+    const detailObj = {
       platform: "Deezer",
       platform_id: String(dj.id || albumId),
       url: canonicalUrl,
@@ -3876,6 +3897,7 @@
       tracks,
       cover_url: coverUrl,
     };
+    return opts && opts.withError ? { detail: detailObj, error: null } : detailObj;
   }
 
   async function searchDeezer(album, artist, maxResults = 2, localProfile = null) {
@@ -3886,7 +3908,7 @@
     const results = [];
     try {
       const resp = await deezerGet(`/search/album?q=${encodeURIComponent(q)}&limit=10`, preferEnglish);
-      if (resp.status !== 200) return [[], `Deezer 搜索失败 (HTTP ${resp.status})`];
+      if (resp.status !== 200) return [[], formatDeezerHttpError(resp.status, resp.text)];
       const sj = safeJsonParse(resp.text);
       if (!sj || sj.error) return [[], sj && sj.error ? `Deezer 错误: ${sj.error.message || sj.error.code}` : null];
 
@@ -3927,9 +3949,9 @@
     const m = raw.match(/deezer\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?album\/(\d+)/i);
     if (!m) return [null, "无法识别 Deezer 专辑链接（需含 deezer.com/album/数字ID）"];
     try {
-      const det = await fetchDeezerAlbumDetail(m[1], true, "直链解析");
-      if (!det) return [null, "获取 Deezer 专辑详情失败"];
-      return [det, null];
+      const res = await fetchDeezerAlbumDetail(m[1], true, "直链解析", { withError: true });
+      if (!res || !res.detail) return [null, (res && res.error) || "获取 Deezer 专辑详情失败"];
+      return [res.detail, null];
     } catch (e) {
       return [null, `解析 Deezer 链接异常: ${e.message}`];
     }
@@ -5729,6 +5751,88 @@
       }
     });
     return list;
+  }
+
+  function collectMissingRequiredFields(payload, opts = {}) {
+    const p = payload || {};
+    const missing = [];
+    if (!String(p.title || "").trim()) {
+      missing.push({ key: "title", label: "专辑名", detail: "请填写专辑名称", scrollTarget: "title" });
+    }
+    if (!String(p.album_type || "").trim()) {
+      missing.push({ key: "type", label: "类型", detail: "请选择专辑类型", scrollTarget: "type" });
+    }
+    if (!String(p.company || "").trim()) {
+      missing.push({
+        key: "company",
+        label: "发行公司",
+        detail: "请填写发行公司 / 厂牌（无厂牌可点击「对无厂牌发行一键填入 No Label」）",
+        scrollTarget: "company",
+      });
+    }
+    if (!String(p.release_date || "").trim()) {
+      missing.push({
+        key: "date",
+        label: "发行时间",
+        detail: "请填写完整发行日期（YYYY-MM-DD，如 1992-11-09）",
+        scrollTarget: "date",
+      });
+    }
+    const langs = normalizeLanguageList(p.languages || p.language, []);
+    if (!langs.length) {
+      missing.push({ key: "language", label: "语种", detail: "请至少选择一个专辑语种", scrollTarget: "language" });
+    }
+    const artists = Array.isArray(p.artists) ? p.artists.filter((a) => a && String(a.name || "").trim()) : [];
+    if (!artists.length) {
+      missing.push({
+        key: "artists",
+        label: "专辑艺人",
+        detail: "请至少添加一位专辑艺人（或勾选 Various Artists）",
+        scrollTarget: "artists",
+      });
+    }
+    const sources = Array.isArray(p.sources) ? p.sources.map((s) => String(s || "").trim()).filter(Boolean) : [];
+    if (!sources.length) {
+      missing.push({ key: "sources", label: "资料来源", detail: "请至少填写一条资料来源链接", scrollTarget: "sources" });
+    }
+    const tracks = Array.isArray(p.tracks) ? p.tracks : [];
+    if (!tracks.length) {
+      missing.push({
+        key: "tracks",
+        label: "曲目列表",
+        detail: "请先在步骤 ① 选用版本或导入本地音频文件夹",
+        scrollTarget: "audio",
+      });
+    } else {
+      const untitledCount = tracks.filter((t) => !String((t && t.title) || "").trim()).length;
+      if (untitledCount > 0) {
+        missing.push({
+          key: "track_titles",
+          label: "单曲名称",
+          detail: `有 ${untitledCount} 首曲目尚未填写歌曲名`,
+          scrollTarget: "audio",
+        });
+      }
+      if (!tracks.some((t) => !!(t && t._file))) {
+        missing.push({
+          key: "audio_files",
+          label: "本地音频文件",
+          detail: "尚未导入或绑定任何本地音频文件，请先导入本地音频文件夹",
+          scrollTarget: "audio",
+        });
+      }
+    }
+    if (!p.coverFile) {
+      missing.push({
+        key: "cover",
+        label: "专辑封面",
+        detail: opts.hasSelectedCover
+          ? "已选封面尚未完成规范化或不符合尺寸要求，请在步骤 ③ 重新选择可用封面"
+          : "尚未选择专辑封面，请在步骤 ③ 点选一张可用封面",
+        scrollTarget: "cover",
+      });
+    }
+    return missing;
   }
 
   function renumberTracks(tracks, mode = "per_disc") {
@@ -7653,6 +7757,56 @@
     };
   }
 
+  function reconcileSearchResultWithLocalState(
+    data,
+    currentLocalFiles,
+    priorityOrder = DEFAULT_SOURCE_PRIORITY,
+    trackNumberMode = "per_disc",
+    startedLocalRev = 0,
+    currentLocalRev = 0
+  ) {
+    const rawList = Array.isArray(data && data.candidates) ? data.candidates.slice() : [];
+    const hasCurrentLocal = Array.isArray(currentLocalFiles) && currentLocalFiles.length > 0;
+    if (!hasCurrentLocal) {
+      const cleaned = rawList.filter((c) => !(c && c._discogs_extra_best));
+      cleaned.forEach((c) => {
+        if (!c) return;
+        delete c._local_eval;
+        delete c._is_best_local_match;
+      });
+      return {
+        candidates: cleaned,
+        bestLocal: null,
+        discogsProbeStats: null,
+        hasActiveLocal: false,
+        droppedExtraBest: cleaned.length !== rawList.length,
+      };
+    }
+
+    const sameRevision = startedLocalRev === currentLocalRev;
+    if (sameRevision && data && data.best_local_match && data.best_local_match.bestIdx >= 0) {
+      return {
+        candidates: rawList,
+        bestLocal: data.best_local_match,
+        discogsProbeStats: data.discogs_probe_stats || null,
+        hasActiveLocal: true,
+        droppedExtraBest: false,
+      };
+    }
+
+    const baseList = sameRevision ? rawList : rawList.filter((c) => !(c && c._discogs_extra_best));
+    const bestLocal = baseList.length
+      ? pickBestCandidateForLocal(baseList, currentLocalFiles, priorityOrder, trackNumberMode)
+      : null;
+    return {
+      candidates: baseList,
+      bestLocal,
+      discogsProbeStats: sameRevision ? (data && data.discogs_probe_stats) || null : null,
+      hasActiveLocal: true,
+      droppedExtraBest: baseList.length !== rawList.length,
+    };
+  }
+
   function getFileRelativePath(file) {
     return String((file && (file._relPath || file.webkitRelativePath || file.name)) || "");
   }
@@ -8811,7 +8965,7 @@
                   const cb = proto.__ncmHelperOnRetry;
                   if (typeof cb === "function") cb(ncmUploadRetryCount);
                   else if (typeof activeAutofillLogFn === "function") {
-                    activeAutofillLogFn(`  [防卡顿] 网易云分片上传卡住，已自动触发换节点重试（第 ${ncmUploadRetryCount} 次）`);
+                    activeAutofillLogFn(`  网络响应较慢，正在重新上传当前分片（第 ${ncmUploadRetryCount} 次）...`);
                   }
                 } catch (_) {}
                 try {
@@ -8911,7 +9065,7 @@
             note.textContent =
               sec < 15
                 ? `正在上传裁剪后的封面… ${sec} 秒`
-                : `网易云图片服务器较慢，已等待 ${sec} 秒，请勿重复点“确定”`;
+                : `网易云图片服务器响应较慢，已等待 ${sec} 秒，请稍候`;
           };
           timer = setInterval(tick, 500);
           tick();
@@ -8994,7 +9148,7 @@
           stallLogged = true;
           logFn(
             pctMatch[1] === "22"
-              ? "  封面上传停留在 22% 已超过 15 秒，正在等待网易云图片服务器响应（卡死将自动换节点重试）..."
+              ? "  封面上传停留在 22% 已超过 15 秒，正在等待网易云图片服务器响应..."
               : `  封面上传停留在 ${btnTxt} 已超过 15 秒，网易云服务器较慢，请稍候...`
           );
         }
@@ -9036,14 +9190,14 @@
       }
       if (!slowLogged && Date.now() - confirmStarted >= 12000) {
         slowLogged = true;
-        logFn("  裁剪后封面正在上传中，请稍候（已锁定防重复提交）...");
+        logFn("  裁剪后封面正在上传中，请稍候...");
       }
       // Only retry once if NetEase reported an explicit error and our busy guard released
       const freshErr = getVisibleAntMessages(document).find((msg) => !confirmErrorsBefore.has(msg));
       if (freshErr && modal.dataset.ncmCropBusy !== "1" && !retriedOnce) {
         retriedOnce = true;
         confirmErrorsBefore.add(freshErr);
-        logFn(`  裁剪封面上传提示（${freshErr}），1 秒后自动重试确认一次...`);
+        logFn(`  裁剪封面上传提示（${freshErr}），正在重新确认...`);
         await sleep(1000);
         if (!modal.isConnected || !isElVisible(modal)) {
           logFn("已自动确认「编辑专辑照片」1:1 裁剪弹窗");
@@ -9188,7 +9342,6 @@
     if (intercepted) {
       return { ok: true, how: interceptHow };
     }
-    logFn(`  [诊断] 点击「批量上传歌曲」(<${batchBtn.tagName.toLowerCase()}>.${String(batchBtn.className || "").slice(0, 40)}) 未触发 file input 拦截`);
     return { ok: false, how: "" };
   }
 
@@ -9253,12 +9406,7 @@
       return songInputs[discIdx - 1] || null;
     };
 
-    const allPageFiles = Array.from(document.querySelectorAll('input[type="file"]'));
-    const songFileInputs = Array.from(document.querySelectorAll('#songs input[type="file"]'));
     let directInput = findDiscAudioInput();
-    logFn(
-      `  [诊断] 按钮=<${batchBtn.tagName.toLowerCase()}>, 直连控件=${directInput ? `有(accept=${directInput.accept || "空"})` : "无"}, #songs内file=${songFileInputs.length}, 全页file=${allPageFiles.length}(${allPageFiles.map((i) => i.accept || "空").join("|")})`
-    );
 
     let mode = directInput ? "direct" : "intercept";
     const uploadedTracks = [];
@@ -9280,7 +9428,7 @@
         await sleep(250);
         // On first track, verify a row actually appeared; if not, auto-fallback to batch button interception!
         if (uploadedTracks.length === 0 && !added) {
-          logFn("  [提示] 直连控件注入后表格未新增行，自动改用「批量上传歌曲」点击拦截重试...");
+          logFn("  正在切换方式继续上传歌曲...");
           mode = "intercept";
           const res = await injectAudioViaBatchButton(batchBtn, t._file, logFn);
           injected = res.ok;
@@ -9499,7 +9647,7 @@
     ncmUploadRetryCount = 0;
     activeAutofillLogFn = log;
     try {
-      log("开始直接在当前日常 Edge 页面自动填表（零风控，顺序填完基础信息再传歌曲）...", 5);
+      log("开始自动填表，按顺序填写基础信息并上传封面与歌曲...", 5);
 
     // 1. Basic metadata BEFORE audio upload so tracks inherit Artist / Language / Genre automatically
     const okTitle = await fillNcmTextField("专辑名", payload.title, ["albumName"]);
@@ -9795,6 +9943,14 @@
     .cand-link-spacer { display: block; height: 15px; width: 1px; pointer-events: none; }
     .cand-center-cell { text-align: center !important; }
     #candidatesWrap > .data-table > thead > tr > th { text-align: center; }
+    #candidatesWrap > .data-table > thead > tr > th,
+    #candidatesWrap > .data-table > tbody > tr:not(.cand-tracks-row) > td {
+      border-right: 1px solid #e8ecf2;
+    }
+    #candidatesWrap > .data-table > thead > tr > th:last-child,
+    #candidatesWrap > .data-table > tbody > tr > td:last-child {
+      border-right: none;
+    }
     .field-err-hint { margin-top: 4px; font-size: 12px; color: #dc2626; font-weight: 600; line-height: 1.4; }
     .input-invalid { border-color: #ef4444 !important; background: #fef2f2 !important; }
     .modal-sec-title { font-weight: 700; margin: 6px 0 2px; color: #9a3412; }
@@ -10800,8 +10956,8 @@
       <div class="modal-shell" style="max-width:580px;">
         <button type="button" class="modal-close-outer" id="closeOversizedBlockModal">✕</button>
         <div class="modal-content">
-          <div class="modal-header"><h3 style="color:#dc2626;">⛔ 禁止自动填表：请先修正以下强校验问题</h3></div>
-          <p style="margin:0 0 10px;font-size:13px;color:#475467;">以下问题违反网易云音乐硬性规则，<strong>不允许无视警告</strong>，必须修正后才能自动填表：</p>
+          <div class="modal-header"><h3 style="color:#dc2626;">⛔ 无法开始自动填表：请先完善以下必填项或修正问题</h3></div>
+          <p style="margin:0 0 10px;font-size:13px;color:#475467;">以下项目为必填项或违反网易云上传规则，完善并修正后即可自动填表：</p>
           <div id="oversizedBlockList" class="oversized-block-list"></div>
           <div style="margin-top:16px;display:flex;justify-content:flex-end;">
             <button id="btnCloseOversizedBlock" type="button" class="btn btn-primary">返回修正</button>
@@ -10867,7 +11023,7 @@
             <label id="subtitlePresetLabel">请输入名称</label>
             <input id="subtitlePresetInput" type="text" placeholder="例如：穿越火线" />
           </div>
-          <div id="subtitlePresetPreview" class="preset-preview-box">预览：—</div>
+          <div id="subtitlePresetPreview" class="preset-preview-box">预览：-</div>
           <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px;">
             <button id="btnCancelSubtitlePreset" type="button" class="btn btn-secondary btn-sm">取消</button>
             <button id="btnConfirmSubtitlePreset" type="button" class="btn btn-primary btn-sm">确认填入</button>
@@ -11020,6 +11176,8 @@
       albumGenres: [],
       tracks: [],
       localFiles: [],
+      localAudioRev: 0,
+      searchSeq: 0,
       localFolderName: "",
       localFolderWarnings: [],
       localProfile: null,
@@ -11805,13 +11963,25 @@
       });
     }
 
-    function buildCurrentLocalContext(onProgress = null) {
+    function buildCurrentLocalContext(onProgress = null, searchSeq = null) {
       if (!state.localFiles || !state.localFiles.length) return null;
+      const capturedRev = state.localAudioRev;
+      const isStillActive = () =>
+        state.localFiles.length > 0 &&
+        state.localAudioRev === capturedRev &&
+        (searchSeq === null || state.searchSeq === searchSeq);
+      const guardedProgress =
+        typeof onProgress === "function"
+          ? (msg) => {
+              if (isStillActive()) onProgress(msg);
+            }
+          : null;
       return {
         files: state.localFiles,
         profile: state.localProfile || buildLocalAudioProfile(state.localFiles, state.localFolderName),
         trackNumberMode: state.settings.track_number_mode || "per_disc",
-        onProgress,
+        onProgress: guardedProgress,
+        isStillActive,
       };
     }
 
@@ -11836,7 +12006,7 @@
         const detectedPhrase = formatDetectedAlbumArtistPhrase(p);
         bar.classList.add("active");
         btn.textContent = "🔄 更换本地音频文件夹";
-        hint.textContent = `✅ 已载入文件夹「${fName}」：${detectedPhrase}曲目数量为 ${p.trackCount} 首（${p.discCount} 碟 · ${losslessStr}${tagStr}）— 检索时自动比对全平台与 Discogs 多版本推荐最佳匹配`;
+        hint.textContent = `✅ 已载入文件夹「${fName}」：${detectedPhrase}曲目数量为 ${p.trackCount} 首（${p.discCount} 碟 · ${losslessStr}${tagStr}） - 检索时自动比对全平台与 Discogs 多版本推荐最佳匹配`;
         if (clearBtn) clearBtn.classList.remove("hidden");
       } else {
         bar.classList.remove("active");
@@ -11887,17 +12057,12 @@
         );
       }
       if (discogsStats && discogsStats.enabled && discogsStats.probedCount > 0) {
-        const stopTxt = discogsStats.earlyStopped
-          ? "（高分命中已早停）"
-          : discogsStats.stoppedByRateLimit
-          ? "（触发限流安全线已提前收束）"
-          : "";
         subParts.push(
-          `Discogs 索引 ${discogsStats.indexedVersions}/${discogsStats.totalVersions} 个版本，防风控深度比对 ${discogsStats.probedCount} 版${stopTxt}（标准展示前 3 版；若最佳版本在第 3 版之后，已额外追加至表格末尾）。`
+          `Discogs 共索引 ${discogsStats.indexedVersions}/${discogsStats.totalVersions} 个版本，已比对 ${discogsStats.probedCount} 版（默认展示前 3 版；若最佳版本在第 3 版之后，已额外追加至表格末尾）。`
         );
       }
       if (!isLow && !c.is_first_release && state.candidates.some((x) => x.is_first_release)) {
-        subParts.push("💡 当前最匹配版本并非首版；如需沿用首版发行日期或厂牌，可在上方「首版」行单点对应字段旁的「用」混搭。");
+        subParts.push("💡 当前最匹配版本并非首版；如需沿用首版发行日期或厂牌，可在上方「首版」行单点对应字段旁的「选」混搭。");
       }
 
       const contentNote =
@@ -11909,7 +12074,7 @@
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <div>
             <strong>${isLow ? "⚠️ 智能寻版最高匹配偏低：" : "🏆 智能寻版最佳推荐："}</strong>${escapeHtml(c.platform)}${c.edition_note ? `（${escapeHtml(c.edition_note)}）` : ""}
-            &nbsp;—&nbsp; 匹配度 <strong>${ev.contentMatchRate}%</strong>${escapeHtml(contentNote)}
+            &nbsp;-&nbsp; 匹配度 <strong>${ev.contentMatchRate}%</strong>${escapeHtml(contentNote)}
           </div>
           ${
             isCurrent
@@ -11970,14 +12135,26 @@
       st.state = "loading";
       renderPlatformStatuses();
 
+      const startedLocalRev = state.localAudioRev;
       try {
         const localCtx = buildCurrentLocalContext((msg) => {
           $("searchStatus").textContent = msg;
         });
         const retryRes = await retrySinglePlatform(platform, album, artist, state.settings, localCtx);
         const [items, err, extraStats] = retryRes;
-        if (platform === "Discogs" && extraStats) state.discogsProbeStats = extraStats;
-        const list = Array.isArray(items) ? items : [];
+        const stillSameLocal = state.localFiles.length > 0 && state.localAudioRev === startedLocalRev;
+        if (platform === "Discogs") {
+          state.discogsProbeStats = stillSameLocal && extraStats ? extraStats : null;
+        }
+        let list = Array.isArray(items) ? items : [];
+        if (!state.localFiles.length) {
+          list = list.filter((c) => !(c && c._discogs_extra_best));
+          list.forEach((c) => {
+            if (!c) return;
+            delete c._local_eval;
+            delete c._is_best_local_match;
+          });
+        }
         if (err && !list.length) {
           st.state = "error";
           st.message = err;
@@ -12076,25 +12253,48 @@
       const artist = $("searchArtist").value.trim();
       if (!album) { alert("请输入专辑名"); return; }
       state.lastSearchQuery = { album, artist };
+      const searchSeq = (state.searchSeq = (state.searchSeq || 0) + 1);
+      const startedLocalRev = state.localAudioRev;
       const localCtx = buildCurrentLocalContext((msg) => {
         $("searchStatus").textContent = msg;
-      });
+      }, searchSeq);
       $("btnSearch").disabled = true;
       $("searchStatus").textContent = localCtx
-        ? `正在并发检索全平台，并结合本地 ${localCtx.profile.trackCount} 首音频对 Discogs 多版本防风控深度比对...`
+        ? `正在并发检索全平台，并结合本地 ${localCtx.profile.trackCount} 首音频比对 Discogs 多版本...`
         : "正在并发检索 Discogs、Bandcamp、Spotify、YouTube Music、Apple Music（全区服）、Deezer、MusicBrainz...";
       $("platformStatusBar").classList.add("hidden");
       $("searchErrors").classList.add("hidden");
       $("bestMatchBanner").classList.add("hidden");
       try {
         const data = await aggregateMetadata(album, artist, state.settings, localCtx);
-        state.candidates = data.candidates;
+        if (state.searchSeq !== searchSeq) return;
+        const reconciled = reconcileSearchResultWithLocalState(
+          data,
+          state.localFiles,
+          state.settings.source_priority,
+          state.settings.track_number_mode || "per_disc",
+          startedLocalRev,
+          state.localAudioRev
+        );
+        state.candidates = reconciled.candidates;
         state.hasSearchedMetadata = true;
-        state.discogsProbeStats = data.discogs_probe_stats || null;
+        state.discogsProbeStats = reconciled.discogsProbeStats;
         state.expandedCandTracks.clear();
         state.platformStatuses = data.platform_statuses || [];
-        state.webCovers = data.covers;
-        if (localCtx) state.referenceTracklistInfo = null;
+        if (reconciled.droppedExtraBest) {
+          const rebuiltCovers = [];
+          const seenCov = new Set();
+          state.candidates.forEach((c, i) => {
+            if (!c.cover_url || seenCov.has(c.cover_url)) return;
+            seenCov.add(c.cover_url);
+            const item = buildCoverItemFromCandidate(c, i);
+            if (item) rebuiltCovers.push(item);
+          });
+          state.webCovers = rebuiltCovers;
+        } else {
+          state.webCovers = data.covers;
+        }
+        if (reconciled.hasActiveLocal) state.referenceTracklistInfo = null;
 
         renderExtCheckMenu();
         renderPlatformStatuses();
@@ -12103,11 +12303,14 @@
         renderAlbumDescMenu();
         renderCandidates();
         updateDateResolutionInfo(null);
-        if (data.recommended_sources.length) $("fSources").value = data.recommended_sources.join("\n");
+        const recSources = reconciled.droppedExtraBest
+          ? chooseRecommendedSources(state.candidates, state.settings.source_priority)
+          : data.recommended_sources;
+        if (recSources.length) $("fSources").value = recSources.join("\n");
 
         if (state.candidates.length) {
-          const bestLocal = data.best_local_match;
-          if (localCtx && bestLocal && bestLocal.bestIdx >= 0) {
+          const bestLocal = reconciled.bestLocal;
+          if (reconciled.hasActiveLocal && bestLocal && bestLocal.bestIdx >= 0) {
             const bestCand = state.candidates[bestLocal.bestIdx];
             // Do NOT auto-overwrite final form/tracks; only annotate the best match in table & banner so user stays in full control!
             state.selectedCandidateIdx = -1;
@@ -12117,7 +12320,7 @@
             renderPreImportBar();
             $("searchStatus").textContent = bestLocal.bestEval.isLowConfidence
               ? `共找到 ${state.candidates.length} 个候选版本，但所有版本与本地音频匹配度均过低（最高仅 ${bestLocal.bestEval.contentMatchRate}%），请谨慎核对后再手动选用。`
-              : `共找到 ${state.candidates.length} 个候选版本，已在列表中标注最佳匹配：${bestCand.platform}（曲目内容匹配 ${bestLocal.bestEval.contentMatchRate}%），请按需点「全选用」或单字段「用」。`;
+              : `共找到 ${state.candidates.length} 个候选版本，已在列表中标注最佳匹配：${bestCand.platform}（曲目内容匹配 ${bestLocal.bestEval.contentMatchRate}%），请按需点「全选用」或单字段「选」。`;
           } else {
             applyCandidate(0, data.date_resolution?.final_date);
             renderBestMatchBanner(null, null);
@@ -12130,10 +12333,11 @@
         renderCoverPool();
         probeWebCovers();
       } catch (e) {
+        if (state.searchSeq !== searchSeq) return;
         $("searchStatus").textContent = "检索失败：" + e.message;
         showSearchErrors([e.message]);
       } finally {
-        $("btnSearch").disabled = false;
+        if (state.searchSeq === searchSeq) $("btnSearch").disabled = false;
       }
     }
 
@@ -12392,7 +12596,7 @@
       }
       $("candidatesWrap").classList.remove("hidden");
       body.innerHTML = "";
-      const cellWithUse = (valHtml, field, enabled = true, btnText = "用", btnTitle = "仅选用此字段", nowrap = false) =>
+      const cellWithUse = (valHtml, field, enabled = true, btnText = "选", btnTitle = "仅选用此字段", nowrap = false) =>
         `<div class="cand-cell${nowrap ? " nowrap" : ""}"><div class="cand-cell-val${nowrap ? " cand-nowrap" : ""}">${valHtml}</div>${
           enabled ? `<button type="button" class="field-use-btn" data-use="${field}" title="${escapeHtml(btnTitle)}">${escapeHtml(btnText)}</button>` : ""
         }</div>`;
@@ -12407,7 +12611,7 @@
           ? `<div class="cand-cell nowrap"><span class="cand-cell-val cand-nowrap">${trackCount} 首</span><button type="button" class="field-use-btn${isExpanded ? " active" : ""}" data-toggle-tracks="${idx}" title="${isExpanded ? "收起曲目列表" : "展开查看曲目列表"}">${isExpanded ? "收起 ▴" : "展开 ▾"}</button><button type="button" class="field-use-btn" data-use="tracks" title="仅选用此版本的曲目列表">选用</button></div>`
           : `<span style="color:#94a3b8;">0 首</span>`;
         let matchRowHtml = "";
-        if (c._local_eval && c._local_eval.valid) {
+        if (state.localFiles.length > 0 && c._local_eval && c._local_eval.valid) {
           const ev = c._local_eval;
           const durTxt = ev.avgDurationDiffSec !== null ? ` · Δ${ev.avgDurationDiffSec}s` : "";
           const shownRate = ev.contentMatchRate != null ? ev.contentMatchRate : ev.matchRate;
@@ -12432,9 +12636,9 @@
           <td><strong>${escapeHtml(c.platform)}</strong><div style="font-size:11px;color:#667085">${escapeHtml(c.edition_note || "")}</div>${matchRowHtml}</td>
           <td>${cellWithUse(escapeHtml(c.title || "-"), "title", !!c.title)}</td>
           <td>${cellWithUse(escapeHtml((c.artists || []).join(", ") || "-"), "artists", !!(c.artists && c.artists.length))}</td>
-          <td class="cand-nowrap">${cellWithUse(escapeHtml(c.release_date || "-"), "release_date", !!c.release_date, "用", "仅选用此字段", true)}</td>
+          <td class="cand-nowrap">${cellWithUse(escapeHtml(c.release_date || "-"), "release_date", !!c.release_date, "选", "仅选用此字段", true)}</td>
           <td>${cellWithUse(escapeHtml(c.label || "-"), "label", !!c.label)}</td>
-          <td class="cand-type-cell">${cellWithUse(typeValHtml, "release_type", !!c.release_type, "用", "仅选用此字段", false)}</td>
+          <td class="cand-type-cell">${cellWithUse(typeValHtml, "release_type", !!c.release_type, "选", "仅选用此字段", false)}</td>
           <td class="cand-nowrap">${tracksCellHtml}</td>
           <td class="cand-nowrap cand-center-cell">${linkCellHtml}</td>
           <td class="cand-nowrap cand-center-cell"><button type="button" class="btn btn-secondary btn-xs" data-use-all="1">全选用</button></td>`;
@@ -12669,7 +12873,7 @@
         blocks.push(
           `<div>⛔ 检测到 ${oversized.length} 首曲目绑定的单音频超过网易云 500MB 硬性限制，请先剪切音频后重新导入（未处理前禁止自动填表）：</div>` +
             oversized
-              .map((x) => `<div style="font-weight:500;margin-top:3px;">• ${escapeHtml(x.scope)} — ${escapeHtml(x.file_name)}（${escapeHtml(x.size_text)} &gt; 500 MB）</div>`)
+              .map((x) => `<div style="font-weight:500;margin-top:3px;">• ${escapeHtml(x.scope)} - ${escapeHtml(x.file_name)}（${escapeHtml(x.size_text)} &gt; 500 MB）</div>`)
               .join("")
         );
       }
@@ -12677,7 +12881,7 @@
         blocks.push(
           `<div style="${oversized.length ? "margin-top:8px;" : ""}">⛔ 检测到 ${unsupported.length} 首曲目绑定了网易云不支持的音频格式（仅支持 FLAC / WAV / APE / MP3 / M4A），请先转码为 FLAC 或 WAV（未处理前禁止自动填表）：</div>` +
             unsupported
-              .map((x) => `<div style="font-weight:500;margin-top:3px;">• ${escapeHtml(x.scope)} — ${escapeHtml(x.file_name)}（不支持格式 ${escapeHtml(x.ext)}）</div>`)
+              .map((x) => `<div style="font-weight:500;margin-top:3px;">• ${escapeHtml(x.scope)} - ${escapeHtml(x.file_name)}（不支持格式 ${escapeHtml(x.ext)}）</div>`)
               .join("")
         );
       }
@@ -13662,7 +13866,7 @@
         const idExactBadge = c.is_id_exact ? `<span class="artist-id-exact-badge">ID 精准匹配</span>` : "";
         const fuzzyBadge =
           !c.is_id_exact && c.is_fuzzy_match
-            ? `<span class="artist-fuzzy-badge" title="原始关键词无精确命中，已通过缩写归一化/容错降级按名称相似度找回">近似匹配</span>`
+            ? `<span class="artist-fuzzy-badge" title="按名称相似度自动匹配">近似匹配</span>`
             : "";
         const countTitleAttr = c.album_ep_ok && c.album_ep_more ? ` title="${escapeHtml(ARTIST_COUNT_MORE_TIP)}"` : "";
         row.innerHTML = `
@@ -13953,9 +14157,7 @@
 
     function startAutofill() {
       const title = $("fTitle").value.replace(/[\r\n]+/g, " ").trim();
-      if (!title) { alert("请先填写专辑名"); return; }
       const albumLangs = normalizeLanguageList(state.albumLanguages, []);
-      if (!albumLangs.length) { alert("请至少选择一个专辑语种"); return; }
       const albumGenres = state.albumGenres.slice(0, MAX_NCM_GENRES);
       const isVA = $("fIsVA").checked;
       const payload = {
@@ -13966,7 +14168,7 @@
         artists: state.albumArtists,
         company: $("fCompany").value.trim(),
         release_date: $("fDate").value.trim(),
-        language: albumLangs[0],
+        language: albumLangs[0] || "",
         languages: albumLangs,
         genres: albumGenres,
         description: $("fDesc").value.trim(),
@@ -13984,7 +14186,7 @@
           return {
             ...t,
             artists: mergedArt,
-            language: trLangs[0],
+            language: trLangs[0] || "",
             languages: trLangs,
             genres: trGenres,
             _custom_artists: isVA ? mergedArt.length > 0 : !artistListsEqual(mergedArt, state.albumArtists),
@@ -13998,15 +14200,24 @@
       };
 
       // Hard blocks (强校验，不允许无视警告):
-      // 1) Release date strict YYYY-MM-DD + calendar/leap-year validity
-      // 2) Single audio file > 500MB
-      // 3) Audio format unsupported by NetEase (must be FLAC / WAV / APE / MP3 / M4A)
+      // 1) All required metadata, tracks/audio, and cover must be filled
+      // 2) Release date strict YYYY-MM-DD + calendar/leap-year validity
+      // 3) Single audio file > 500MB
+      // 4) Audio format unsupported by NetEase (must be FLAC / WAV / APE / MP3 / M4A)
       const dateCheck = validateDateInputUI(true);
+      const missingRequired = collectMissingRequiredFields(payload, { hasSelectedCover: !!state.selectedCover });
+      const hasInvalidNonEmptyDate = !!(payload.release_date && !dateCheck.valid);
       const oversized = collectOversizedTracks(payload.tracks);
       const unsupportedAudio = collectUnsupportedAudioTracks(payload.tracks);
-      if (!dateCheck.valid || oversized.length || unsupportedAudio.length) {
+      if (missingRequired.length || hasInvalidNonEmptyDate || oversized.length || unsupportedAudio.length) {
         const blockHtml = [];
-        if (!dateCheck.valid) {
+        if (missingRequired.length) {
+          blockHtml.push(`<div class="modal-sec-title danger">📋 必填资料尚未完善（共 ${missingRequired.length} 项）</div>`);
+          missingRequired.forEach((m) => {
+            blockHtml.push(`<div>• <strong>${escapeHtml(m.label)}</strong>：${escapeHtml(m.detail)}</div>`);
+          });
+        }
+        if (hasInvalidNonEmptyDate) {
           blockHtml.push(`<div class="modal-sec-title danger">📅 发行时间不合法</div>`);
           blockHtml.push(`<div>• ${escapeHtml(dateCheck.error)}</div>`);
         }
@@ -14022,7 +14233,11 @@
             blockHtml.push(`<div>• <strong>${escapeHtml(x.scope)}</strong>：${escapeHtml(x.file_name)}（不支持 <strong>${escapeHtml(x.ext)}</strong>，请先转码为 FLAC 或 WAV）</div>`);
           });
         }
-        state.hardBlockScrollTarget = !dateCheck.valid ? "date" : "audio";
+        state.hardBlockScrollTarget = missingRequired.length
+          ? missingRequired[0].scrollTarget
+          : hasInvalidNonEmptyDate
+          ? "date"
+          : "audio";
         $("oversizedBlockList").innerHTML = blockHtml.join("");
         $("oversizedBlockModal").classList.remove("hidden");
         return;
@@ -14445,6 +14660,9 @@
       $("fRemark").value = "";
 
       // Step 2: tracks & local audio
+      state.searchSeq = (state.searchSeq || 0) + 1;
+      state.localAudioRev = (state.localAudioRev || 0) + 1;
+      $("btnSearch").disabled = false;
       state.tracks = [];
       state.hasReferenceTracklist = false;
       state.referenceTracklistInfo = null;
@@ -14723,6 +14941,7 @@
     $("btnClearPreImport").addEventListener("click", () => {
       const hadLocalSelected =
         state.selectedCover && state.localCovers.some((c) => c.id === state.selectedCover.id);
+      state.localAudioRev = (state.localAudioRev || 0) + 1;
       state.localFiles = [];
       state.localFolderName = "";
       state.localFolderWarnings = [];
@@ -14730,6 +14949,9 @@
       state.localCovers = [];
       state.hasScannedAudio = false;
       state.discogsProbeStats = null;
+      if ($("btnSearch") && $("btnSearch").disabled) {
+        $("searchStatus").textContent = "已取消本地音频参考，正在继续检索全平台资料...";
+      }
       $("audioWarnings").classList.add("hidden");
       $("audioWarnings").innerHTML = "";
       if (hadLocalSelected) {
@@ -14776,11 +14998,17 @@
       $("btnPrePickFolder").disabled = true;
       $("preImportHint").textContent = `正在扫描 ${files.length} 个本地文件（解析标签、时长与内嵌封面）...`;
       $("audioWarnings").classList.add("hidden");
+      const scanRev = state.localAudioRev;
       try {
         const res = await scanLocalFolderFiles(files, state.hasReferenceTracklist ? state.tracks : []);
+        if (state.localAudioRev !== scanRev) {
+          renderPreImportBar();
+          return;
+        }
         const refFile = files.find((f) => getFileRelativePath(f).includes("/")) || files[0];
         const firstRel = getFileRelativePath(refFile);
         const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : "已选目录";
+        state.localAudioRev = (state.localAudioRev || 0) + 1;
         state.localFiles = res.files;
         state.localFolderName = folderName;
         state.localFolderWarnings = Array.isArray(res.folder_warnings) ? res.folder_warnings : [];
@@ -15215,9 +15443,22 @@
 
     $("btnCloseOversizedBlock").addEventListener("click", () => {
       $("oversizedBlockModal").classList.add("hidden");
-      if (state.hardBlockScrollTarget === "date") {
-        $("fDate").scrollIntoView({ behavior: "smooth", block: "center" });
-        setTimeout(() => $("fDate").focus(), 200);
+      const scrollMap = {
+        title: { el: $("fTitle"), focus: true },
+        type: { el: $("fType"), focus: true },
+        company: { el: $("fCompany"), focus: true },
+        date: { el: $("fDate"), focus: true },
+        language: { el: $("albumLangDisplay"), focus: true },
+        artists: { el: $("newArtistInput"), focus: true },
+        sources: { el: $("fSources"), focus: true },
+        cover: { el: $("coverGrid"), focus: false },
+      };
+      const mapped = scrollMap[state.hardBlockScrollTarget];
+      if (mapped && mapped.el) {
+        mapped.el.scrollIntoView({ behavior: "smooth", block: "center" });
+        if (mapped.focus && typeof mapped.el.focus === "function") {
+          setTimeout(() => mapped.el.focus(), 200);
+        }
         return;
       }
       const target = $("oversizedAudioBanner") && !$("oversizedAudioBanner").classList.contains("hidden")
