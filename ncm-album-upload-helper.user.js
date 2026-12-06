@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.48
+// @version      2.0.49
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
 // @match        https://music.163.com/#/wiki/add-album*
+// @match        https://music.163.com/artist*
+// @match        https://music.163.com/#/artist*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -35,6 +37,82 @@
 
 (function () {
   "use strict";
+
+  function parseNcmArtistPageId(pathname, search) {
+    if (!/^\/artist\/?$/.test(String(pathname || ""))) return "";
+    try {
+      const id = String(new URLSearchParams(search || "").get("id") || "").trim();
+      return /^\d+$/.test(id) && Number(id) > 0 ? id : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function mountArtistPageUploadShortcut(artistId) {
+    if (!artistId || typeof document === "undefined") return;
+    const BTN_ID = "ncm-helper-artist-upload-btn";
+    const place = () => {
+      if (document.getElementById(BTN_ID)) return true;
+      const wikiLink = Array.from(document.querySelectorAll("a")).find((a) =>
+        /补充或修改艺人资料/.test(a.textContent || "")
+      );
+      const host = wikiLink || document.getElementById("artist-name");
+      if (!host) return false;
+      const link = document.createElement("a");
+      link.id = BTN_ID;
+      link.href = `https://music.163.com/#/wiki/add-album?artistId=${artistId}`;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "＋ 直接上传专辑";
+      link.title = "网易云音乐专辑上传助手：跳过两步跳转，直接在新标签页打开该艺人的专辑上传页";
+      Object.assign(link.style, {
+        display: "inline-block",
+        marginLeft: "10px",
+        padding: "1px 10px",
+        border: "1px solid #d43c33",
+        borderRadius: "12px",
+        color: "#d43c33",
+        background: "transparent",
+        fontSize: "12px",
+        lineHeight: "20px",
+        textDecoration: "none",
+        whiteSpace: "nowrap",
+        verticalAlign: "middle",
+        transition: "background 0.15s, color 0.15s",
+      });
+      link.addEventListener("mouseenter", () => {
+        link.style.background = "#d43c33";
+        link.style.color = "#fff";
+      });
+      link.addEventListener("mouseleave", () => {
+        link.style.background = "transparent";
+        link.style.color = "#d43c33";
+      });
+      const liRow = wikiLink && wikiLink.closest ? wikiLink.closest("li") : null;
+      if (liRow && liRow.parentNode) {
+        const item = document.createElement("li");
+        item.className = liRow.className;
+        link.style.marginLeft = "0";
+        item.appendChild(link);
+        liRow.insertAdjacentElement("afterend", item);
+      } else {
+        host.insertAdjacentElement("afterend", link);
+      }
+      return true;
+    };
+    if (place()) return;
+    const deadline = Date.now() + 15000;
+    const timer = setInterval(() => {
+      if (place() || Date.now() > deadline) clearInterval(timer);
+    }, 500);
+  }
+
+  // On artist pages (/artist?id=...), only inject the quick upload button and exit immediately.
+  const artistPageId = parseNcmArtistPageId(location.pathname, location.search);
+  if (artistPageId) {
+    mountArtistPageUploadShortcut(artistPageId);
+    return;
+  }
 
   // NetEase loads the actual upload form inside iframe#g_iframe at /wiki/add-album.
   // Run only inside the frame that hosts the form so we have direct DOM access to the React form.
@@ -1496,16 +1574,85 @@
     return resp;
   }
 
-  async function fetchDiscogsReleaseDetail(releaseId, headers, isFirst, editionNote, abortOn429 = false) {
+  // Known malformed Discogs releases that match almost every search and freeze browsers
+  // (e.g. 360-500 KB all-Unicode titles or 6666-track entries).
+  const DISCOGS_BLOCKED_RELEASE_IDS = new Set(["23116274", "29235688", "29948101"]);
+  const DISCOGS_MAX_TITLE_LEN = 300;
+  const DISCOGS_MAX_TRACKS = 400;
+  const DISCOGS_MAX_NOTES_LEN = 20000;
+
+  function isDiscogsReleaseBlocked(releaseId) {
+    return DISCOGS_BLOCKED_RELEASE_IDS.has(String(releaseId || "").trim());
+  }
+
+  function truncateUnicodeText(text, maxLen, keepChars = 120) {
+    if (typeof text !== "string" || text.length <= maxLen) return { text, truncated: false };
+    return {
+      text: `${Array.from(text.slice(0, maxLen + 100)).slice(0, keepChars).join("")}…`,
+      truncated: true,
+    };
+  }
+
+  function sanitizeDiscogsReleaseData(raw) {
+    if (!raw || typeof raw !== "object") {
+      return { blocked: false, oversized: false, truncatedTracks: 0, origTrackCount: 0, data: null };
+    }
+    if (isDiscogsReleaseBlocked(raw.id)) {
+      return { blocked: true, oversized: true, truncatedTracks: 0, origTrackCount: 0, data: null };
+    }
+    const copy = { ...raw };
+    let oversized = false;
+    let truncatedTracks = 0;
+    let origTrackCount = 0;
+
+    if (typeof copy.title === "string") {
+      const t = truncateUnicodeText(copy.title, DISCOGS_MAX_TITLE_LEN, 120);
+      if (t.truncated) {
+        copy.title = t.text;
+        oversized = true;
+      }
+    }
+    if (typeof copy.notes === "string" && copy.notes.length > DISCOGS_MAX_NOTES_LEN) {
+      copy.notes = `${Array.from(copy.notes.slice(0, DISCOGS_MAX_NOTES_LEN + 100)).slice(0, DISCOGS_MAX_NOTES_LEN).join("")}…`;
+    }
+    if (Array.isArray(copy.tracklist)) {
+      origTrackCount = copy.tracklist.length;
+      let tl = copy.tracklist;
+      if (tl.length > DISCOGS_MAX_TRACKS) {
+        truncatedTracks = tl.length - DISCOGS_MAX_TRACKS;
+        tl = tl.slice(0, DISCOGS_MAX_TRACKS);
+        oversized = true;
+      }
+      copy.tracklist = tl.map((tr) => {
+        if (!tr || typeof tr !== "object") return tr;
+        if (typeof tr.title === "string") {
+          const tt = truncateUnicodeText(tr.title, DISCOGS_MAX_TITLE_LEN, 120);
+          if (tt.truncated) {
+            oversized = true;
+            return { ...tr, title: tt.text };
+          }
+        }
+        return tr;
+      });
+    }
+    return { blocked: false, oversized, truncatedTracks, origTrackCount, data: copy };
+  }
+
+  async function fetchDiscogsReleaseDetail(releaseId, headers, isFirst, editionNote, abortOn429 = false, opts = {}) {
+    if (isDiscogsReleaseBlocked(releaseId)) {
+      return abortOn429 ? { detail: null, status: 0, rateRemaining: null } : null;
+    }
     const resp = await discogsGet(`https://api.discogs.com/releases/${releaseId}`, headers, abortOn429 ? 0 : 2, abortOn429);
     const rateRemaining = parseDiscogsRateRemaining(resp && resp.headers);
     if (!resp || resp.status !== 200) {
       return abortOn429 ? { detail: null, status: resp ? resp.status : 0, rateRemaining } : null;
     }
-    const data = safeJsonParse(resp.text);
-    if (!data) {
+    const rawData = safeJsonParse(resp.text);
+    const sanitized = sanitizeDiscogsReleaseData(rawData);
+    if (sanitized.blocked || !sanitized.data || (sanitized.oversized && !(opts && opts.allowOversized))) {
       return abortOn429 ? { detail: null, status: resp.status, rateRemaining } : null;
     }
+    const data = sanitized.data;
 
     const artistMeta = (data.artists || [])
       .map((a) => ({
@@ -1534,7 +1681,8 @@
       .map((s) => String(s || "").trim())
       .filter(Boolean);
     const fmts = (data.formats || []).map((f) => f.name).filter(Boolean).join("/");
-    const note = [editionNote, data.country || "", fmts, relDate].filter(Boolean).join(" · ");
+    const truncNote = sanitized.truncatedTracks > 0 ? `已截断前 ${DISCOGS_MAX_TRACKS} 首防卡死（原 ${sanitized.origTrackCount} 首）` : "";
+    const note = [editionNote, data.country || "", fmts, relDate, truncNote].filter(Boolean).join(" · ");
 
     const detailObj = {
       platform: "Discogs",
@@ -1930,7 +2078,7 @@
   }
 
   function rankStandaloneDiscogsReleases(releases) {
-    const list = (releases || []).filter((r) => r && Number(r.id) > 0);
+    const list = (releases || []).filter((r) => r && Number(r.id) > 0 && !isDiscogsReleaseBlocked(r.id));
     return list.slice().sort((a, b) => {
       const scoreRel = (r) => {
         const fmt = Array.isArray(r.format) ? r.format.join(" ") : String(r.format || "");
@@ -2003,7 +2151,7 @@
       }
 
       const masterIds = discoverDiscogsMasterIds(items, album, artist);
-      const releases = items.filter((it) => it.type === "release");
+      const releases = items.filter((it) => it && it.type === "release" && !isDiscogsReleaseBlocked(it.id));
 
       if (!hasLocal) {
         for (const mid of masterIds.slice(0, 2)) {
@@ -2244,7 +2392,10 @@
     }
     try {
       if (mRel) {
-        const det = await fetchDiscogsReleaseDetail(mRel[1], headers, true, "直链解析");
+        if (isDiscogsReleaseBlocked(mRel[1])) {
+          return [null, "该 Discogs 条目属于已知超大数据量畸形页面，为防止浏览器卡死已跳过解析"];
+        }
+        const det = await fetchDiscogsReleaseDetail(mRel[1], headers, true, "直链解析", false, { allowOversized: true });
         return det ? [det, null] : [null, `无法获取 Discogs Release ${mRel[1]}`];
       }
       const { ranked, status } = await fetchDiscogsMasterOrderedVersions(mMas[1], headers);
@@ -2256,7 +2407,9 @@
         top.id,
         headers,
         true,
-        top.isMain ? "首版 (Master主版直链)" : "首版 (Master直链解析)"
+        top.isMain ? "首版 (Master主版直链)" : "首版 (Master直链解析)",
+        false,
+        { allowOversized: true }
       );
       return det ? [det, null] : [null, "无法获取 Discogs 首版详情"];
     } catch (e) {
@@ -7500,6 +7653,68 @@
     };
   }
 
+  function getFileRelativePath(file) {
+    return String((file && (file._relPath || file.webkitRelativePath || file.name)) || "");
+  }
+
+  function hasDraggedFiles(dataTransfer) {
+    if (!dataTransfer) return false;
+    try {
+      const types = Array.from(dataTransfer.types || []);
+      return types.includes("Files");
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function collectDroppedFolderFiles(dataTransfer) {
+    if (!dataTransfer) return [];
+    const items = Array.from(dataTransfer.items || []);
+    const entries = items
+      .map((item) => (item && typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null))
+      .filter(Boolean);
+    if (!entries.length) {
+      return Array.from(dataTransfer.files || []);
+    }
+    const collected = [];
+    const walkEntry = async (entry, prefix) => {
+      if (!entry) return;
+      if (entry.isFile) {
+        const file = await new Promise((resolve) => {
+          try {
+            entry.file(resolve, () => resolve(null));
+          } catch (_) {
+            resolve(null);
+          }
+        });
+        if (file) {
+          file._relPath = `${prefix}${file.name}`;
+          collected.push(file);
+        }
+      } else if (entry.isDirectory && typeof entry.createReader === "function") {
+        const reader = entry.createReader();
+        const nextPrefix = `${prefix}${entry.name}/`;
+        for (;;) {
+          const batch = await new Promise((resolve) => {
+            try {
+              reader.readEntries(resolve, () => resolve([]));
+            } catch (_) {
+              resolve([]);
+            }
+          });
+          if (!batch || !batch.length) break;
+          for (const child of batch) {
+            await walkEntry(child, nextPrefix);
+          }
+        }
+      }
+    };
+    for (const entry of entries) {
+      await walkEntry(entry, "");
+    }
+    return collected;
+  }
+
   async function scanLocalFolderFiles(fileList, existingTracks) {
     const files = Array.from(fileList || []);
     const warnings = [];
@@ -7510,7 +7725,7 @@
 
     for (const file of files) {
       const ext = getExt(file.name);
-      const relPath = file.webkitRelativePath || file.name;
+      const relPath = getFileRelativePath(file);
       if (LOSSLESS_EXTS.has(ext) || LOSSY_EXTS.has(ext)) {
         // Strict ordering priority: Embedded Metadata Attributes > Filename/Folder Number > Alphabetical Order
         const fallbackDisc = inferDiscFromRelPath(relPath, file.name);
@@ -7822,6 +8037,37 @@
     return avg >= 150 ? "pad_white" : "pad_black";
   }
 
+  function computeEdgeRgbFromPixels(data, width, height) {
+    if (!data || !width || !height) return "rgb(0, 0, 0)";
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let n = 0;
+    const band = Math.max(1, Math.min(2, Math.floor(Math.min(width, height) / 4)));
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (x >= band && x < width - band && y >= band && y < height - band) continue;
+        const idx = (y * width + x) * 4;
+        r += data[idx] || 0;
+        g += data[idx + 1] || 0;
+        b += data[idx + 2] || 0;
+        n++;
+      }
+    }
+    if (!n) return "rgb(0, 0, 0)";
+    return `rgb(${Math.round(r / n)}, ${Math.round(g / n)}, ${Math.round(b / n)})`;
+  }
+
+  function sampleCoverEdgeColor(img) {
+    const c = document.createElement("canvas");
+    c.width = 32;
+    c.height = 32;
+    const ctx = c.getContext("2d");
+    ctx.drawImage(img, 0, 0, 32, 32);
+    const data = ctx.getImageData(0, 0, 32, 32).data;
+    return computeEdgeRgbFromPixels(data, 32, 32);
+  }
+
   async function processCoverToSquare(cover, mode, settings) {
     const blob = await fetchRemoteCoverBlob(cover);
     const { img, url } = await loadImageFromBlob(blob);
@@ -7852,8 +8098,30 @@
       ctx.fillRect(0, 0, targetSide, targetSide);
       ctx.drawImage(img, 0, 0, targetSide, targetSide);
     } else {
-      ctx.fillStyle = appliedMode === "pad_white" ? "#ffffff" : "#000000";
-      ctx.fillRect(0, 0, targetSide, targetSide);
+      if (appliedMode === "pad_blur") {
+        ctx.fillStyle = sampleCoverEdgeColor(img);
+        ctx.fillRect(0, 0, targetSide, targetSide);
+        const bgScale = Math.max(targetSide / ow, targetSide / oh);
+        const bgW = Math.max(targetSide, Math.round(ow * bgScale));
+        const bgH = Math.max(targetSide, Math.round(oh * bgScale));
+        const bgX = Math.round((targetSide - bgW) / 2);
+        const bgY = Math.round((targetSide - bgH) / 2);
+        const blurPx = Math.max(12, Math.round(targetSide / 22));
+        ctx.save();
+        try {
+          if ("filter" in ctx) ctx.filter = `blur(${blurPx}px)`;
+        } catch (_) {}
+        ctx.drawImage(img, bgX, bgY, bgW, bgH);
+        ctx.restore();
+        ctx.fillStyle = "rgba(0, 0, 0, 0.18)";
+        ctx.fillRect(0, 0, targetSide, targetSide);
+      } else if (appliedMode === "pad_edge") {
+        ctx.fillStyle = sampleCoverEdgeColor(img);
+        ctx.fillRect(0, 0, targetSide, targetSide);
+      } else {
+        ctx.fillStyle = appliedMode === "pad_white" ? "#ffffff" : "#000000";
+        ctx.fillRect(0, 0, targetSide, targetSide);
+      }
       const scale = targetSide / Math.max(ow, oh);
       const nw = Math.max(1, Math.round(ow * scale));
       const nh = Math.max(1, Math.round(oh * scale));
@@ -8461,8 +8729,211 @@
     return anyOk;
   }
 
+  // --- Built-in Anti-Stall Upload & Crop Hardening ---
+  let activeAutofillLogFn = null;
+  let ncmUploadRetryCount = 0;
+
+  function isNcmNosChunkUrl(url) {
+    const s = String(url || "");
+    return /[?&]offset=\d+/.test(s) && /[?&]version=1\.0(?:&|$)/.test(s);
+  }
+
+  function computeNosChunkTimeoutMs(byteSize) {
+    const bytes = Number(byteSize) || 0;
+    // At least 20s per chunk, or 32 KB/s floor for large chunks so slow normal uploads never false-timeout.
+    return Math.max(20000, Math.round(bytes / 32));
+  }
+
+  async function waitForCondition(predicate, timeoutMs = 6000, intervalMs = 120) {
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+    for (;;) {
+      let val = false;
+      try {
+        val = predicate();
+      } catch (_) {}
+      if (val) return val;
+      if (Date.now() >= deadline) return false;
+      await sleep(intervalMs);
+    }
+  }
+
+  function getVisibleAntMessages(doc = document, selector = ".ant-message-error, .ant-message-warning") {
+    try {
+      return Array.from(doc.querySelectorAll(selector))
+        .filter(isElVisible)
+        .map((el) => String(el.innerText || el.textContent || "").trim())
+        .filter(Boolean);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function isNcmCropModalVisible(doc = document) {
+    try {
+      return Array.from(doc.querySelectorAll(".ant-modal, [role='dialog']")).some(
+        (m) => isElVisible(m) && !!m.querySelector(".cropper-container")
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // NetEase's NOS chunk uploader retries failed chunks across edge servers,
+  // but its XHR helper sets no timeout so a stalled chunk (often at 22%) hangs forever.
+  function installNcmUploadTimeoutHook(targetWin = getPageWindow(), onRetry = null) {
+    try {
+      const XhrCtor = targetWin && targetWin.XMLHttpRequest;
+      const proto = XhrCtor && XhrCtor.prototype;
+      if (!proto) return false;
+      if (typeof onRetry === "function") proto.__ncmHelperOnRetry = onRetry;
+      if (proto.__ncmHelperUploadTimeoutInstalled) return true;
+      proto.__ncmHelperUploadTimeoutInstalled = true;
+      const origOpen = proto.open;
+      const origSend = proto.send;
+      proto.open = function (method, url, ...rest) {
+        try {
+          this.__ncmHelperNosChunk = String(method || "").toUpperCase() === "POST" && isNcmNosChunkUrl(url);
+        } catch (_) {
+          this.__ncmHelperNosChunk = false;
+        }
+        return origOpen.call(this, method, url, ...rest);
+      };
+      proto.send = function (body) {
+        try {
+          if (this.__ncmHelperNosChunk && !this.timeout) {
+            const bytes = Number((body && (body.size || body.byteLength)) || 0);
+            this.timeout = computeNosChunkTimeoutMs(bytes);
+            this.addEventListener(
+              "timeout",
+              () => {
+                ncmUploadRetryCount += 1;
+                try {
+                  const cb = proto.__ncmHelperOnRetry;
+                  if (typeof cb === "function") cb(ncmUploadRetryCount);
+                  else if (typeof activeAutofillLogFn === "function") {
+                    activeAutofillLogFn(`  [防卡顿] 网易云分片上传卡住，已自动触发换节点重试（第 ${ncmUploadRetryCount} 次）`);
+                  }
+                } catch (_) {}
+                try {
+                  const EvCtor =
+                    (targetWin && (targetWin.ProgressEvent || targetWin.Event)) ||
+                    (typeof ProgressEvent === "function" ? ProgressEvent : Event);
+                  this.dispatchEvent(new EvCtor("error"));
+                } catch (_) {}
+              },
+              { once: true }
+            );
+          }
+        } catch (_) {}
+        return origSend.call(this, body);
+      };
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // NetEase's cropper modal calls canvas.toBlob(cb) without a MIME type, re-encoding JPEG covers
+  // as huge lossless PNGs before re-uploading. Redirect untyped cropper exports to JPEG 0.95.
+  function installNcmCropJpegHook(targetWin = getPageWindow(), doc = document) {
+    try {
+      const CanvasCtor = targetWin && targetWin.HTMLCanvasElement;
+      const proto = CanvasCtor && CanvasCtor.prototype;
+      if (!proto || typeof proto.toBlob !== "function") return false;
+      if (proto.__ncmHelperCropJpegInstalled) return true;
+      proto.__ncmHelperCropJpegInstalled = true;
+      const origToBlob = proto.toBlob;
+      proto.toBlob = function (callback, type, quality) {
+        let shouldJpeg = false;
+        try {
+          shouldJpeg = type === undefined && typeof callback === "function" && isNcmCropModalVisible(doc);
+        } catch (_) {
+          shouldJpeg = false;
+        }
+        if (shouldJpeg) {
+          return origToBlob.call(this, callback, "image/jpeg", 0.95);
+        }
+        return origToBlob.call(this, callback, type, quality);
+      };
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Prevent repeated clicks on the cropper modal's 确定 button while NetEase uploads the cropped cover.
+  function installNcmCropGuard(doc = document) {
+    try {
+      if (!doc || typeof doc.addEventListener !== "function") return false;
+      if (doc.__ncmHelperCropGuardInstalled) return true;
+      doc.__ncmHelperCropGuardInstalled = true;
+      doc.addEventListener(
+        "click",
+        (event) => {
+          const target = event.target;
+          const btn = target && target.closest ? target.closest(".ant-modal-footer .ant-btn-primary") : null;
+          const modal = btn && btn.closest ? btn.closest(".ant-modal, [role='dialog']") : null;
+          if (!modal || !modal.querySelector(".cropper-container")) return;
+          if (modal.dataset.ncmCropBusy === "1") {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return;
+          }
+          modal.dataset.ncmCropBusy = "1";
+          const started = Date.now();
+          const baselineErrors = new Set(getVisibleAntMessages(doc));
+          const footer = modal.querySelector(".ant-modal-footer");
+          const note = doc.createElement("span");
+          note.className = "ncm-helper-crop-busy-note";
+          note.style.cssText = "margin-right:12px;font-size:12px;color:#64748b;vertical-align:middle;";
+          if (footer) footer.prepend(note);
+          let timer = null;
+          const cleanup = () => {
+            if (timer) clearInterval(timer);
+            try { delete modal.dataset.ncmCropBusy; } catch (_) {}
+            try { note.remove(); } catch (_) {}
+          };
+          const tick = () => {
+            if (!modal.isConnected || !isElVisible(modal)) {
+              cleanup();
+              return;
+            }
+            const curErrors = getVisibleAntMessages(doc);
+            if (curErrors.some((msg) => !baselineErrors.has(msg))) {
+              cleanup();
+              return;
+            }
+            const sec = Math.round((Date.now() - started) / 1000);
+            if (sec > 120) {
+              cleanup();
+              return;
+            }
+            note.textContent =
+              sec < 15
+                ? `正在上传裁剪后的封面… ${sec} 秒`
+                : `网易云图片服务器较慢，已等待 ${sec} 秒，请勿重复点“确定”`;
+          };
+          timer = setInterval(tick, 500);
+          tick();
+        },
+        true
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function ensureNcmAntiStallHooks() {
+    const pw = getPageWindow();
+    installNcmUploadTimeoutHook(pw);
+    installNcmCropJpegHook(pw, document);
+    installNcmCropGuard(document);
+  }
+
   async function uploadNcmCoverFile(coverFile, logFn) {
     if (!coverFile) return false;
+    ensureNcmAntiStallHooks();
     const selectors = [
       '[class*="imgContainer___"] input[type="file"][accept*=".jpg"]',
       '[class*="imgContainer___"] input[type="file"][accept*=".png"]',
@@ -8482,16 +8953,22 @@
       return false;
     }
 
+    const errorsBefore = new Set(getVisibleAntMessages(document, ".ant-message-error"));
+    const coverHost = inp.closest('[class*="imgContainer___"]') || inp.parentElement;
+
     try { inp.value = ""; } catch (_) {}
     const dt = new DataTransfer();
     dt.items.add(toLocalFrameFile(coverFile));
     inp.files = dt.files;
     inp.dispatchEvent(new Event("change", { bubbles: true }));
 
-    // Wait for '编辑专辑照片' cropper modal + Cropper.js image to load, then click 确定
-    const deadline = Date.now() + 15000;
+    // Phase A: Wait up to 90s for raw cover upload + '编辑专辑照片' cropper modal to load
+    const openDeadline = Date.now() + 90000;
     let modal = null;
-    while (Date.now() < deadline) {
+    let lastPct = "";
+    let lastPctAt = Date.now();
+    let stallLogged = false;
+    while (Date.now() < openDeadline) {
       const m = Array.from(document.querySelectorAll(".ant-modal, [role='dialog']")).find(isElVisible);
       if (m) {
         const cropper = m.querySelector(".cropper-container");
@@ -8501,33 +8978,83 @@
           break;
         }
       }
+      const newErr = getVisibleAntMessages(document, ".ant-message-error").find((msg) => !errorsBefore.has(msg));
+      if (newErr) {
+        logFn(`封面上传提示错误（${newErr}），请手动核对封面`);
+        return false;
+      }
+      const btnTxt = coverHost ? String((coverHost.querySelector("button") && coverHost.querySelector("button").textContent) || "").trim() : "";
+      const pctMatch = btnTxt.match(/^(\d{1,3})%$/);
+      if (pctMatch) {
+        if (btnTxt !== lastPct) {
+          lastPct = btnTxt;
+          lastPctAt = Date.now();
+          stallLogged = false;
+        } else if (!stallLogged && Date.now() - lastPctAt >= 15000) {
+          stallLogged = true;
+          logFn(
+            pctMatch[1] === "22"
+              ? "  封面上传停留在 22% 已超过 15 秒，正在等待网易云图片服务器响应（卡死将自动换节点重试）..."
+              : `  封面上传停留在 ${btnTxt} 已超过 15 秒，网易云服务器较慢，请稍候...`
+          );
+        }
+      }
       await sleep(300);
     }
 
     if (!modal) {
-      logFn("封面已注入（未检测到裁剪弹窗，请手动确认）");
+      logFn("封面已注入（90 秒内未检测到裁剪弹窗，请手动核对）");
       return true;
     }
 
-    await sleep(500);
-    for (let attempt = 0; attempt < 4; attempt++) {
+    // Phase B: Click 确定 ONCE (preventing duplicate concurrent uploads), wait up to 60s for close
+    await sleep(450);
+    const findConfirmBtn = () => {
       let btn = modal.querySelector(".ant-modal-footer .ant-btn-primary, .ant-btn-primary");
       if (!btn || !isElVisible(btn)) {
         btn = Array.from(modal.querySelectorAll("button")).find(
           (b) => isElVisible(b) && /^\s*确\s*定\s*$/.test((b.innerText || "").trim())
         );
       }
-      if (btn && !btn.disabled) btn.click();
-      for (let i = 0; i < 8; i++) {
-        await sleep(300);
-        if (!isElVisible(modal)) {
+      return btn;
+    };
+
+    const confirmErrorsBefore = new Set(getVisibleAntMessages(document));
+    const firstBtn = findConfirmBtn();
+    if (firstBtn && !firstBtn.disabled) firstBtn.click();
+
+    const confirmStarted = Date.now();
+    const confirmDeadline = confirmStarted + 60000;
+    let slowLogged = false;
+    let retriedOnce = false;
+    while (Date.now() < confirmDeadline) {
+      await sleep(300);
+      if (!modal.isConnected || !isElVisible(modal)) {
+        logFn("已自动确认「编辑专辑照片」1:1 裁剪弹窗");
+        await sleep(450);
+        return true;
+      }
+      if (!slowLogged && Date.now() - confirmStarted >= 12000) {
+        slowLogged = true;
+        logFn("  裁剪后封面正在上传中，请稍候（已锁定防重复提交）...");
+      }
+      // Only retry once if NetEase reported an explicit error and our busy guard released
+      const freshErr = getVisibleAntMessages(document).find((msg) => !confirmErrorsBefore.has(msg));
+      if (freshErr && modal.dataset.ncmCropBusy !== "1" && !retriedOnce) {
+        retriedOnce = true;
+        confirmErrorsBefore.add(freshErr);
+        logFn(`  裁剪封面上传提示（${freshErr}），1 秒后自动重试确认一次...`);
+        await sleep(1000);
+        if (!modal.isConnected || !isElVisible(modal)) {
           logFn("已自动确认「编辑专辑照片」1:1 裁剪弹窗");
-          await sleep(500);
+          await sleep(450);
           return true;
         }
+        const retryBtn = findConfirmBtn();
+        if (retryBtn && !retryBtn.disabled) retryBtn.click();
       }
     }
-    logFn("封面弹窗点击确定后未自动关闭，请手动点一下确定");
+    logFn("封面弹窗点击确定后等待超时（60 秒），请确认状态后手动点击确定");
     return true;
   }
 
@@ -8690,7 +9217,8 @@
       addBtn.scrollIntoView({ block: "center" });
       addBtn.click();
       logFn(`  已点击「添加光盘」创建 Disc ${String(curBtns.length + 1).padStart(2, "0")}`);
-      await sleep(950);
+      await waitForCondition(() => getBatchUploadBtns().length > curBtns.length, 6000, 150);
+      await sleep(250);
     }
 
     const batchBtns = getBatchUploadBtns();
@@ -8748,19 +9276,26 @@
       if (mode === "direct" && directInput && directInput.isConnected) {
         injectFileToInput(directInput, t._file);
         injected = true;
-        await sleep(1250);
+        const added = await waitForCondition(() => getDiscRowCount(discIdx) > rowsBefore, 6000, 150);
+        await sleep(250);
         // On first track, verify a row actually appeared; if not, auto-fallback to batch button interception!
-        if (uploadedTracks.length === 0 && getDiscRowCount(discIdx) <= rowsBefore) {
+        if (uploadedTracks.length === 0 && !added) {
           logFn("  [提示] 直连控件注入后表格未新增行，自动改用「批量上传歌曲」点击拦截重试...");
           mode = "intercept";
           const res = await injectAudioViaBatchButton(batchBtn, t._file, logFn);
           injected = res.ok;
-          if (injected) await sleep(1250);
+          if (injected) {
+            await waitForCondition(() => getDiscRowCount(discIdx) > rowsBefore, 6000, 150);
+            await sleep(250);
+          }
         }
       } else {
         const res = await injectAudioViaBatchButton(batchBtn, t._file, logFn);
         injected = res.ok;
-        if (injected) await sleep(1250);
+        if (injected) {
+          await waitForCondition(() => getDiscRowCount(discIdx) > rowsBefore, 6000, 150);
+          await sleep(250);
+        }
       }
 
       if (injected) {
@@ -8784,7 +9319,8 @@
   }
 
   async function renameUploadedTracksNative(discIdx, tracks, logFn) {
-    await sleep(1500);
+    await waitForCondition(() => getDiscRowCount(discIdx) >= tracks.length, 5000, 200);
+    await sleep(300);
     const wrappers = Array.from(document.querySelectorAll("#songs .ant-table-wrapper"));
     const table = wrappers[discIdx - 1];
     if (!table) return;
@@ -8811,11 +9347,27 @@
       );
       if (!editBtn) continue;
       editBtn.click();
-      await sleep(450);
+
+      const findVisibleEditTarget = () => {
+        const ms = Array.from(document.querySelectorAll(".ant-modal, [role='dialog']")).filter(isElVisible);
+        if (ms.length) {
+          const topModal = ms[ms.length - 1];
+          const hasInp = Array.from(topModal.querySelectorAll("input")).some(
+            (x) => isElVisible(x) && (!x.type || x.type === "text")
+          );
+          if (hasInp) return { modal: topModal, inlineInp: null };
+        }
+        const inl = Array.from(row.querySelectorAll("input")).find(
+          (x) => isElVisible(x) && (!x.type || x.type === "text")
+        );
+        if (inl) return { modal: null, inlineInp: inl };
+        return null;
+      };
+      const editTarget = await waitForCondition(findVisibleEditTarget, 3000, 100);
+      await sleep(120);
 
       // Case A: Edit modal popped up
-      const modals = Array.from(document.querySelectorAll(".ant-modal, [role='dialog']")).filter(isElVisible);
-      const modal = modals[modals.length - 1];
+      const modal = editTarget && editTarget.modal;
       if (modal) {
         let mInp = null;
         const lbl = Array.from(modal.querySelectorAll("label")).find((l) => (l.innerText || "").includes("歌曲名"));
@@ -8883,10 +9435,7 @@
           }
           if (saveBtn) {
             saveBtn.click();
-            for (let w = 0; w < 8; w++) {
-              await sleep(200);
-              if (!isElVisible(modal)) break;
-            }
+            await waitForCondition(() => !modal.isConnected || !isElVisible(modal), 4000, 150);
             renamed++;
             continue;
           }
@@ -8946,7 +9495,11 @@
 
   async function runNativeAutofill(payload, onLog) {
     const log = (msg, pct) => onLog(msg, pct);
-    log("开始直接在当前日常 Edge 页面自动填表（零风控，顺序填完基础信息再传歌曲）...", 5);
+    ensureNcmAntiStallHooks();
+    ncmUploadRetryCount = 0;
+    activeAutofillLogFn = log;
+    try {
+      log("开始直接在当前日常 Edge 页面自动填表（零风控，顺序填完基础信息再传歌曲）...", 5);
 
     // 1. Basic metadata BEFORE audio upload so tracks inherit Artist / Language / Genre automatically
     const okTitle = await fillNcmTextField("专辑名", payload.title, ["albumName"]);
@@ -9042,10 +9595,13 @@
       await fillNcmTextField("补充备注", payload.remark, ["remark", "comment", "note"]);
     }
 
-    const okAgree = await checkAgreementCheckboxNative();
-    log(`自动勾选《网易云音乐内容发布需知》(${okAgree ? "OK" : "请手动勾选"})`, 98);
-    log("✅ 自动填表全部完成！已停在【提交审核】之前，请核对封面、曲目与艺人无误后手动点击提交审核。", 100);
-    playDoneBeep();
+      const okAgree = await checkAgreementCheckboxNative();
+      log(`自动勾选《网易云音乐内容发布需知》(${okAgree ? "OK" : "请手动勾选"})`, 98);
+      log("✅ 自动填表全部完成！已停在【提交审核】之前，请核对封面、曲目与艺人无误后手动点击提交审核。", 100);
+      playDoneBeep();
+    } finally {
+      activeAutofillLogFn = null;
+    }
   }
 
   // =========================================================================
@@ -9296,8 +9852,21 @@
     .pre-import-bar {
       margin-top: 0; margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; border: 1px dashed #cbd5e1;
       background: #f8fafc; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
     }
     .pre-import-bar.active { border-style: solid; border-color: #86efac; background: #f0fdf4; }
+    .pre-import-bar.drag-over { border-style: solid; border-color: #2563eb; background: #eff6ff; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14); }
+    .wb-drop-overlay {
+      position: absolute; inset: 10px; z-index: 60; pointer-events: none;
+      border: 2.5px dashed #2563eb; border-radius: 12px;
+      background: rgba(239, 246, 255, 0.86);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .wb-drop-badge {
+      padding: 14px 24px; border-radius: 12px; background: #fff; color: #1d4ed8;
+      border: 1px solid #93c5fd; font-size: 15px; font-weight: 700;
+      box-shadow: 0 10px 28px rgba(37, 99, 235, 0.18);
+    }
     .pre-import-hint { font-size: 12px; color: #64748b; flex: 1; min-width: 220px; line-height: 1.45; }
     .pre-import-bar.active .pre-import-hint { color: #166534; font-weight: 500; }
     .cand-match-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 4px; }
@@ -9861,7 +10430,10 @@
     <div id="wbOverlay" class="wb-overlay hidden">
       <div class="wb-shell">
         <button id="btnCloseWorkbench" type="button" class="modal-close-outer" title="收起工作台">✕</button>
-        <div class="wb-window">
+        <div id="wbWindow" class="wb-window" style="position:relative;">
+          <div id="wbDropOverlay" class="wb-drop-overlay hidden">
+            <div class="wb-drop-badge">📂 松开鼠标，导入本地音频文件夹</div>
+          </div>
           <header class="topbar">
             <div class="brand">
               <span class="dot"></span>
@@ -9890,7 +10462,7 @@
                   </div>
                 </div>
               </div>
-              <div id="preImportBar" class="pre-import-bar">
+              <div id="preImportBar" class="pre-import-bar" title="点击选择或直接将本地专辑文件夹拖拽至工作台导入">
                 <input id="audioFolderInput" type="file" webkitdirectory multiple class="hidden" />
                 <button id="btnPrePickFolder" type="button" class="btn btn-secondary btn-sm">📁 导入本地音频文件夹</button>
                 <span id="preImportHint" class="pre-import-hint">导入本地音频后，检索将自动比对全平台与 Discogs 多版本并推荐最佳匹配，步骤 ② 自动同步曲目匹配</span>
@@ -10153,6 +10725,8 @@
                   <div id="coverModeBtns" class="mode-btns hidden">
                     <button data-mode="auto" type="button" class="btn btn-sm btn-secondary">✨ 自动推荐</button>
                     <button data-mode="stretch" type="button" class="btn btn-sm btn-secondary">↔️ 拉伸 1:1</button>
+                    <button data-mode="pad_blur" type="button" class="btn btn-sm btn-secondary">🌫 模糊背景</button>
+                    <button data-mode="pad_edge" type="button" class="btn btn-sm btn-secondary">🎨 边缘吸色</button>
                     <button data-mode="pad_black" type="button" class="btn btn-sm btn-secondary">⬛ 黑底填充</button>
                     <button data-mode="pad_white" type="button" class="btn btn-sm btn-secondary">⬜ 白底填充</button>
                   </div>
@@ -10404,6 +10978,7 @@
   // 11. Mount Shadow DOM & Wire All Interactive State
   // =========================================================================
   function mountWorkbench() {
+    ensureNcmAntiStallHooks();
     const { uiDoc, uiWin } = getUiContext();
     const existing = uiDoc.getElementById("ncm-album-helper-host");
     if (existing) existing.remove();
@@ -12923,7 +13498,14 @@
         $("coverModeBtns").querySelectorAll("button").forEach((b) => {
           b.classList.toggle("btn-active", b.dataset.mode === mode);
         });
-        const modeLabel = { stretch: "拉伸 1:1", pad_black: "黑底填充", pad_white: "白底填充" }[res.applied_mode] || res.applied_mode;
+        const modeLabel =
+          {
+            stretch: "拉伸 1:1",
+            pad_blur: "模糊背景",
+            pad_edge: "边缘吸色",
+            pad_black: "黑底填充",
+            pad_white: "白底填充",
+          }[res.applied_mode] || res.applied_mode;
         const origRatio = Math.max(res.orig_width, res.orig_height) / Math.max(1, Math.min(res.orig_width, res.orig_height));
         const ratioText = res.orig_width !== res.orig_height ? `（长宽比 ${origRatio.toFixed(2)}）` : "";
         $("coverMetaInfo").innerHTML = `<div>原图：${res.orig_width}×${res.orig_height}${ratioText} → 输出：<strong>${res.final_width}×${res.final_height}</strong>（${modeLabel}）</div>`;
@@ -14180,16 +14762,24 @@
       renderCoverPool();
     });
 
-    $("audioFolderInput").addEventListener("change", async (e) => {
-      const files = e.target.files;
-      if (!files || !files.length) return;
-      const origin = state.pendingFolderPickOrigin || "step1";
+    async function importLocalAudioFiles(fileList, origin = "step1") {
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
+      const hasAnyAudio = files.some((f) => {
+        const ext = getExt(f && f.name);
+        return LOSSLESS_EXTS.has(ext) || LOSSY_EXTS.has(ext);
+      });
+      if (!hasAnyAudio) {
+        alert("未在导入内容中检测到音频文件（FLAC / WAV / APE / MP3 / M4A 等），请拖入或选择包含音频的专辑文件夹。");
+        return;
+      }
       $("btnPrePickFolder").disabled = true;
       $("preImportHint").textContent = `正在扫描 ${files.length} 个本地文件（解析标签、时长与内嵌封面）...`;
       $("audioWarnings").classList.add("hidden");
       try {
         const res = await scanLocalFolderFiles(files, state.hasReferenceTracklist ? state.tracks : []);
-        const firstRel = files[0].webkitRelativePath || files[0].name;
+        const refFile = files.find((f) => getFileRelativePath(f).includes("/")) || files[0];
+        const firstRel = getFileRelativePath(refFile);
         const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : "已选目录";
         state.localFiles = res.files;
         state.localFolderName = folderName;
@@ -14262,9 +14852,64 @@
         renderPreImportBar();
       } finally {
         $("btnPrePickFolder").disabled = false;
+      }
+    }
+
+    $("audioFolderInput").addEventListener("change", async (e) => {
+      const files = e.target.files;
+      if (!files || !files.length) return;
+      const origin = state.pendingFolderPickOrigin || "step1";
+      try {
+        await importLocalAudioFiles(files, origin);
+      } finally {
         e.target.value = "";
       }
     });
+
+    // Single-album folder drag-and-drop import on the workbench window
+    (() => {
+      const wbWin = $("wbWindow");
+      const dropOverlay = $("wbDropOverlay");
+      const preBar = $("preImportBar");
+      if (!wbWin) return;
+      let dragDepth = 0;
+      const setDragging = (active) => {
+        if (dropOverlay) dropOverlay.classList.toggle("hidden", !active);
+        if (preBar) preBar.classList.toggle("drag-over", !!active);
+      };
+      wbWin.addEventListener("dragenter", (e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        e.preventDefault();
+        dragDepth += 1;
+        setDragging(true);
+      });
+      wbWin.addEventListener("dragover", (e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        setDragging(true);
+      });
+      wbWin.addEventListener("dragleave", (e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) setDragging(false);
+      });
+      wbWin.addEventListener("drop", async (e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dragDepth = 0;
+        setDragging(false);
+        try {
+          const droppedFiles = await collectDroppedFolderFiles(e.dataTransfer);
+          if (droppedFiles.length) {
+            await importLocalAudioFiles(droppedFiles, "step1");
+          }
+        } catch (err) {
+          alert("读取拖入的文件夹失败：" + (err && err.message ? err.message : String(err)));
+        }
+      });
+    })();
 
     $("btnApplyTitleFormat").addEventListener("click", () => {
       if (!state.tracks.length) { alert("当前曲目列表为空"); return; }
