@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.55
+// @version      2.0.56
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -33,6 +33,7 @@
 // @connect      scdn.co
 // @connect      spotifycdn.com
 // @connect      music.163.com
+// @connect      raw.githubusercontent.com
 // @updateURL    https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js
 // @downloadURL  https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js
 // ==/UserScript==
@@ -550,6 +551,96 @@
     const merged = normalizeSettingsObject(s);
     storeSet(STORAGE_SETTINGS_KEY, merged);
     return merged;
+  }
+
+  const SCRIPT_VERSION = "2.0.56";
+  const SCRIPT_UPDATE_URL =
+    "https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js";
+  const STORAGE_UPDATE_CHECK_KEY = "ncm_helper_update_check_v1";
+  const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+
+  function getCurrentScriptVersion() {
+    try {
+      if (typeof GM_info !== "undefined" && GM_info && GM_info.script && GM_info.script.version) {
+        return String(GM_info.script.version).trim();
+      }
+    } catch (_) {}
+    return SCRIPT_VERSION;
+  }
+
+  function parseUserscriptVersion(text) {
+    const m = String(text || "").match(/^\s*\/\/\s*@version\s+([0-9]+(?:\.[0-9]+)*)/m);
+    return m ? m[1].trim() : "";
+  }
+
+  function compareSemver(a, b) {
+    const pa = String(a || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const pb = String(b || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const na = pa[i] || 0;
+      const nb = pb[i] || 0;
+      if (na !== nb) return na > nb ? 1 : -1;
+    }
+    return 0;
+  }
+
+  function loadUpdateCheckState() {
+    const raw = storeGet(STORAGE_UPDATE_CHECK_KEY, {}) || {};
+    return {
+      lastCheckedAt: Number(raw.lastCheckedAt || 0),
+      latestVersion: String(raw.latestVersion || "").trim(),
+      dismissedVersion: String(raw.dismissedVersion || "").trim(),
+    };
+  }
+
+  function saveUpdateCheckState(patch) {
+    const cur = loadUpdateCheckState();
+    const next = { ...cur, ...(patch || {}) };
+    storeSet(STORAGE_UPDATE_CHECK_KEY, next);
+    return next;
+  }
+
+  async function checkScriptUpdateRemote(force = false) {
+    const currentVersion = getCurrentScriptVersion();
+    const cached = loadUpdateCheckState();
+    const now = Date.now();
+    if (!force && cached.lastCheckedAt && now - cached.lastCheckedAt < UPDATE_CHECK_INTERVAL_MS) {
+      const hasUpdate = !!(cached.latestVersion && compareSemver(cached.latestVersion, currentVersion) > 0);
+      return {
+        ok: true,
+        fromCache: true,
+        currentVersion,
+        latestVersion: cached.latestVersion || currentVersion,
+        hasUpdate,
+        dismissed: hasUpdate && cached.dismissedVersion === cached.latestVersion,
+      };
+    }
+    try {
+      const resp = await gmRequest(`${SCRIPT_UPDATE_URL}?t=${now}`, {
+        anonymous: true,
+        timeout: 8000,
+      });
+      if (!resp || resp.status !== 200) {
+        return { ok: false, currentVersion, latestVersion: "", hasUpdate: false, dismissed: false };
+      }
+      const latestVersion = parseUserscriptVersion(String(resp.text || "").slice(0, 4096));
+      if (!latestVersion) {
+        return { ok: false, currentVersion, latestVersion: "", hasUpdate: false, dismissed: false };
+      }
+      const next = saveUpdateCheckState({ lastCheckedAt: now, latestVersion });
+      const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+      return {
+        ok: true,
+        fromCache: false,
+        currentVersion,
+        latestVersion,
+        hasUpdate,
+        dismissed: hasUpdate && next.dismissedVersion === latestVersion,
+      };
+    } catch (_) {
+      return { ok: false, currentVersion, latestVersion: "", hasUpdate: false, dismissed: false };
+    }
   }
 
   function loadArtistCache() {
@@ -9922,6 +10013,21 @@
     .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .brand .dot { width: 11px; height: 11px; border-radius: 50%; background: #e60026; }
     .brand h1 { margin: 0; font-size: 16px; font-weight: 700; }
+    .version-badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 8px; border-radius: 999px;
+      background: #fef2f2; color: #e60026; border: 1px solid #fecaca;
+      font-size: 11.5px; font-weight: 700; line-height: 1.4;
+      cursor: pointer; font-family: inherit; transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .version-badge:hover { background: #fee2e2; border-color: #fca5a5; }
+    .version-badge.has-update { background: #e60026; color: #fff; border-color: #e60026; }
+    .version-badge.has-update:hover { background: #c50021; border-color: #c50021; }
+    .wb-update-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 8px 20px; background: #fff7ed; border-bottom: 1px solid #fed7aa;
+      color: #9a3412; font-size: 12.5px; font-weight: 600; flex-shrink: 0;
+    }
     .author-contact {
       font-size: 12px; color: #64748b; font-weight: 500;
       padding: 2px 8px; border-radius: 999px; background: #f8fafc; border: 1px solid #e2e8f0;
@@ -10761,6 +10867,7 @@
             <div class="brand">
               <span class="dot"></span>
               <h1>网易云音乐专辑上传助手</h1>
+              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">v2.0.56</button>
               <span class="author-contact">作者联系方式（B站/小红书/网易云）：我有麒麟腿</span>
             </div>
             <div class="topbar-actions">
@@ -10768,6 +10875,13 @@
               <button id="btnResetAllWorkbench" type="button" class="btn btn-secondary btn-sm">🧹 清空所有内容</button>
             </div>
           </header>
+          <div id="wbUpdateBanner" class="wb-update-banner hidden">
+            <span id="wbUpdateBannerText">🎉 发现新版本</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button id="btnBannerUpdateNow" type="button" class="btn btn-primary btn-xs">⬆️ 立即更新</button>
+              <button id="btnBannerDismissUpdate" type="button" class="btn btn-secondary btn-xs">跳过此版本</button>
+            </div>
+          </div>
 
           <div class="wb-body">
             <!-- Step 1 -->
@@ -11297,7 +11411,7 @@
             </div>
           </div>
           <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【可选，逗号 / 空格 / 换行分隔，作用是在使用 Discogs / RYM 规范化时强制保持全大写，可随全量备份一同导入导出】</div>
-          <textarea id="sCustomUpperWords" rows="2" placeholder="例如：UR KMS EP R&S"></textarea>
+          <textarea id="sCustomUpperWords" rows="2" placeholder="例如：ABBA DOOM WARP RAW TRESOR"></textarea>
           <div class="divider"></div>
           <div class="label-row" style="margin-bottom:4px;flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -11311,6 +11425,22 @@
             <input id="artistCacheSearch" type="search" placeholder="🔍 搜索已记忆的艺人别名、网易云艺人名或 ID" />
           </div>
           <div id="artistCacheList" class="cache-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Script Update Notice Modal -->
+    <div id="updateNoticeModal" class="modal hidden">
+      <div class="modal-shell" style="max-width:460px;">
+        <button type="button" class="modal-close-outer" id="closeUpdateNoticeModal">✕</button>
+        <div class="modal-content">
+          <div class="modal-header"><h3 id="updateModalTitle">🎉 发现新版本</h3></div>
+          <div id="updateModalBody" style="font-size:13px;color:#334155;line-height:1.6;"></div>
+          <div style="margin-top:16px;display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+            <button id="btnSkipUpdateVersion" type="button" class="btn btn-ghost btn-sm">跳过此版本</button>
+            <button id="btnLaterUpdate" type="button" class="btn btn-secondary btn-sm">稍后提醒</button>
+            <button id="btnUpdateNow" type="button" class="btn btn-primary btn-sm">⬆️ 立即更新</button>
+          </div>
         </div>
       </div>
     </div>
@@ -14780,9 +14910,114 @@
     renderAlbumArtists();
     renderTracklistSourceBar();
 
+    const currentVer = getCurrentScriptVersion();
+    let availableUpdateVersion = "";
+    let updatePopupShownInSession = false;
+    let versionBadgeResetTimer = null;
+
+    const refreshVersionBadge = (tempText = "") => {
+      const badge = $("wbVersionBadge");
+      if (!badge) return;
+      if (tempText) {
+        badge.textContent = tempText;
+        return;
+      }
+      if (availableUpdateVersion) {
+        badge.textContent = `v${currentVer} · 有新版`;
+        badge.classList.add("has-update");
+        badge.title = `发现新版本 v${availableUpdateVersion}，点击立即更新`;
+      } else {
+        badge.textContent = `v${currentVer}`;
+        badge.classList.remove("has-update");
+        badge.title = "点击手动检查更新";
+      }
+    };
+
+    const showUpdateModalFor = (latestVer) => {
+      $("updateModalTitle").textContent = `🎉 发现新版本 v${latestVer}`;
+      $("updateModalBody").innerHTML = `
+        <div>当前版本：<strong>v${escapeHtml(currentVer)}</strong> → 最新版本：<strong style="color:#e60026;">v${escapeHtml(latestVer)}</strong></div>
+        <div style="margin-top:8px;color:#475467;">点击「立即更新」将直接打开脚本更新页，由油猴（Tampermonkey）弹出更新确认框，确认更新后刷新本页即可生效。</div>`;
+      $("updateNoticeModal").classList.remove("hidden");
+    };
+
+    const openScriptUpdateInstall = () => {
+      window.open(SCRIPT_UPDATE_URL, "_blank", "noopener");
+      $("updateNoticeModal").classList.add("hidden");
+    };
+
+    const applyUpdateCheckResult = (res, opts = {}) => {
+      const { manual = false, allowPopup = false } = opts;
+      if (versionBadgeResetTimer) {
+        clearTimeout(versionBadgeResetTimer);
+        versionBadgeResetTimer = null;
+      }
+      if (!res || !res.ok) {
+        if (manual) {
+          refreshVersionBadge("检查失败");
+          versionBadgeResetTimer = setTimeout(() => refreshVersionBadge(), 2200);
+        }
+        return;
+      }
+      if (res.hasUpdate && res.latestVersion) {
+        availableUpdateVersion = res.latestVersion;
+        refreshVersionBadge();
+        $("fabOpenWorkbench").textContent = "🎵 专辑上传助手 · 有新版";
+        $("wbUpdateBannerText").textContent = `🎉 发现新版本 v${res.latestVersion}（当前 v${currentVer}），点击右侧一键更新`;
+        if (!res.dismissed || manual) {
+          $("wbUpdateBanner").classList.remove("hidden");
+        }
+        if (manual || (allowPopup && !res.dismissed && !updatePopupShownInSession)) {
+          updatePopupShownInSession = true;
+          showUpdateModalFor(res.latestVersion);
+        }
+      } else {
+        availableUpdateVersion = "";
+        $("fabOpenWorkbench").textContent = "🎵 专辑上传助手";
+        $("wbUpdateBanner").classList.add("hidden");
+        if (manual) {
+          refreshVersionBadge("✓ 已是最新");
+          versionBadgeResetTimer = setTimeout(() => refreshVersionBadge(), 2200);
+        } else {
+          refreshVersionBadge();
+        }
+      }
+    };
+
+    const runScriptUpdateCheck = async (manual = false, allowPopup = false) => {
+      if (manual) refreshVersionBadge("检查中...");
+      const res = await checkScriptUpdateRemote(manual);
+      applyUpdateCheckResult(res, { manual, allowPopup });
+    };
+
+    refreshVersionBadge();
+    setTimeout(() => {
+      const isOpen = !$("wbOverlay").classList.contains("hidden");
+      runScriptUpdateCheck(false, isOpen);
+    }, 2200);
+
+    $("wbVersionBadge").addEventListener("click", () => {
+      if (availableUpdateVersion) {
+        showUpdateModalFor(availableUpdateVersion);
+      } else {
+        runScriptUpdateCheck(true, true);
+      }
+    });
+    $("btnUpdateNow").addEventListener("click", openScriptUpdateInstall);
+    $("btnBannerUpdateNow").addEventListener("click", openScriptUpdateInstall);
+    $("btnLaterUpdate").addEventListener("click", () => $("updateNoticeModal").classList.add("hidden"));
+    const skipCurrentUpdate = () => {
+      if (availableUpdateVersion) saveUpdateCheckState({ dismissedVersion: availableUpdateVersion });
+      $("updateNoticeModal").classList.add("hidden");
+      $("wbUpdateBanner").classList.add("hidden");
+    };
+    $("btnSkipUpdateVersion").addEventListener("click", skipCurrentUpdate);
+    $("btnBannerDismissUpdate").addEventListener("click", skipCurrentUpdate);
+
     $("fabOpenWorkbench").addEventListener("click", () => {
       $("wbOverlay").classList.remove("hidden");
       $("miniProgress").classList.add("hidden");
+      runScriptUpdateCheck(false, true);
     });
     $("btnExpandFromMini").addEventListener("click", () => {
       $("wbOverlay").classList.remove("hidden");
@@ -15549,12 +15784,21 @@
       state.settingsPriorityDraft = [...DEFAULT_SOURCE_PRIORITY];
       renderSourcePriorityList();
     });
+    let saveSettingsFlashTimer = null;
     $("btnSaveSettings").addEventListener("click", () => {
       const prevTrackNumberMode = state.settings.track_number_mode || "per_disc";
       state.settings = saveSettingsStore(collectSettingsFromModal());
       applySettingsToWorkbench(prevTrackNumberMode);
-      $("settingsModal").classList.add("hidden");
-      alert("设置已保存！");
+      showSettingsFeedback("✅ 设置已保存！", false);
+      const saveBtn = $("btnSaveSettings");
+      if (saveBtn) {
+        if (saveSettingsFlashTimer) clearTimeout(saveSettingsFlashTimer);
+        saveBtn.textContent = "✅ 已保存";
+        saveSettingsFlashTimer = setTimeout(() => {
+          saveBtn.textContent = "💾 保存设置";
+          saveSettingsFlashTimer = null;
+        }, 1600);
+      }
     });
 
     $("sCustomUpperWords").addEventListener("input", () => {
@@ -15692,7 +15936,7 @@
       if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
     });
 
-    const modalIds = ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "langPickerModal", "subtitlePresetModal", "unlinkedWarnModal", "oversizedBlockModal"];
+    const modalIds = ["lightboxModal", "artistModal", "settingsModal", "trackGenreModal", "langPickerModal", "subtitlePresetModal", "unlinkedWarnModal", "oversizedBlockModal", "updateNoticeModal"];
     $("closeLightbox").addEventListener("click", () => $("lightboxModal").classList.add("hidden"));
     $("closeArtistModal").addEventListener("click", closeArtistModal);
     $("closeSettingsModal").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
@@ -15701,6 +15945,7 @@
     $("closeSubtitlePresetModal").addEventListener("click", () => $("subtitlePresetModal").classList.add("hidden"));
     $("closeUnlinkedWarnModal").addEventListener("click", () => $("unlinkedWarnModal").classList.add("hidden"));
     $("closeOversizedBlockModal").addEventListener("click", () => $("oversizedBlockModal").classList.add("hidden"));
+    $("closeUpdateNoticeModal").addEventListener("click", () => $("updateNoticeModal").classList.add("hidden"));
 
     modalIds.forEach((id) => {
       const el = $(id);
