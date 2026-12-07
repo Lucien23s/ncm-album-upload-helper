@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.57
+// @version      2.0.58
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -553,11 +553,12 @@
     return merged;
   }
 
-  const SCRIPT_VERSION = "2.0.57";
+  const SCRIPT_VERSION = "2.0.58";
   const SCRIPT_UPDATE_URL =
     "https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js";
-  const STORAGE_UPDATE_CHECK_KEY = "ncm_helper_update_check_v1";
-  const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+
+  let sessionUpdateCheckResult = null;
+  let inFlightUpdateCheck = null;
 
   function getCurrentScriptVersion() {
     try {
@@ -585,62 +586,45 @@
     return 0;
   }
 
-  function loadUpdateCheckState() {
-    const raw = storeGet(STORAGE_UPDATE_CHECK_KEY, {}) || {};
-    return {
-      lastCheckedAt: Number(raw.lastCheckedAt || 0),
-      latestVersion: String(raw.latestVersion || "").trim(),
-      dismissedVersion: String(raw.dismissedVersion || "").trim(),
-    };
-  }
-
-  function saveUpdateCheckState(patch) {
-    const cur = loadUpdateCheckState();
-    const next = { ...cur, ...(patch || {}) };
-    storeSet(STORAGE_UPDATE_CHECK_KEY, next);
-    return next;
-  }
-
   async function checkScriptUpdateRemote(force = false) {
     const currentVersion = getCurrentScriptVersion();
-    const cached = loadUpdateCheckState();
-    const now = Date.now();
-    if (!force && cached.lastCheckedAt && now - cached.lastCheckedAt < UPDATE_CHECK_INTERVAL_MS) {
-      const hasUpdate = !!(cached.latestVersion && compareSemver(cached.latestVersion, currentVersion) > 0);
-      return {
-        ok: true,
-        fromCache: true,
-        currentVersion,
-        latestVersion: cached.latestVersion || currentVersion,
-        hasUpdate,
-        dismissed: hasUpdate && cached.dismissedVersion === cached.latestVersion,
-      };
+    if (!force && sessionUpdateCheckResult && sessionUpdateCheckResult.ok) {
+      return sessionUpdateCheckResult;
     }
-    try {
-      const resp = await gmRequest(`${SCRIPT_UPDATE_URL}?t=${now}`, {
-        anonymous: true,
-        timeout: 8000,
-      });
-      if (!resp || resp.status !== 200) {
-        return { ok: false, currentVersion, latestVersion: "", hasUpdate: false, dismissed: false };
-      }
-      const latestVersion = parseUserscriptVersion(String(resp.text || "").slice(0, 4096));
-      if (!latestVersion) {
-        return { ok: false, currentVersion, latestVersion: "", hasUpdate: false, dismissed: false };
-      }
-      const next = saveUpdateCheckState({ lastCheckedAt: now, latestVersion });
-      const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-      return {
-        ok: true,
-        fromCache: false,
-        currentVersion,
-        latestVersion,
-        hasUpdate,
-        dismissed: hasUpdate && next.dismissedVersion === latestVersion,
-      };
-    } catch (_) {
-      return { ok: false, currentVersion, latestVersion: "", hasUpdate: false, dismissed: false };
+    if (!force && inFlightUpdateCheck) {
+      return inFlightUpdateCheck;
     }
+    const doFetch = async () => {
+      try {
+        const resp = await gmRequest(`${SCRIPT_UPDATE_URL}?t=${Date.now()}`, {
+          anonymous: true,
+          timeout: 8000,
+        });
+        if (!resp || resp.status !== 200) {
+          return { ok: false, currentVersion, latestVersion: "", hasUpdate: false };
+        }
+        const latestVersion = parseUserscriptVersion(String(resp.text || "").slice(0, 4096));
+        if (!latestVersion) {
+          return { ok: false, currentVersion, latestVersion: "", hasUpdate: false };
+        }
+        const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+        const result = {
+          ok: true,
+          currentVersion,
+          latestVersion,
+          hasUpdate,
+        };
+        sessionUpdateCheckResult = result;
+        return result;
+      } catch (_) {
+        return { ok: false, currentVersion, latestVersion: "", hasUpdate: false };
+      } finally {
+        inFlightUpdateCheck = null;
+      }
+    };
+    const promise = doFetch();
+    if (!force) inFlightUpdateCheck = promise;
+    return promise;
   }
 
   function loadArtistCache() {
@@ -8523,29 +8507,27 @@
     "shh", "hmm", "tsk", "brr", "nth", "psst", "pfft",
     "vs", "ft", "pt", "mr", "ms", "mrs", "dr", "jr", "sr", "st", "nd", "rd", "th",
   ]);
-  const KNOWN_UPPERCASE_ACRONYMS = new Set([
-    // Music / audio / electronic (collision-free)
-    "DJ", "MC", "EP", "LP", "CD", "DVD", "VHS", "OST", "VIP", "BPM",
-    "IDM", "EDM", "EBM", "DNB", "UKG", "MIDI", "WAV", "FLAC", "MP3", "AAC",
-    "EQ", "FX", "SFX", "FM", "TV", "DIY", "AKA", "R&B", "B2B",
-    // Geo / general acronyms (collision-free; ambiguous words like AM/US/LA/AI/RIP stay preserved in mixed-case via Layer 4)
-    "UK", "USA", "NYC", "SF", "LDN", "FFM", "JP", "CN",
-    "VR", "HD", "HQ", "3D", "4K", "UFO", "FBI", "CIA", "NASA",
-    "CPU", "GPU", "SOS", "POV", "RPG", "SCP", "BBQ",
-  ]);
-  const COMMON_NON_ACRONYM_WORDS = new Set([
-    "in", "on", "of", "to", "at", "by", "or", "an", "as", "is", "it", "be", "do", "go", "no", "so", "up", "we", "me", "my", "he", "if", "pt", "op",
-    "the", "and", "for", "but", "nor", "yet", "you", "are", "not", "all", "one", "two", "out", "now", "new", "old", "day", "way", "man", "red", "big",
-    "mix", "dub", "end", "god", "war", "sun", "run", "fly", "sky", "cry", "dry", "try", "why", "hot", "top", "low", "raw", "wet", "bad", "mad", "sad",
-    "fun", "pop", "rap", "hip", "hop", "hit", "cut", "set", "get", "let", "put", "say", "see", "vol", "sub", "pre", "non", "off", "own", "our", "her",
-    "his", "she", "who", "how", "can", "may", "did", "had", "has", "was", "too", "yes", "far", "few", "boy", "car", "cat", "dog", "eye", "sea", "air",
-    "live", "edit", "part", "side", "disc", "full", "dark", "deep", "hard", "acid", "bass", "beat", "club", "love", "life", "time", "mind", "soul",
-    "blue", "gold", "fire", "rain", "star", "moon", "slow", "fast", "loud", "soft", "high", "long", "last", "next", "free", "pure", "real", "true",
-    "zero", "dead", "cold", "warm", "wild", "lost", "back", "down", "over", "into", "from", "with", "this", "that", "your", "they", "them", "what",
-    "when", "will", "just", "more", "than", "then", "some", "very", "here", "only", "ever", "even", "much", "such", "also", "like", "make", "made",
-    "take", "come", "came", "know", "knew", "feel", "felt", "good", "best", "home", "city", "night", "song", "tune", "tape", "demo", "solo", "trio",
-    "band", "rock", "jazz", "folk", "punk", "funk", "tech", "acid", "rave", "loop", "echo", "wave", "flow", "glow", "fade", "drop", "ride", "move",
-  ]);
+  // Built-in vowel-containing standard acronyms (collision-free; pure-consonant / X&Y / alphanumeric codes are handled by rules below)
+  const KNOWN_UPPERCASE_GROUPS = [
+    {
+      label: "音乐 / 音频 / 格式",
+      words: [
+        "EP", "OST", "VIP", "IDM", "EDM", "EBM", "UKG", "MIDI",
+        "WAV", "FLAC", "AAC", "AIFF", "ALAC", "SACD", "OGG",
+        "EQ", "DIY", "AKA", "LFO", "DAW", "VCO", "VCA", "ADSR",
+      ],
+    },
+    {
+      label: "厂牌 / 通用 / 机构",
+      words: [
+        "EMI", "RCA", "ECM",
+        "OK", "UK", "USA", "NYC", "UFO", "FBI", "CIA", "NASA",
+        "CPU", "GPU", "SOS", "POV", "USB", "HDMI", "HBO",
+        "NATO", "UNESCO", "MDMA", "ADHD", "ASAP",
+      ],
+    },
+  ];
+  const KNOWN_UPPERCASE_ACRONYMS = new Set(KNOWN_UPPERCASE_GROUPS.flatMap((g) => g.words));
   const ROMAN_NUMERAL_RE = /^(?:I{2,3}|IV|VI{1,3}|IX|XI{1,3}|XII|XIV|XV|XVI|XVII|XVIII|XIX|XX)$/i;
   const DOTTED_ACRONYM_RE = /^(?:[A-Za-z]\.){2,}[A-Za-z]?$/;
   const FILE_EXT_RE = /^(.+)\.(wav|flac|mp3|aiff|ogg|m4a|zip|exe|txt|jpg|png|gif|mov|mp4|pdf)$/i;
@@ -8573,48 +8555,45 @@
     return word.toLowerCase().replace(/[a-zA-Z\u00C0-\u024F]/, (ch) => ch.toUpperCase());
   }
 
-  function shouldKeepWordUppercase(core, origCore, opts) {
-    const { sourceIsUniformCase, customSet, pairedWithDigits } = opts || {};
+  function shouldKeepWordUppercase(core, opts) {
+    const { customSet } = opts || {};
     const lower = core.toLowerCase();
     const upper = core.toUpperCase();
 
-    // Layer 5: User custom uppercase wordlist (unconditional)
+    // 1. User custom uppercase wordlist (unconditional)
     if (customSet && customSet.has(upper)) return true;
 
-    // Layer 2: Dotted acronyms, Roman numerals, single-letter & pairs (R&B, R&S), built-in music/general dictionary
+    // 2. Dotted acronyms, Roman numerals, single-letter & pairs (R&B, R&S), built-in vowel-containing acronyms
     if (DOTTED_ACRONYM_RE.test(core)) return true;
     if (ROMAN_NUMERAL_RE.test(core)) return true;
     if (/^[a-z]&[a-z]$/i.test(core)) return true;
     if (KNOWN_UPPERCASE_ACRONYMS.has(upper)) return true;
 
-    // Layer 1: Consonant-only acronyms (2-5 chars, no A/E/I/O/U/Y -> hits DJ, FFM, SCP, KMS, BPM, VHS, DNB, SFX, etc.)
+    // 3. Consonant-only acronyms (2-5 chars, no A/E/I/O/U/Y -> hits DJ, LP, CD, BPM, DNB, VHS, HD, HQ, TB, TR, SP, etc.)
     if (/^[bcdfghjklmnpqrstvwxz]{2,5}$/i.test(core) && !CONSONANT_NON_ACRONYMS.has(lower)) return true;
 
-    // Layer 3: Alphanumeric synth / hardware / version codes (DX7, TB-303, TR-808, MPC2000, SP-404, MK2, B2B, 3D, 4K)
+    // 4. Alphanumeric codes whose letter part is single-letter, built-in acronym, or pure-consonant
+    //    (hits 3D, 4K, U2, M83, DX7, MPC2000, MK2, B2B, MP3, MP4, CD1, LP2, EP2; excludes Day1, Vol2, No1, Mix2, Act1, Pt2)
     if (ORDINAL_RE.test(core) || UNIT_MEASURE_RE.test(core)) return false;
     if (/^[a-z0-9]+$/i.test(core) && /[a-z]/i.test(core) && /\d/.test(core)) {
-      const letterCount = (core.match(/[a-z]/gi) || []).length;
-      if (letterCount >= 1 && letterCount <= 3) return true;
-    }
-    if (pairedWithDigits && /^[a-z]{2,3}$/i.test(core) && !COMMON_NON_ACRONYM_WORDS.has(lower)) {
-      return true;
+      const lettersOnly = core.replace(/\d+/g, "");
+      const lettersLower = lettersOnly.toLowerCase();
+      const lettersUpper = lettersOnly.toUpperCase();
+      if (
+        lettersOnly.length === 1 ||
+        KNOWN_UPPERCASE_ACRONYMS.has(lettersUpper) ||
+        (/^[bcdfghjklmnpqrstvwxz]{2,5}$/i.test(lettersOnly) && !CONSONANT_NON_ACRONYMS.has(lettersLower))
+      ) {
+        return true;
+      }
     }
 
-    // Layer 4: Mixed-case source intentional 2-4 letter ALL-CAPS (excluding common English words)
-    if (
-      !sourceIsUniformCase &&
-      /^[A-Z]{2,4}$/.test(origCore || core) &&
-      !COMMON_NON_ACRONYM_WORDS.has(lower) &&
-      !RYM_MINOR_WORDS.has(lower)
-    ) {
-      return true;
-    }
     return false;
   }
 
   function formatSingleTitlePart(part, opts) {
     if (!part) return part;
-    const { isRym, forceCap, sourceIsUniformCase, customSet, pairedWithDigits } = opts;
+    const { isRym, forceCap, sourceIsUniformCase, customSet } = opts;
     const m = part.match(/^([^a-zA-Z0-9\u00C0-\u024F']*)(.*?)([^a-zA-Z0-9\u00C0-\u024F'.]*)$/);
     if (!m) return part;
     const [, lead, core, trail] = m;
@@ -8645,8 +8624,8 @@
       return lead + core + trail;
     }
 
-    // 5-layer uppercase preservation check
-    if (shouldKeepWordUppercase(core, core, { sourceIsUniformCase, customSet, pairedWithDigits })) {
+    // Uppercase preservation check (custom list / built-in standard acronyms / consonant & alphanumeric rules)
+    if (shouldKeepWordUppercase(core, { customSet })) {
       return lead + upper + trail;
     }
 
@@ -8660,14 +8639,12 @@
       const parts = tok.split("-");
       return parts
         .map((p, pi) => {
-          const nextIsDigits = pi + 1 < parts.length && /^\d+[a-z]?$/i.test(parts[pi + 1].replace(/[^a-zA-Z0-9]/g, ""));
           const forcePartCap = opts.isRym
             ? (opts.isFirst && pi === 0) || (opts.isLast && pi === parts.length - 1)
             : true;
           return formatSingleTitlePart(p, {
             ...opts,
             forceCap: forcePartCap,
-            pairedWithDigits: nextIsDigits,
           });
         })
         .join("-");
@@ -8675,7 +8652,6 @@
     return formatSingleTitlePart(tok, {
       ...opts,
       forceCap: opts.isRym ? opts.isFirst || opts.isLast : true,
-      pairedWithDigits: false,
     });
   }
 
@@ -10836,6 +10812,19 @@
     }
     .priority-desc { font-size: 12px; color: #64748b; }
     .priority-drag-hint { font-size: 11px; color: #94a3b8; white-space: nowrap; flex-shrink: 0; }
+    .builtin-upper-box {
+      margin-top: 8px; padding: 10px 12px; border-radius: 8px;
+      background: #f8fafc; border: 1px solid #e2e8f0; font-size: 12px; color: #334155;
+    }
+    .builtin-upper-note { font-size: 11.5px; color: #64748b; line-height: 1.5; margin-bottom: 8px; }
+    .builtin-upper-group + .builtin-upper-group { margin-top: 8px; }
+    .builtin-upper-group-title { font-size: 11.5px; font-weight: 700; color: #475569; margin-bottom: 5px; }
+    .builtin-upper-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+    .builtin-upper-tag {
+      display: inline-block; padding: 1px 7px; border-radius: 5px;
+      background: #fff; border: 1px solid #cbd5e1; color: #1e293b;
+      font-size: 11.5px; font-weight: 600; font-family: Consolas, monospace;
+    }
     .hidden { display: none !important; }
   `;
 
@@ -10867,7 +10856,7 @@
             <div class="brand">
               <span class="dot"></span>
               <h1>网易云音乐专辑上传助手</h1>
-              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.57</button>
+              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.58</button>
               <span class="author-contact">作者联系方式（B站/小红书/网易云）：我有麒麟腿</span>
             </div>
             <div class="topbar-actions">
@@ -10879,7 +10868,7 @@
             <span id="wbUpdateBannerText">🎉 发现新版本</span>
             <div style="display:flex;align-items:center;gap:6px;">
               <button id="btnBannerUpdateNow" type="button" class="btn btn-primary btn-xs">⬆️ 立即更新</button>
-              <button id="btnBannerDismissUpdate" type="button" class="btn btn-secondary btn-xs">跳过此版本</button>
+              <button id="btnBannerDismissUpdate" type="button" class="btn btn-secondary btn-xs">收起</button>
             </div>
           </div>
 
@@ -11409,9 +11398,11 @@
               <h4 class="sub-title" style="margin:0;">格式规范化 · 自定义全大写词表</h4>
               <span id="customUpperWordsCount" class="cache-count-badge">0 个词</span>
             </div>
+            <button id="btnToggleBuiltinUpper" type="button" class="btn btn-ghost btn-xs">查看内置默认词表 ▾</button>
           </div>
           <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【可选，逗号 / 空格 / 换行分隔，作用是在使用 Discogs / RYM 规范化时强制保持全大写，可随全量备份一同导入导出】</div>
-          <textarea id="sCustomUpperWords" rows="2" placeholder="例如：ABBA RAW"></textarea>
+          <textarea id="sCustomUpperWords" rows="2" placeholder="例如：ABBA YMO DEVO"></textarea>
+          <div id="builtinUpperBox" class="builtin-upper-box hidden"></div>
           <div class="divider"></div>
           <div class="label-row" style="margin-bottom:4px;flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -11437,7 +11428,6 @@
           <div class="modal-header"><h3 id="updateModalTitle">🎉 发现新版本</h3></div>
           <div id="updateModalBody" style="font-size:13px;color:#334155;line-height:1.6;"></div>
           <div style="margin-top:16px;display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
-            <button id="btnSkipUpdateVersion" type="button" class="btn btn-ghost btn-sm">跳过此版本</button>
             <button id="btnLaterUpdate" type="button" class="btn btn-secondary btn-sm">稍后提醒</button>
             <button id="btnUpdateNow" type="button" class="btn btn-primary btn-sm">⬆️ 立即更新</button>
           </div>
@@ -14661,6 +14651,28 @@
       el.textContent = `共 ${cnt} 个词`;
     }
 
+    function updateBuiltinUpperToggleText() {
+      const btn = $("btnToggleBuiltinUpper");
+      const box = $("builtinUpperBox");
+      if (!btn || !box) return;
+      const total = KNOWN_UPPERCASE_ACRONYMS.size;
+      const expanded = !box.classList.contains("hidden");
+      btn.textContent = expanded ? `收起内置默认词表 (${total}) ▴` : `查看内置默认词表 (${total}) ▾`;
+    }
+
+    function renderBuiltinUpperWordsBox() {
+      const box = $("builtinUpperBox");
+      if (!box) return;
+      const groupsHtml = KNOWN_UPPERCASE_GROUPS.map((g) => {
+        const tags = g.words.map((w) => `<span class="builtin-upper-tag">${escapeHtml(w)}</span>`).join("");
+        return `<div class="builtin-upper-group"><div class="builtin-upper-group-title">${escapeHtml(g.label)}（${g.words.length}）</div><div class="builtin-upper-tags">${tags}</div></div>`;
+      }).join("");
+      box.innerHTML =
+        `<div class="builtin-upper-note">以下无歧义缩写已由内置白名单默认全大写，无需重复填写。另外，纯辅音 2-5 字母（如 DJ、LP、BPM、HD、TB-303）、单字母/辅音+数字型号（如 3D、4K、DX7、MP3）、带点缩写（如 R.E.M.）、罗马数字与 X&amp;Y（如 R&amp;B）也会由规则自动保持全大写。</div>` +
+        groupsHtml;
+      updateBuiltinUpperToggleText();
+    }
+
     function renderArtistCacheList() {
       const wrap = $("artistCacheList");
       const recentBox = $("artistCacheRecentBox");
@@ -14913,6 +14925,7 @@
     const currentVer = getCurrentScriptVersion();
     let availableUpdateVersion = "";
     let updatePopupShownInSession = false;
+    let updateBannerDismissedInSession = false;
     let versionBadgeResetTimer = null;
 
     const refreshVersionBadge = (tempText = "") => {
@@ -14964,10 +14977,10 @@
         refreshVersionBadge();
         $("fabOpenWorkbench").textContent = "🎵 专辑上传助手 · 有新版";
         $("wbUpdateBannerText").textContent = `🎉 发现新版本 v${res.latestVersion}（当前 v${currentVer}），点击右侧一键更新`;
-        if (!res.dismissed || manual) {
+        if (!updateBannerDismissedInSession || manual) {
           $("wbUpdateBanner").classList.remove("hidden");
         }
-        if (manual || (allowPopup && !res.dismissed && !updatePopupShownInSession)) {
+        if (manual || (allowPopup && !updatePopupShownInSession)) {
           updatePopupShownInSession = true;
           showUpdateModalFor(res.latestVersion);
         }
@@ -14990,6 +15003,7 @@
       applyUpdateCheckResult(res, { manual, allowPopup });
     };
 
+    renderBuiltinUpperWordsBox();
     refreshVersionBadge();
     setTimeout(() => {
       const isOpen = !$("wbOverlay").classList.contains("hidden");
@@ -15006,18 +15020,22 @@
     $("btnUpdateNow").addEventListener("click", openScriptUpdateInstall);
     $("btnBannerUpdateNow").addEventListener("click", openScriptUpdateInstall);
     $("btnLaterUpdate").addEventListener("click", () => $("updateNoticeModal").classList.add("hidden"));
-    const skipCurrentUpdate = () => {
-      if (availableUpdateVersion) saveUpdateCheckState({ dismissedVersion: availableUpdateVersion });
-      $("updateNoticeModal").classList.add("hidden");
+    $("btnBannerDismissUpdate").addEventListener("click", () => {
+      updateBannerDismissedInSession = true;
       $("wbUpdateBanner").classList.add("hidden");
-    };
-    $("btnSkipUpdateVersion").addEventListener("click", skipCurrentUpdate);
-    $("btnBannerDismissUpdate").addEventListener("click", skipCurrentUpdate);
+    });
 
     $("fabOpenWorkbench").addEventListener("click", () => {
       $("wbOverlay").classList.remove("hidden");
       $("miniProgress").classList.add("hidden");
-      runScriptUpdateCheck(false, true);
+      if (availableUpdateVersion) {
+        if (!updatePopupShownInSession) {
+          updatePopupShownInSession = true;
+          showUpdateModalFor(availableUpdateVersion);
+        }
+      } else {
+        runScriptUpdateCheck(false, true);
+      }
     });
     $("btnExpandFromMini").addEventListener("click", () => {
       $("wbOverlay").classList.remove("hidden");
@@ -15803,6 +15821,12 @@
     $("sCustomUpperWords").addEventListener("input", () => {
       updateCustomUpperWordsCount();
       renderArtistCacheList();
+    });
+    $("btnToggleBuiltinUpper").addEventListener("click", () => {
+      const box = $("builtinUpperBox");
+      if (!box) return;
+      box.classList.toggle("hidden");
+      updateBuiltinUpperToggleText();
     });
     $("artistCacheSearch").addEventListener("input", renderArtistCacheList);
 
