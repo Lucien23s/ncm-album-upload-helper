@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.52
+// @version      2.0.53
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
 // @match        https://music.163.com/#/wiki/add-album*
+// @match        https://music.163.com/wiki/contribution*
+// @match        https://music.163.com/#/wiki/contribution*
 // @match        https://music.163.com/artist*
 // @match        https://music.163.com/#/artist*
 // @run-at       document-idle
@@ -107,10 +109,124 @@
     }, 500);
   }
 
+  function isNcmContributionPage(pathname) {
+    return /^\/wiki\/contribution(?:\/|$)/.test(String(pathname || ""));
+  }
+
+  function findNcmContributionAnchor(doc = document) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return null;
+    const matches = Array.from(doc.querySelectorAll("a, button, span, div")).filter((el) =>
+      /^\s*云小编个人中心\s*$/.test(String(el.textContent || ""))
+    );
+    if (!matches.length) return null;
+    const innermost =
+      matches.find((el) => !matches.some((other) => other !== el && typeof el.contains === "function" && el.contains(other))) ||
+      matches[0];
+    return typeof innermost.closest === "function" ? innermost.closest("a, button") || innermost : innermost;
+  }
+
+  function mountContributionPageUploadShortcut(doc = document, win = window) {
+    if (!doc || typeof doc.createElement !== "function") return;
+    const BTN_ID = "ncm-helper-contribution-upload-btn";
+    const place = () => {
+      if (doc.getElementById && doc.getElementById(BTN_ID)) return true;
+      const anchor = findNcmContributionAnchor(doc);
+      if (!anchor) return false;
+      const link = doc.createElement("a");
+      link.id = BTN_ID;
+      link.href = "https://music.163.com/#/wiki/add-album?artistId=104700";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "点此上传专辑";
+      link.title = "网易云音乐专辑上传助手：在新标签页打开专辑上传页";
+
+      let anchorStyle = null;
+      let parentStyle = null;
+      try {
+        if (win && typeof win.getComputedStyle === "function") {
+          anchorStyle = win.getComputedStyle(anchor);
+          if (anchor.parentElement) parentStyle = win.getComputedStyle(anchor.parentElement);
+        }
+      } catch (_) {}
+
+      const anchorH = Number(anchor.offsetHeight || 0);
+      const pillH = anchorH >= 26 && anchorH <= 42 ? anchorH : 32;
+      Object.assign(link.style, {
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        height: `${pillH}px`,
+        padding: "0 16px",
+        border: "1px solid #e60026",
+        borderRadius: "999px",
+        background: "#e60026",
+        color: "#fff",
+        fontSize: "13px",
+        fontWeight: "500",
+        lineHeight: "1",
+        textDecoration: "none",
+        whiteSpace: "nowrap",
+        boxSizing: "border-box",
+        cursor: "pointer",
+        transition: "background 0.15s, border-color 0.15s",
+      });
+      link.addEventListener("mouseenter", () => {
+        link.style.background = "#c50021";
+        link.style.borderColor = "#c50021";
+      });
+      link.addEventListener("mouseleave", () => {
+        link.style.background = "#e60026";
+        link.style.borderColor = "#e60026";
+      });
+
+      if (anchorStyle && anchorStyle.position === "absolute") {
+        const rightPx = parseFloat(anchorStyle.right) || 0;
+        const anchorW = Number(anchor.offsetWidth || 0) || 120;
+        Object.assign(link.style, {
+          position: "absolute",
+          right: `${rightPx + anchorW + 12}px`,
+          top: anchorStyle.top || "auto",
+          bottom: anchorStyle.bottom || "auto",
+          transform: anchorStyle.transform && anchorStyle.transform !== "none" ? anchorStyle.transform : "",
+        });
+        anchor.insertAdjacentElement("afterend", link);
+      } else if (anchorStyle && anchorStyle.float === "right") {
+        Object.assign(link.style, { float: "right", marginRight: "12px" });
+        anchor.insertAdjacentElement("afterend", link);
+      } else if (parentStyle && /flex/i.test(String(parentStyle.display || ""))) {
+        Object.assign(link.style, { marginLeft: "auto", marginRight: "12px", flexShrink: "0" });
+        anchor.insertAdjacentElement("beforebegin", link);
+      } else {
+        Object.assign(link.style, { marginRight: "12px", verticalAlign: "middle" });
+        anchor.insertAdjacentElement("beforebegin", link);
+      }
+      return true;
+    };
+    if (place()) {
+      setTimeout(place, 1200);
+      return;
+    }
+    const deadline = Date.now() + 15000;
+    const timer = setInterval(() => {
+      if (place()) {
+        clearInterval(timer);
+        setTimeout(place, 1200);
+      } else if (Date.now() > deadline) {
+        clearInterval(timer);
+      }
+    }, 400);
+  }
+
   // On artist pages (/artist?id=...), only inject the quick upload button and exit immediately.
   const artistPageId = parseNcmArtistPageId(location.pathname, location.search);
   if (artistPageId) {
     mountArtistPageUploadShortcut(artistPageId);
+    return;
+  }
+
+  // On contribution page (/wiki/contribution), only inject the quick upload button and exit immediately.
+  if (isNcmContributionPage(location.pathname)) {
+    mountContributionPageUploadShortcut(document, window);
     return;
   }
 
