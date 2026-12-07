@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.54
+// @version      2.0.55
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -10702,8 +10702,12 @@
     }
     .settings-cred-title {
       margin: 0 0 10px; font-size: 13.5px; font-weight: 700; color: #334155; line-height: 1.4;
-      display: flex; align-items: center; gap: 6px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     }
+    .settings-cred-title-left { display: inline-flex; align-items: center; gap: 6px; }
+    .settings-cred-links { display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap; font-weight: 500; }
+    .settings-cred-links a { font-size: 11.5px; color: #2563eb; text-decoration: none; white-space: nowrap; }
+    .settings-cred-links a:hover { text-decoration: underline; }
     .priority-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; margin-bottom: 8px; }
     .priority-head-title { margin: 0; font-size: 13.5px; color: #334155; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .priority-head-note { font-size: 11.5px; font-weight: 400; color: #64748b; }
@@ -11219,22 +11223,31 @@
           <div id="settingsFeedback" class="cache-feedback hidden" style="margin-bottom:10px;"></div>
           <div class="settings-cred-box">
             <h4 class="settings-cred-title">
-              <span>资料访问凭据配置</span>
-              <span id="credHelpInfoBtn" class="date-info-icon" tabindex="0" aria-label="资料访问凭据配置说明">i</span>
+              <span class="settings-cred-title-left">
+                <span>资料访问凭据配置</span>
+                <span id="credHelpInfoBtn" class="date-info-icon" tabindex="0" aria-label="资料访问凭据配置说明">i</span>
+              </span>
+              <span class="settings-cred-links">
+                <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener">获取 Discogs Token ↗</a>
+                <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">获取 Spotify 凭据 ↗</a>
+              </span>
             </h4>
             <div class="form-grid">
               <div class="field field-span-all">
-                <div class="label-row">
-                  <label>Discogs Personal Access Token</label>
-                  <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener" style="font-size:11px;color:#2563eb;text-decoration:none;white-space:nowrap;">获取 Token ↗</a>
-                </div>
+                <label>Discogs Personal Access Token</label>
                 <div style="display:flex;gap:6px;align-items:center;">
                   <input id="sDiscogsToken" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="粘贴 Discogs Token" style="flex:1;" />
                   <button id="btnToggleDiscogsToken" type="button" class="btn btn-secondary btn-xs" title="显示 / 隐藏 Token">👁</button>
                 </div>
               </div>
               <div class="field"><label>Spotify Client ID</label><input id="sSpotifyId" type="text" autocomplete="off" data-lpignore="true" spellcheck="false" placeholder="可选" /></div>
-              <div class="field"><label>Spotify Client Secret</label><input id="sSpotifySecret" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="可选" /></div>
+              <div class="field">
+                <label>Spotify Client Secret</label>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input id="sSpotifySecret" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" spellcheck="false" placeholder="可选" style="flex:1;" />
+                  <button id="btnToggleSpotifySecret" type="button" class="btn btn-secondary btn-xs" title="显示 / 隐藏 Client Secret">👁</button>
+                </div>
+              </div>
             </div>
           </div>
           <div class="form-grid">
@@ -13545,7 +13558,7 @@
           </td>
           <td><button type="button" class="btn ${trLangCustom ? "btn-ghost" : "btn-secondary"} btn-xs track-genre-btn" data-act="edit-tr-lang">${escapeHtml(trLangLabel)}</button></td>
           <td><button type="button" class="btn ${trGenreCustom ? "btn-ghost" : "btn-secondary"} btn-xs track-genre-btn" data-act="edit-tr-genre">${escapeHtml(trGenreLabel)}</button></td>
-          <td>${state.localFiles.length ? `<select data-k="file_id">${fileOpts}</select>` : `<span style="font-size:11.5px;color:#94a3b8">未导入本地音频</span>`}</td>
+          <td${state.localFiles.length ? "" : ' style="text-align:center;"'}>${state.localFiles.length ? `<select data-k="file_id">${fileOpts}</select>` : `<span style="font-size:11.5px;color:#94a3b8">未导入本地音频</span>`}</td>
           <td style="text-align:center;">${confHtml}</td>
           <td style="text-align:center;"><button type="button" class="btn btn-secondary btn-xs" data-act="del" style="white-space:nowrap;">删除</button></td>`;
 
@@ -14953,7 +14966,7 @@
       `<div style="font-weight:700;font-size:12.5px;margin-bottom:6px;color:#fff;">📖 资料检索与直链解析说明</div>`,
       `<div style="margin-bottom:5px;"><strong>支持平台：</strong>Discogs、Bandcamp、Spotify、YouTube Music、Apple Music、Deezer、MusicBrainz。</div>`,
       `<div style="margin-bottom:5px;"><strong>关键词检索：</strong>输入专辑名（搭配艺人名更精准）即可并发搜索；其中 <strong>Discogs</strong> 与 <strong>Spotify</strong> 需先在右上角「⚙️ 设置与记忆库」中配置访问凭据才支持关键词搜索。</div>`,
-      `<div style="margin-bottom:5px;"><strong>未命中直链解析：</strong>点上方「去未命中平台核对」→ 选取平台打开搜索页 → 找到目标专辑并复制专辑页链接 → 粘贴进直链框点击「解析专辑直链」。</div>`,
+      `<div style="margin-bottom:5px;"><strong>未命中直链解析：</strong>若检索资料时未出现想要的结果，点上方「去未命中平台核对」→ 选取平台打开搜索页 → 找到目标专辑并复制专辑页链接 → 粘贴进直链框点击「解析专辑直链」。</div>`,
       `<div style="color:#cbd5e1;"><strong>提示：</strong>「去其他参考平台核对」中的站点（如 RateYourMusic）仅作人工核对参考，不支持直链解析。</div>`,
     ].join("");
     const searchHelpBtnEl = $("searchHelpInfoBtn");
@@ -14967,9 +14980,9 @@
 
     const CRED_HELP_TIP_HTML = [
       `<div style="font-weight:700;font-size:12.5px;margin-bottom:6px;color:#fff;">🔑 资料访问凭据配置说明</div>`,
-      `<div style="margin-bottom:6px;color:#cbd5e1;">可选：填后支持关键词直接搜索，不填也可通过直链解析补充资料（凭据仅保存在本地浏览器）。</div>`,
-      `<div style="margin-bottom:6px;"><strong>1. Discogs Token（免费账号即可）：</strong><br/>登录 Discogs → 点下方「获取 Token ↗」→ 点击 <code>Generate new token</code> 生成并粘贴保存。</div>`,
-      `<div><strong>2. Spotify Client ID / Secret（需有效 Premium 账号）：</strong><br/>登录 <code>developer.spotify.com/dashboard</code> → 点 <code>Create app</code> → Redirect URI 填 <code>http://127.0.0.1:8888/callback</code>（不可填 localhost）→ 勾选 <code>Web API</code> 保存 → 进入应用 <code>Settings</code> 复制 Client ID 与 Client Secret（点 View client secret 查看）粘贴保存。</div>`,
+      `<div style="margin-bottom:6px;color:#cbd5e1;">可选，填后支持关键词直接搜索，不填也可通过直链解析补充资料（凭据仅保存在本地浏览器）。</div>`,
+      `<div style="margin-bottom:6px;"><strong>1. Discogs Token（免费账号即可）：</strong><br/>点击「获取 Discogs Token ↗」打开 Discogs 链接（需登录 Discogs 账号）→ 点击 <code>Generate new token</code> 生成并粘贴保存。</div>`,
+      `<div><strong>2. Spotify Client ID / Secret（需有效 Premium 会员账号）：</strong><br/>点击「获取 Spotify 凭据 ↗」打开 Spotify 链接 → 点击 <code>Create app</code> → Redirect URI 填 <code>http://127.0.0.1:8888/callback</code>（不可填 localhost）→ 勾选 <code>Web API</code> 保存 → 进入应用 <code>Settings</code> 复制 Client ID 与 Client Secret（点 View client secret 查看）粘贴保存。</div>`,
     ].join("");
     const credHelpBtnEl = $("credHelpInfoBtn");
     if (credHelpBtnEl) {
@@ -15523,6 +15536,10 @@
 
     $("btnToggleDiscogsToken").addEventListener("click", () => {
       const inp = $("sDiscogsToken");
+      inp.type = inp.type === "password" ? "text" : "password";
+    });
+    $("btnToggleSpotifySecret").addEventListener("click", () => {
+      const inp = $("sSpotifySecret");
       inp.type = inp.type === "password" ? "text" : "password";
     });
 
