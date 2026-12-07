@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.56
+// @version      2.0.57
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -553,7 +553,7 @@
     return merged;
   }
 
-  const SCRIPT_VERSION = "2.0.56";
+  const SCRIPT_VERSION = "2.0.57";
   const SCRIPT_UPDATE_URL =
     "https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js";
   const STORAGE_UPDATE_CHECK_KEY = "ncm_helper_update_check_v1";
@@ -10867,7 +10867,7 @@
             <div class="brand">
               <span class="dot"></span>
               <h1>网易云音乐专辑上传助手</h1>
-              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">v2.0.56</button>
+              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.57</button>
               <span class="author-contact">作者联系方式（B站/小红书/网易云）：我有麒麟腿</span>
             </div>
             <div class="topbar-actions">
@@ -11411,7 +11411,7 @@
             </div>
           </div>
           <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【可选，逗号 / 空格 / 换行分隔，作用是在使用 Discogs / RYM 规范化时强制保持全大写，可随全量备份一同导入导出】</div>
-          <textarea id="sCustomUpperWords" rows="2" placeholder="例如：ABBA DOOM WARP RAW TRESOR"></textarea>
+          <textarea id="sCustomUpperWords" rows="2" placeholder="例如：ABBA RAW"></textarea>
           <div class="divider"></div>
           <div class="label-row" style="margin-bottom:4px;flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -14923,11 +14923,11 @@
         return;
       }
       if (availableUpdateVersion) {
-        badge.textContent = `v${currentVer} · 有新版`;
+        badge.textContent = `版本号：${currentVer} · 有新版`;
         badge.classList.add("has-update");
         badge.title = `发现新版本 v${availableUpdateVersion}，点击立即更新`;
       } else {
-        badge.textContent = `v${currentVer}`;
+        badge.textContent = `版本号：${currentVer}`;
         badge.classList.remove("has-update");
         badge.title = "点击手动检查更新";
       }
@@ -15789,7 +15789,6 @@
       const prevTrackNumberMode = state.settings.track_number_mode || "per_disc";
       state.settings = saveSettingsStore(collectSettingsFromModal());
       applySettingsToWorkbench(prevTrackNumberMode);
-      showSettingsFeedback("✅ 设置已保存！", false);
       const saveBtn = $("btnSaveSettings");
       if (saveBtn) {
         if (saveSettingsFlashTimer) clearTimeout(saveSettingsFlashTimer);
