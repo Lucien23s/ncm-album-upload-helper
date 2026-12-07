@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.51
+// @version      2.0.52
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -10437,10 +10437,9 @@
       display: flex; flex-direction: column; align-items: stretch; min-width: 0;
       container-type: inline-size;
     }
-    .cover-preview-tip-box {
-      width: 100%; margin-bottom: 12px; padding: 7px 11px; border-radius: 7px;
-      background: #f8fafc; border: 1px solid #cbd5e1; color: #475569;
-      font-size: 11.5px; line-height: 1.45; text-wrap: balance;
+    .cover-preview-tip {
+      width: 100%; margin: 0 0 12px; color: #667085;
+      font-size: 12px; line-height: 1.5; text-align: left;
     }
     .processed-box {
       width: 100%; max-width: 300px; aspect-ratio: 1/1; margin: 0 auto;
@@ -10461,7 +10460,7 @@
       .mode-btns { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
       .mode-btns .btn { padding: 5px 8px; font-size: 12px; gap: 4px; }
     }
-    .cover-meta-info { margin-top: 8px; font-size: 12px; color: #475467; text-align: center; }
+    .cover-meta-info { margin-top: 8px; font-size: 12px; color: #475467; text-align: left; }
 
     .tracks-footer-actions { display: flex; align-items: center; justify-content: flex-start; gap: 8px; margin-top: 10px; }
     .progress-wrap { height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-bottom: 10px; }
@@ -10891,7 +10890,7 @@
                 </div>
                 <div class="cover-preview-col">
                   <div class="sub-hint" style="margin-top:0;margin-bottom:6px;">1:1 上传成品预览</div>
-                  <div class="cover-preview-tip-box">最终提交时规范为 1:1，系统根据封面尺寸比例自动推荐规范策略（可在设置中调整阈值），也可自行挑选策略</div>
+                  <div class="cover-preview-tip">最终提交时需要规范为 1:1，系统根据原封面尺寸比例自动推荐规范策略（可在设置中调整阈值），也可自行挑选策略</div>
                   <div id="processedCoverBox" class="processed-box"><span class="empty-cell">请在左侧点选一张封面</span></div>
                   <div id="coverModeBtns" class="mode-btns hidden">
                     <button data-mode="auto" type="button" class="btn btn-sm btn-secondary">✨ 自动推荐</button>
