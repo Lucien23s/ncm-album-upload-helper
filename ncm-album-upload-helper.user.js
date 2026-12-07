@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.53
+// @version      2.0.54
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -9900,7 +9900,10 @@
       position: fixed; inset: 0; z-index: 2147483001;
       background: rgba(15, 23, 42, 0.58);
       display: flex; align-items: center; justify-content: center;
-      padding: 18px 28px;
+      padding: 18px 68px;
+    }
+    @media (max-width: 960px) {
+      .wb-overlay { padding: 18px 16px; }
     }
     .wb-shell {
       position: relative; width: 100%; max-width: 1280px; height: 92vh;
@@ -9946,6 +9949,20 @@
       background: #fff7ed; border: 1px solid #fdba74; color: #c2410c;
       font-size: 12px; font-weight: 600; line-height: 1.4;
     }
+    .search-inputs-layout { display: flex; align-items: stretch; gap: 10px; }
+    .search-inputs-main { flex: 1; min-width: 0; }
+    .search-help-rail {
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+      padding-top: 20px;
+    }
+    .search-help-icon {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 24px; height: 24px; border-radius: 50%;
+      background: #dbeafe; color: #1d4ed8; border: 1px solid #93c5fd;
+      font-size: 13px; font-weight: 800; line-height: 1; cursor: help;
+      user-select: none; transition: background 0.15s, color 0.15s, border-color 0.15s;
+    }
+    .search-help-icon:hover, .search-help-icon:focus { background: #2563eb; color: #fff; border-color: #2563eb; outline: none; }
     .direct-url-bar { display: flex; gap: 8px; margin-top: 8px; align-items: center; flex-wrap: wrap; }
     .direct-url-bar input { flex: 1; min-width: 240px; font-size: 13px; padding: 6px 10px; }
 
@@ -10456,6 +10473,13 @@
       line-height: 1.5; white-space: normal; word-break: break-word;
       box-shadow: 0 10px 26px rgba(15, 23, 42, 0.3); pointer-events: none;
     }
+    .floating-tip.wide {
+      max-width: min(460px, calc(100vw - 24px)); padding: 10px 13px; line-height: 1.55;
+    }
+    .floating-tip code {
+      background: rgba(255, 255, 255, 0.13); color: #e2e8f0;
+      padding: 1px 4px; border-radius: 4px; font-family: Consolas, monospace; font-size: 11px;
+    }
     .conf-high { color: #16a34a; font-weight: 700; white-space: nowrap; }
     .conf-mid { color: #d97706; font-weight: 700; white-space: nowrap; }
     .conf-low { color: #dc2626; font-weight: 700; white-space: nowrap; }
@@ -10605,6 +10629,15 @@
       display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 12px rgba(0,0,0,0.35);
     }
     .modal-close-outer:hover { background: #e60026; transform: scale(1.08); }
+    .wb-close-outer {
+      width: auto; min-width: 52px; height: 32px; padding: 0 12px;
+      border-radius: 999px; top: -8px; right: -60px;
+      font-size: 12.5px; font-weight: 700; white-space: nowrap;
+      font-family: inherit; letter-spacing: 0.5px;
+    }
+    @media (max-width: 960px) {
+      .wb-close-outer { top: 8px; right: 8px; }
+    }
     .lightbox-content { background: #111827; color: #fff; text-align: center; }
     .lightbox-content img { max-width: 84vw; max-height: 76vh; object-fit: contain; border-radius: 6px; }
     .lightbox-caption { margin-top: 8px; font-size: 13px; color: #cbd5e1; }
@@ -10669,8 +10702,8 @@
     }
     .settings-cred-title {
       margin: 0 0 10px; font-size: 13.5px; font-weight: 700; color: #334155; line-height: 1.4;
+      display: flex; align-items: center; gap: 6px;
     }
-    .settings-cred-note { font-size: 11.5px; font-weight: 400; color: #64748b; }
     .priority-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; margin-bottom: 8px; }
     .priority-head-title { margin: 0; font-size: 13.5px; color: #334155; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .priority-head-note { font-size: 11.5px; font-weight: 400; color: #64748b; }
@@ -10715,7 +10748,7 @@
 
     <div id="wbOverlay" class="wb-overlay hidden">
       <div class="wb-shell">
-        <button id="btnCloseWorkbench" type="button" class="modal-close-outer" title="收起工作台">✕</button>
+        <button id="btnCloseWorkbench" type="button" class="modal-close-outer wb-close-outer" title="收起工作台">收起</button>
         <div id="wbWindow" class="wb-window" style="position:relative;">
           <div id="wbDropOverlay" class="wb-drop-overlay hidden">
             <div class="wb-drop-badge">📂 松开鼠标，导入本地音频文件夹</div>
@@ -10754,20 +10787,27 @@
                 <span id="preImportHint" class="pre-import-hint">导入本地音频后，检索将自动比对全平台与 Discogs 多版本并推荐最佳匹配，步骤 ② 自动同步曲目匹配</span>
                 <button id="btnClearPreImport" type="button" class="btn btn-ghost btn-xs hidden">✕ 清除本地参考</button>
               </div>
-              <div class="search-bar search-bar-labeled">
-                <div class="search-field">
-                  <label for="searchAlbum">专辑名称</label>
-                  <input id="searchAlbum" type="text" placeholder="必填" />
+              <div class="search-inputs-layout">
+                <div class="search-inputs-main">
+                  <div class="search-bar search-bar-labeled">
+                    <div class="search-field">
+                      <label for="searchAlbum">专辑名称</label>
+                      <input id="searchAlbum" type="text" placeholder="必填" />
+                    </div>
+                    <div class="search-field">
+                      <label for="searchArtist">艺人名称</label>
+                      <input id="searchArtist" type="text" placeholder="可选，填了更精准" />
+                    </div>
+                    <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
+                  </div>
+                  <div class="direct-url-bar">
+                    <input id="directReleaseUrl" type="text" placeholder="（可选）直接粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz 的专辑页链接进行资料补充" />
+                    <button id="btnParseDirectUrl" type="button" class="btn btn-secondary btn-sm">🔗 解析专辑直链</button>
+                  </div>
                 </div>
-                <div class="search-field">
-                  <label for="searchArtist">艺人名称</label>
-                  <input id="searchArtist" type="text" placeholder="可选，填了更精准" />
+                <div class="search-help-rail">
+                  <span id="searchHelpInfoBtn" class="search-help-icon" tabindex="0" aria-label="资料检索与直链解析说明">i</span>
                 </div>
-                <button id="btnSearch" type="button" class="btn btn-primary">🔍 检索资料</button>
-              </div>
-              <div class="direct-url-bar">
-                <input id="directReleaseUrl" type="text" placeholder="（可选）直接粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz 的专辑页链接进行资料补充" />
-                <button id="btnParseDirectUrl" type="button" class="btn btn-secondary btn-sm">🔗 解析专辑直链</button>
               </div>
               <div id="searchStatus" class="status-msg"></div>
               <div id="platformStatusBar" class="platform-status-bar hidden"></div>
@@ -11178,7 +11218,10 @@
           </div>
           <div id="settingsFeedback" class="cache-feedback hidden" style="margin-bottom:10px;"></div>
           <div class="settings-cred-box">
-            <h4 class="settings-cred-title">资料访问凭据配置<span class="settings-cred-note">（可选，填后支持关键词直接搜索，不填也可通过直链解析补充资料）</span></h4>
+            <h4 class="settings-cred-title">
+              <span>资料访问凭据配置</span>
+              <span id="credHelpInfoBtn" class="date-info-icon" tabindex="0" aria-label="资料访问凭据配置说明">i</span>
+            </h4>
             <div class="form-grid">
               <div class="field field-span-all">
                 <div class="label-row">
@@ -11426,9 +11469,10 @@
       menu.style.top = `${Math.round(top)}px`;
     }
 
-    function showFloatingTipFor(anchorEl, htmlContent) {
+    function showFloatingTipFor(anchorEl, htmlContent, opts = {}) {
       const tip = $("wbFloatingTip");
       if (!tip || !anchorEl || !htmlContent) return;
+      tip.classList.toggle("wide", !!(opts && opts.wide));
       tip.innerHTML = htmlContent;
       tip.classList.remove("hidden");
       const rect = anchorEl.getBoundingClientRect();
@@ -12391,7 +12435,7 @@
       $("btnSearch").disabled = true;
       $("searchStatus").textContent = localCtx
         ? `正在并发检索全平台，并结合本地 ${localCtx.profile.trackCount} 首音频比对 Discogs 多版本...`
-        : "正在并发检索 Discogs、Bandcamp、Spotify、YouTube Music、Apple Music（全区服）、Deezer、MusicBrainz...";
+        : "正在并发检索 Discogs、Bandcamp、Spotify、YouTube Music、Apple Music、Deezer、MusicBrainz...";
       $("platformStatusBar").classList.add("hidden");
       $("searchErrors").classList.add("hidden");
       $("bestMatchBanner").classList.add("hidden");
@@ -12474,13 +12518,14 @@
     async function parseDirectUrl() {
       const url = $("directReleaseUrl").value.trim();
       if (!url) { alert("请先粘贴 Discogs / Bandcamp / Spotify / YouTube Music / Apple Music / Deezer / MusicBrainz 专辑链接"); return; }
+      const prevStatus = $("searchStatus").textContent;
       $("btnParseDirectUrl").disabled = true;
       $("searchStatus").textContent = "正在解析专辑直链...";
       try {
         const [cand, cov, err] = await parseReleaseByUrl(url, state.settings);
         if (err || !cand) {
+          $("searchStatus").textContent = prevStatus;
           alert("解析专辑直链失败：" + (err || "未知错误"));
-          $("searchStatus").textContent = "专辑直链解析失败：" + (err || "");
           return;
         }
         const exIdx = state.candidates.findIndex((c) => c.url === cand.url);
@@ -14903,6 +14948,39 @@
       });
       dateInfoBtnEl.addEventListener("blur", hideFloatingTip);
     }
+
+    const SEARCH_HELP_TIP_HTML = [
+      `<div style="font-weight:700;font-size:12.5px;margin-bottom:6px;color:#fff;">📖 资料检索与直链解析说明</div>`,
+      `<div style="margin-bottom:5px;"><strong>支持平台：</strong>Discogs、Bandcamp、Spotify、YouTube Music、Apple Music、Deezer、MusicBrainz。</div>`,
+      `<div style="margin-bottom:5px;"><strong>关键词检索：</strong>输入专辑名（搭配艺人名更精准）即可并发搜索；其中 <strong>Discogs</strong> 与 <strong>Spotify</strong> 需先在右上角「⚙️ 设置与记忆库」中配置访问凭据才支持关键词搜索。</div>`,
+      `<div style="margin-bottom:5px;"><strong>未命中直链解析：</strong>点上方「去未命中平台核对」→ 选取平台打开搜索页 → 找到目标专辑并复制专辑页链接 → 粘贴进直链框点击「解析专辑直链」。</div>`,
+      `<div style="color:#cbd5e1;"><strong>提示：</strong>「去其他参考平台核对」中的站点（如 RateYourMusic）仅作人工核对参考，不支持直链解析。</div>`,
+    ].join("");
+    const searchHelpBtnEl = $("searchHelpInfoBtn");
+    if (searchHelpBtnEl) {
+      const showSearchHelp = () => showFloatingTipFor(searchHelpBtnEl, SEARCH_HELP_TIP_HTML, { wide: true });
+      searchHelpBtnEl.addEventListener("mouseenter", showSearchHelp);
+      searchHelpBtnEl.addEventListener("mouseleave", hideFloatingTip);
+      searchHelpBtnEl.addEventListener("focus", showSearchHelp);
+      searchHelpBtnEl.addEventListener("blur", hideFloatingTip);
+    }
+
+    const CRED_HELP_TIP_HTML = [
+      `<div style="font-weight:700;font-size:12.5px;margin-bottom:6px;color:#fff;">🔑 资料访问凭据配置说明</div>`,
+      `<div style="margin-bottom:6px;color:#cbd5e1;">可选：填后支持关键词直接搜索，不填也可通过直链解析补充资料（凭据仅保存在本地浏览器）。</div>`,
+      `<div style="margin-bottom:6px;"><strong>1. Discogs Token（免费账号即可）：</strong><br/>登录 Discogs → 点下方「获取 Token ↗」→ 点击 <code>Generate new token</code> 生成并粘贴保存。</div>`,
+      `<div><strong>2. Spotify Client ID / Secret（需有效 Premium 账号）：</strong><br/>登录 <code>developer.spotify.com/dashboard</code> → 点 <code>Create app</code> → Redirect URI 填 <code>http://127.0.0.1:8888/callback</code>（不可填 localhost）→ 勾选 <code>Web API</code> 保存 → 进入应用 <code>Settings</code> 复制 Client ID 与 Client Secret（点 View client secret 查看）粘贴保存。</div>`,
+    ].join("");
+    const credHelpBtnEl = $("credHelpInfoBtn");
+    if (credHelpBtnEl) {
+      const showCredHelp = () => showFloatingTipFor(credHelpBtnEl, CRED_HELP_TIP_HTML, { wide: true });
+      credHelpBtnEl.addEventListener("mouseenter", showCredHelp);
+      credHelpBtnEl.addEventListener("mouseleave", hideFloatingTip);
+      credHelpBtnEl.addEventListener("focus", showCredHelp);
+      credHelpBtnEl.addEventListener("blur", hideFloatingTip);
+    }
+    const settingsScrollEl = $("settingsModal") && $("settingsModal").querySelector(".modal-content");
+    if (settingsScrollEl) settingsScrollEl.addEventListener("scroll", hideFloatingTip, { passive: true });
 
     $("albumLangDisplay").addEventListener("click", (e) => {
       e.stopPropagation();
