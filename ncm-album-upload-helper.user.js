@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.50
+// @version      2.0.51
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -10417,7 +10417,7 @@
     .data-table tbody tr.drag-over-top td { box-shadow: inset 0 2px 0 #2563eb; }
     .data-table tbody tr.drag-over-bottom td { box-shadow: inset 0 -2px 0 #2563eb; }
 
-    .cover-layout { display: grid; grid-template-columns: 1.5fr 1fr; gap: 18px; }
+    .cover-layout { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; align-items: start; }
     @media (max-width: 900px) { .cover-layout { grid-template-columns: 1fr; } }
     .cover-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px; }
     .cover-item { border: 2px solid #c7d2fe; border-radius: 8px; overflow: hidden; background: #fff; cursor: pointer; }
@@ -10433,20 +10433,35 @@
     .cover-warn { color: #dc2626; font-weight: 600; margin-top: 2px; }
     .cover-warn-amber { color: #d97706; font-weight: 600; margin-top: 2px; }
     .cover-warn-red { color: #dc2626; font-weight: 600; margin-top: 2px; }
+    .cover-preview-col {
+      display: flex; flex-direction: column; align-items: stretch; min-width: 0;
+      container-type: inline-size;
+    }
     .cover-preview-tip-box {
-      width: 100%; max-width: 380px; margin-bottom: 10px; padding: 6px 10px; border-radius: 7px;
+      width: 100%; margin-bottom: 12px; padding: 7px 11px; border-radius: 7px;
       background: #f8fafc; border: 1px solid #cbd5e1; color: #475569;
       font-size: 11.5px; line-height: 1.45; text-wrap: balance;
     }
     .processed-box {
-      width: 100%; max-width: 300px; aspect-ratio: 1/1;
+      width: 100%; max-width: 300px; aspect-ratio: 1/1; margin: 0 auto;
       border: 3px solid #3b82f6; border-radius: 10px; background: #dbeafe;
       box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
       display: flex; align-items: center; justify-content: center; overflow: hidden;
     }
     .processed-box img { width: 100%; height: 100%; object-fit: contain; }
-    .mode-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-    .cover-meta-info { margin-top: 8px; font-size: 12px; color: #475467; }
+    .mode-btns {
+      display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 5px; margin-top: 12px; width: 100%;
+    }
+    .mode-btns .btn {
+      width: 100%; min-width: 0; padding: 5px 4px; font-size: 11.5px; gap: 2px;
+      white-space: nowrap;
+    }
+    @container (max-width: 455px) {
+      .mode-btns { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+      .mode-btns .btn { padding: 5px 8px; font-size: 12px; gap: 4px; }
+    }
+    .cover-meta-info { margin-top: 8px; font-size: 12px; color: #475467; text-align: center; }
 
     .tracks-footer-actions { display: flex; align-items: center; justify-content: flex-start; gap: 8px; margin-top: 10px; }
     .progress-wrap { height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-bottom: 10px; }
@@ -10874,7 +10889,7 @@
                   <div id="coverPoolSourceHint" class="sub-hint hidden" style="margin-bottom:10px;">已汇聚各平台封面 + 本地文件夹图片 + 音频内嵌封面，可查看封面原图</div>
                   <div id="coverGrid" class="cover-grid"><div class="empty-cell">暂无封面候选</div></div>
                 </div>
-                <div>
+                <div class="cover-preview-col">
                   <div class="sub-hint" style="margin-top:0;margin-bottom:6px;">1:1 上传成品预览</div>
                   <div class="cover-preview-tip-box">最终提交时规范为 1:1，系统根据封面尺寸比例自动推荐规范策略（可在设置中调整阈值），也可自行挑选策略</div>
                   <div id="processedCoverBox" class="processed-box"><span class="empty-cell">请在左侧点选一张封面</span></div>
@@ -12608,7 +12623,7 @@
         const isExpanded = state.expandedCandTracks.has(idx);
         const normType = normalizeNcmAlbumType(c.release_type);
         const tracksCellHtml = trackCount
-          ? `<div class="cand-cell nowrap"><span class="cand-cell-val cand-nowrap">${trackCount} 首</span><button type="button" class="field-use-btn${isExpanded ? " active" : ""}" data-toggle-tracks="${idx}" title="${isExpanded ? "收起曲目列表" : "展开查看曲目列表"}">${isExpanded ? "收起 ▴" : "展开 ▾"}</button><button type="button" class="field-use-btn" data-use="tracks" title="仅选用此版本的曲目列表">选用</button></div>`
+          ? `<div class="cand-cell nowrap"><span class="cand-cell-val cand-nowrap">${trackCount} 首</span><button type="button" class="field-use-btn${isExpanded ? " active" : ""}" data-toggle-tracks="${idx}" title="${isExpanded ? "收起曲目列表" : "展开查看曲目列表"}">${isExpanded ? "收起 ▴" : "展开 ▾"}</button><button type="button" class="field-use-btn" data-use="tracks" title="仅选用此版本的曲目列表">选</button></div>`
           : `<span style="color:#94a3b8;">0 首</span>`;
         let matchRowHtml = "";
         if (state.localFiles.length > 0 && c._local_eval && c._local_eval.valid) {
