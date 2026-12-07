@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.58
+// @version      2.0.59
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -477,6 +477,53 @@
     return out;
   }
 
+  // Built-in vowel-containing standard acronyms (collision-free; pure-consonant / X&Y / alphanumeric codes are handled by rules)
+  const KNOWN_UPPERCASE_GROUPS = [
+    {
+      label: "音乐 / 音频 / 格式",
+      words: [
+        "EP", "OST", "VIP", "IDM", "EDM", "EBM", "UKG", "MIDI",
+        "WAV", "FLAC", "AAC", "AIFF", "ALAC", "SACD", "OGG",
+        "EQ", "DIY", "AKA", "LFO", "DAW", "VCO", "VCA", "ADSR",
+      ],
+    },
+    {
+      label: "厂牌 / 通用 / 机构",
+      words: [
+        "EMI", "RCA", "ECM",
+        "OK", "UK", "USA", "NYC", "UFO", "FBI", "CIA", "NASA",
+        "CPU", "GPU", "SOS", "POV", "USB", "HDMI", "HBO",
+        "NATO", "UNESCO", "MDMA", "ADHD", "ASAP",
+      ],
+    },
+  ];
+  const KNOWN_UPPERCASE_ACRONYMS = new Set(KNOWN_UPPERCASE_GROUPS.flatMap((g) => g.words));
+
+  function normalizeDisabledBuiltinUpperWords(raw) {
+    const out = [];
+    const seen = new Set();
+    let items = [];
+    if (raw instanceof Set) items = Array.from(raw);
+    else if (Array.isArray(raw)) items = raw;
+    else if (typeof raw === "string") items = raw.split(/[\s,，;；、]+/);
+    for (const it of items) {
+      const w = String(it || "").trim().toUpperCase();
+      if (w && KNOWN_UPPERCASE_ACRONYMS.has(w) && !seen.has(w)) {
+        seen.add(w);
+        out.push(w);
+      }
+    }
+    return out;
+  }
+
+  function buildUpperWordOpts(settingsObj) {
+    const s = settingsObj && typeof settingsObj === "object" ? settingsObj : {};
+    return {
+      custom: String(s.custom_uppercase_words || ""),
+      disabledBuiltin: normalizeDisabledBuiltinUpperWords(s.disabled_builtin_uppercase_words),
+    };
+  }
+
   const DEFAULT_SETTINGS = {
     discogs_token: "",
     spotify_client_id: "",
@@ -488,6 +535,7 @@
     default_language: "",
     default_title_format: "title_all", // title_all / title_rym / lower / upper
     custom_uppercase_words: "",
+    disabled_builtin_uppercase_words: [],
     track_number_mode: "per_disc", // per_disc (跨碟重置为1) / continuous (跨碟连续递增)
     match_warn_threshold: 95, // 自动填表前整体匹配度警告阈值 (%)
   };
@@ -537,6 +585,7 @@
       ? merged.default_title_format
       : "title_all";
     merged.custom_uppercase_words = String(merged.custom_uppercase_words || "").trim();
+    merged.disabled_builtin_uppercase_words = normalizeDisabledBuiltinUpperWords(merged.disabled_builtin_uppercase_words);
     merged.track_number_mode = merged.track_number_mode === "continuous" ? "continuous" : "per_disc";
     const thrMatch = Number(merged.match_warn_threshold);
     merged.match_warn_threshold = Number.isFinite(thrMatch) && thrMatch >= 50 && thrMatch <= 100 ? thrMatch : 95;
@@ -553,7 +602,7 @@
     return merged;
   }
 
-  const SCRIPT_VERSION = "2.0.58";
+  const SCRIPT_VERSION = "2.0.59";
   const SCRIPT_UPDATE_URL =
     "https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js";
 
@@ -648,7 +697,7 @@
       if (ts > maxTs) maxTs = ts;
     }
     const nextTs = Math.max(Date.now(), maxTs + 1);
-    const effectiveUpper = customUpperWords || (loadSettings().custom_uppercase_words || "");
+    const effectiveUpper = customUpperWords || buildUpperWordOpts(loadSettings());
     cache[key] = {
       alias: normalizeArtistCacheAlias(clean, effectiveUpper),
       ncm_id: String(ncmId).trim(),
@@ -836,12 +885,12 @@
 
   function serializeFullBackup(settingsObj, artistCacheObj) {
     const normSettings = normalizeSettingsObject(settingsObj);
-    const customUpper = normSettings.custom_uppercase_words || "";
-    const sorted = getSortedArtistCacheEntries(artistCacheObj, "", customUpper);
+    const upperOpts = buildUpperWordOpts(normSettings);
+    const sorted = getSortedArtistCacheEntries(artistCacheObj, "", upperOpts);
     const artists = {};
     for (const [key, val] of sorted) {
       const rec = {
-        alias: normalizeArtistCacheAlias(val.alias || key, customUpper),
+        alias: normalizeArtistCacheAlias(val.alias || key, upperOpts),
         ncm_id: String(val.ncm_id || "").trim(),
         ncm_name: String(val.ncm_name || val.alias || key).trim(),
       };
@@ -885,7 +934,7 @@
       if (parsed.artists && typeof parsed.artists === "object") {
         const artistRes = parseArtistCacheBackup(
           JSON.stringify({ schema: "ncm-album-helper-artist-cache", artists: parsed.artists }),
-          settings.custom_uppercase_words || ""
+          buildUpperWordOpts(settings)
         );
         if (artistRes.ok) {
           entries = artistRes.entries;
@@ -8507,27 +8556,6 @@
     "shh", "hmm", "tsk", "brr", "nth", "psst", "pfft",
     "vs", "ft", "pt", "mr", "ms", "mrs", "dr", "jr", "sr", "st", "nd", "rd", "th",
   ]);
-  // Built-in vowel-containing standard acronyms (collision-free; pure-consonant / X&Y / alphanumeric codes are handled by rules below)
-  const KNOWN_UPPERCASE_GROUPS = [
-    {
-      label: "音乐 / 音频 / 格式",
-      words: [
-        "EP", "OST", "VIP", "IDM", "EDM", "EBM", "UKG", "MIDI",
-        "WAV", "FLAC", "AAC", "AIFF", "ALAC", "SACD", "OGG",
-        "EQ", "DIY", "AKA", "LFO", "DAW", "VCO", "VCA", "ADSR",
-      ],
-    },
-    {
-      label: "厂牌 / 通用 / 机构",
-      words: [
-        "EMI", "RCA", "ECM",
-        "OK", "UK", "USA", "NYC", "UFO", "FBI", "CIA", "NASA",
-        "CPU", "GPU", "SOS", "POV", "USB", "HDMI", "HBO",
-        "NATO", "UNESCO", "MDMA", "ADHD", "ASAP",
-      ],
-    },
-  ];
-  const KNOWN_UPPERCASE_ACRONYMS = new Set(KNOWN_UPPERCASE_GROUPS.flatMap((g) => g.words));
   const ROMAN_NUMERAL_RE = /^(?:I{2,3}|IV|VI{1,3}|IX|XI{1,3}|XII|XIV|XV|XVI|XVII|XVIII|XIX|XX)$/i;
   const DOTTED_ACRONYM_RE = /^(?:[A-Za-z]\.){2,}[A-Za-z]?$/;
   const FILE_EXT_RE = /^(.+)\.(wav|flac|mp3|aiff|ogg|m4a|zip|exe|txt|jpg|png|gif|mov|mp4|pdf)$/i;
@@ -8551,14 +8579,38 @@
     return set;
   }
 
+  function parseUppercaseOptions(customOrOpts, disabledBuiltinRaw = null) {
+    if (
+      customOrOpts &&
+      typeof customOrOpts === "object" &&
+      !(customOrOpts instanceof Set) &&
+      !Array.isArray(customOrOpts)
+    ) {
+      return {
+        customSet: parseCustomUppercaseSet(customOrOpts.custom || customOrOpts.custom_uppercase_words || ""),
+        disabledBuiltinSet: parseCustomUppercaseSet(
+          disabledBuiltinRaw !== null && disabledBuiltinRaw !== undefined
+            ? disabledBuiltinRaw
+            : customOrOpts.disabledBuiltin || customOrOpts.disabled_builtin_uppercase_words || []
+        ),
+      };
+    }
+    return {
+      customSet: parseCustomUppercaseSet(customOrOpts || ""),
+      disabledBuiltinSet: parseCustomUppercaseSet(disabledBuiltinRaw || []),
+    };
+  }
+
   function capFirstLetter(word) {
     return word.toLowerCase().replace(/[a-zA-Z\u00C0-\u024F]/, (ch) => ch.toUpperCase());
   }
 
   function shouldKeepWordUppercase(core, opts) {
-    const { customSet } = opts || {};
+    const { customSet, disabledBuiltinSet } = opts || {};
     const lower = core.toLowerCase();
     const upper = core.toUpperCase();
+    const isBuiltinAllowed = (w) =>
+      KNOWN_UPPERCASE_ACRONYMS.has(w) && !(disabledBuiltinSet && disabledBuiltinSet.has(w));
 
     // 1. User custom uppercase wordlist (unconditional)
     if (customSet && customSet.has(upper)) return true;
@@ -8567,7 +8619,7 @@
     if (DOTTED_ACRONYM_RE.test(core)) return true;
     if (ROMAN_NUMERAL_RE.test(core)) return true;
     if (/^[a-z]&[a-z]$/i.test(core)) return true;
-    if (KNOWN_UPPERCASE_ACRONYMS.has(upper)) return true;
+    if (isBuiltinAllowed(upper)) return true;
 
     // 3. Consonant-only acronyms (2-5 chars, no A/E/I/O/U/Y -> hits DJ, LP, CD, BPM, DNB, VHS, HD, HQ, TB, TR, SP, etc.)
     if (/^[bcdfghjklmnpqrstvwxz]{2,5}$/i.test(core) && !CONSONANT_NON_ACRONYMS.has(lower)) return true;
@@ -8581,7 +8633,7 @@
       const lettersUpper = lettersOnly.toUpperCase();
       if (
         lettersOnly.length === 1 ||
-        KNOWN_UPPERCASE_ACRONYMS.has(lettersUpper) ||
+        isBuiltinAllowed(lettersUpper) ||
         (/^[bcdfghjklmnpqrstvwxz]{2,5}$/i.test(lettersOnly) && !CONSONANT_NON_ACRONYMS.has(lettersLower))
       ) {
         return true;
@@ -8593,7 +8645,7 @@
 
   function formatSingleTitlePart(part, opts) {
     if (!part) return part;
-    const { isRym, forceCap, sourceIsUniformCase, customSet } = opts;
+    const { isRym, forceCap, sourceIsUniformCase, customSet, disabledBuiltinSet } = opts;
     const m = part.match(/^([^a-zA-Z0-9\u00C0-\u024F']*)(.*?)([^a-zA-Z0-9\u00C0-\u024F'.]*)$/);
     if (!m) return part;
     const [, lead, core, trail] = m;
@@ -8625,7 +8677,7 @@
     }
 
     // Uppercase preservation check (custom list / built-in standard acronyms / consonant & alphanumeric rules)
-    if (shouldKeepWordUppercase(core, { customSet })) {
+    if (shouldKeepWordUppercase(core, { customSet, disabledBuiltinSet })) {
       return lead + upper + trail;
     }
 
@@ -8655,7 +8707,7 @@
     });
   }
 
-  function formatRymSegment(seg, sourceIsUniformCase, customSet) {
+  function formatRymSegment(seg, sourceIsUniformCase, customSet, disabledBuiltinSet) {
     const rawTokens = seg.split(/(\s+)/);
     const wordIndices = [];
     rawTokens.forEach((tok, i) => {
@@ -8672,26 +8724,27 @@
         isLast: idx === lastIdx,
         sourceIsUniformCase,
         customSet,
+        disabledBuiltinSet,
       });
     }
     return rawTokens.join("");
   }
 
-  function formatTrackTitle(rawTitle, mode, customUppercaseRaw = "") {
+  function formatTrackTitle(rawTitle, mode, customUppercaseRaw = "", disabledBuiltinRaw = null) {
     const text = String(rawTitle || "");
     if (!text.trim()) return text;
     if (mode === "lower") return text.toLowerCase();
     if (mode === "upper") return text.toUpperCase();
     const letters = text.replace(/[^a-zA-Z]/g, "");
     const uniform = !letters || letters === letters.toUpperCase() || letters === letters.toLowerCase();
-    const customSet = parseCustomUppercaseSet(customUppercaseRaw);
+    const { customSet, disabledBuiltinSet } = parseUppercaseOptions(customUppercaseRaw, disabledBuiltinRaw);
 
     if (mode === "title_all") {
       return text
         .split(/(\s+|[:?!()[\]"—–/])/)
         .map((p) =>
           /[a-zA-Z0-9\u00C0-\u024F]/.test(p)
-            ? formatWordToken(p, { isRym: false, isFirst: true, isLast: true, sourceIsUniformCase: uniform, customSet })
+            ? formatWordToken(p, { isRym: false, isFirst: true, isLast: true, sourceIsUniformCase: uniform, customSet, disabledBuiltinSet })
             : p
         )
         .join("");
@@ -8699,7 +8752,7 @@
     if (mode === "title_rym") {
       return text
         .split(/([:?!()[\]"—–/]|\s+-\s+)/)
-        .map((p, i) => (i % 2 === 1 ? p : formatRymSegment(p, uniform, customSet)))
+        .map((p, i) => (i % 2 === 1 ? p : formatRymSegment(p, uniform, customSet, disabledBuiltinSet)))
         .join("");
     }
     return text;
@@ -10813,18 +10866,33 @@
     .priority-desc { font-size: 12px; color: #64748b; }
     .priority-drag-hint { font-size: 11px; color: #94a3b8; white-space: nowrap; flex-shrink: 0; }
     .builtin-upper-box {
-      margin-top: 8px; padding: 10px 12px; border-radius: 8px;
+      margin-top: 8px; padding: 10px 12px 12px; border-radius: 8px;
       background: #f8fafc; border: 1px solid #e2e8f0; font-size: 12px; color: #334155;
     }
     .builtin-upper-note { font-size: 11.5px; color: #64748b; line-height: 1.5; margin-bottom: 8px; }
-    .builtin-upper-group + .builtin-upper-group { margin-top: 8px; }
-    .builtin-upper-group-title { font-size: 11.5px; font-weight: 700; color: #475569; margin-bottom: 5px; }
-    .builtin-upper-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+    .builtin-upper-group + .builtin-upper-group { margin-top: 10px; }
+    .builtin-upper-group-title { font-size: 11.5px; font-weight: 700; color: #475569; margin-bottom: 8px; }
+    .builtin-upper-tags { display: flex; flex-wrap: wrap; gap: 9px 10px; }
     .builtin-upper-tag {
-      display: inline-block; padding: 1px 7px; border-radius: 5px;
+      position: relative; display: inline-flex; align-items: center;
+      padding: 2px 10px 2px 8px; border-radius: 5px;
       background: #fff; border: 1px solid #cbd5e1; color: #1e293b;
       font-size: 11.5px; font-weight: 600; font-family: Consolas, monospace;
+      line-height: 1.5;
     }
+    .builtin-upper-tag-remove {
+      position: absolute; top: -6px; right: -6px;
+      width: 14px; height: 14px; padding: 0;
+      border-radius: 50%; border: 1px solid #cbd5e1;
+      background: #fff; color: #64748b;
+      font-size: 10px; line-height: 1; font-weight: 700; font-family: system-ui, sans-serif;
+      display: inline-flex; align-items: center; justify-content: center;
+      cursor: pointer; transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+    .builtin-upper-tag-remove:hover {
+      background: #e60026; border-color: #e60026; color: #fff;
+    }
+    .builtin-upper-empty { font-size: 11.5px; color: #94a3b8; font-style: italic; }
     .hidden { display: none !important; }
   `;
 
@@ -10856,7 +10924,7 @@
             <div class="brand">
               <span class="dot"></span>
               <h1>网易云音乐专辑上传助手</h1>
-              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.58</button>
+              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.59</button>
               <span class="author-contact">作者联系方式（B站/小红书/网易云）：我有麒麟腿</span>
             </div>
             <div class="topbar-actions">
@@ -11398,9 +11466,12 @@
               <h4 class="sub-title" style="margin:0;">格式规范化 · 自定义全大写词表</h4>
               <span id="customUpperWordsCount" class="cache-count-badge">0 个词</span>
             </div>
-            <button id="btnToggleBuiltinUpper" type="button" class="btn btn-ghost btn-xs">查看内置默认词表 ▾</button>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button id="btnResetBuiltinUpper" type="button" class="btn btn-ghost btn-xs hidden" style="flex-shrink:0;">↺ 恢复默认</button>
+              <button id="btnToggleBuiltinUpper" type="button" class="btn btn-ghost btn-xs">查看内置默认词表 ▾</button>
+            </div>
           </div>
-          <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">【可选，逗号 / 空格 / 换行分隔，作用是在使用 Discogs / RYM 规范化时强制保持全大写，可随全量备份一同导入导出】</div>
+          <div class="sub-hint" style="margin-top:0;margin-bottom:8px;">可选，逗号 / 空格 / 换行分隔，作用是在使用 Discogs / RYM 规范化时强制保持全大写，可随全量备份一同导入导出</div>
           <textarea id="sCustomUpperWords" rows="2" placeholder="例如：ABBA YMO DEVO"></textarea>
           <div id="builtinUpperBox" class="builtin-upper-box hidden"></div>
           <div class="divider"></div>
@@ -11526,6 +11597,7 @@
       trackGenreTargetIdx: null,
       trackGenreTemp: [],
       settingsPriorityDraft: [...DEFAULT_SOURCE_PRIORITY],
+      settingsDisabledBuiltinUpperDraft: [],
       dateResolutionNote: "",
       autofillLogs: [],
     };
@@ -12869,7 +12941,7 @@
         validateDateInputUI(true);
         updateDateResolutionInfo(dr);
       } else if (field === "label") {
-        $("fCompany").value = formatLabelDiscogs(c.normalized_label || c.label || "", state.settings.custom_uppercase_words);
+        $("fCompany").value = formatLabelDiscogs(c.normalized_label || c.label || "", buildUpperWordOpts(state.settings));
       } else if (field === "release_type") {
         $("fType").value = normalizeNcmAlbumType(c.release_type);
       } else if (field === "tracks") {
@@ -13029,7 +13101,7 @@
       $("btnRestoreOrigAlbumTitle").classList.add("hidden");
       autoResize($("fTitle"));
       $("fType").value = normalizeNcmAlbumType(c.release_type);
-      $("fCompany").value = formatLabelDiscogs(c.normalized_label || c.label || "", state.settings.custom_uppercase_words);
+      $("fCompany").value = formatLabelDiscogs(c.normalized_label || c.label || "", buildUpperWordOpts(state.settings));
       const dr = resolveReleaseDate(c, state.candidates, state.settings.source_priority);
       const finalDate = overrideDate || dr.final_date || "";
       $("fDate").value = finalDate;
@@ -13556,7 +13628,7 @@
         albumTitle: ($("fTitle") && $("fTitle").value.trim()) || (state.localProfile && state.localProfile.album) || "",
         releaseGroup: (state.localProfile && state.localProfile.releaseGroup) || "",
         formatMode: ($("trackTitleFormatSelect") && $("trackTitleFormatSelect").value) || state.settings.default_title_format || "title_all",
-        customUpperWords: state.settings.custom_uppercase_words || "",
+        customUpperWords: buildUpperWordOpts(state.settings),
       };
 
       body.innerHTML = "";
@@ -14188,7 +14260,7 @@
         row.querySelector("button").addEventListener("click", () => {
           const binding = { name: c.name, ncm_id: c.id, ncm_name: c.name, unlinked: false };
           commitArtistToTarget(binding);
-          const upperWords = state.settings.custom_uppercase_words || "";
+          const upperWords = buildUpperWordOpts(state.settings);
           state.artistCache = rememberArtistStore(c.name, c.id, c.name, upperWords);
           if (q && !/^\d+$/.test(q) && q.toLowerCase() !== String(c.name || "").trim().toLowerCase()) {
             state.artistCache = rememberArtistStore(q, c.id, c.name, upperWords);
@@ -14653,23 +14725,50 @@
 
     function updateBuiltinUpperToggleText() {
       const btn = $("btnToggleBuiltinUpper");
+      const resetBtn = $("btnResetBuiltinUpper");
       const box = $("builtinUpperBox");
       if (!btn || !box) return;
       const total = KNOWN_UPPERCASE_ACRONYMS.size;
+      const disabledCount = normalizeDisabledBuiltinUpperWords(state.settingsDisabledBuiltinUpperDraft).length;
+      const activeCount = Math.max(0, total - disabledCount);
+      const countText = disabledCount > 0 ? `${activeCount}/${total}` : `${total}`;
       const expanded = !box.classList.contains("hidden");
-      btn.textContent = expanded ? `收起内置默认词表 (${total}) ▴` : `查看内置默认词表 (${total}) ▾`;
+      btn.textContent = expanded ? `收起内置默认词表 (${countText}) ▴` : `查看内置默认词表 (${countText}) ▾`;
+      if (resetBtn) {
+        resetBtn.classList.toggle("hidden", disabledCount === 0);
+      }
     }
 
     function renderBuiltinUpperWordsBox() {
       const box = $("builtinUpperBox");
       if (!box) return;
+      const disabledSet = new Set(normalizeDisabledBuiltinUpperWords(state.settingsDisabledBuiltinUpperDraft));
       const groupsHtml = KNOWN_UPPERCASE_GROUPS.map((g) => {
-        const tags = g.words.map((w) => `<span class="builtin-upper-tag">${escapeHtml(w)}</span>`).join("");
-        return `<div class="builtin-upper-group"><div class="builtin-upper-group-title">${escapeHtml(g.label)}（${g.words.length}）</div><div class="builtin-upper-tags">${tags}</div></div>`;
+        const activeWords = g.words.filter((w) => !disabledSet.has(w));
+        const tagsHtml = activeWords.length
+          ? activeWords
+              .map(
+                (w) =>
+                  `<span class="builtin-upper-tag"><span>${escapeHtml(w)}</span><button type="button" class="builtin-upper-tag-remove" data-word="${escapeHtml(w)}" title="移除内置词 ${escapeHtml(w)}">×</button></span>`
+              )
+              .join("")
+          : `<span class="builtin-upper-empty">该分组内置词已全部移除</span>`;
+        const groupCountText = activeWords.length === g.words.length ? `${g.words.length}` : `${activeWords.length}/${g.words.length}`;
+        return `<div class="builtin-upper-group"><div class="builtin-upper-group-title">${escapeHtml(g.label)}（${groupCountText}）</div><div class="builtin-upper-tags">${tagsHtml}</div></div>`;
       }).join("");
       box.innerHTML =
-        `<div class="builtin-upper-note">以下无歧义缩写已由内置白名单默认全大写，无需重复填写。另外，纯辅音 2-5 字母（如 DJ、LP、BPM、HD、TB-303）、单字母/辅音+数字型号（如 3D、4K、DX7、MP3）、带点缩写（如 R.E.M.）、罗马数字与 X&amp;Y（如 R&amp;B）也会由规则自动保持全大写。</div>` +
+        `<div class="builtin-upper-note">以下无歧义缩写已由内置白名单默认全大写，无需重复填写；点击右上角 × 可从内置词表移除（保存后生效）。另外，纯辅音 2-5 字母（如 DJ、LP、BPM、HD、TB-303）、单字母/辅音+数字型号（如 3D、4K、DX7、MP3）、带点缩写（如 R.E.M.）、罗马数字与 X&amp;Y（如 R&amp;B）也会由规则自动保持全大写。</div>` +
         groupsHtml;
+      box.querySelectorAll(".builtin-upper-tag-remove").forEach((rmBtn) => {
+        rmBtn.addEventListener("click", () => {
+          const w = String(rmBtn.dataset.word || "").trim().toUpperCase();
+          if (!w) return;
+          const next = normalizeDisabledBuiltinUpperWords([...state.settingsDisabledBuiltinUpperDraft, w]);
+          state.settingsDisabledBuiltinUpperDraft = next;
+          renderBuiltinUpperWordsBox();
+          renderArtistCacheList();
+        });
+      });
       updateBuiltinUpperToggleText();
     }
 
@@ -14679,7 +14778,10 @@
       const countEl = $("artistCacheCount");
       const searchEl = $("artistCacheSearch");
       const query = searchEl ? searchEl.value.trim() : "";
-      const upperWords = ($("sCustomUpperWords") && $("sCustomUpperWords").value) || state.settings.custom_uppercase_words || "";
+      const upperWords = {
+        custom: ($("sCustomUpperWords") && $("sCustomUpperWords").value) || state.settings.custom_uppercase_words || "",
+        disabledBuiltin: state.settingsDisabledBuiltinUpperDraft,
+      };
       const allEntries = getSortedArtistCacheEntries(state.artistCache, "", upperWords);
       const entries = query ? getSortedArtistCacheEntries(state.artistCache, query, upperWords) : allEntries;
 
@@ -14833,6 +14935,8 @@
       $("sDefaultTitleFormat").value = s.default_title_format || "title_all";
       $("sCustomUpperWords").value = s.custom_uppercase_words || "";
       updateCustomUpperWordsCount();
+      state.settingsDisabledBuiltinUpperDraft = [...normalizeDisabledBuiltinUpperWords(s.disabled_builtin_uppercase_words)];
+      renderBuiltinUpperWordsBox();
       $("sTrackNumberMode").value = s.track_number_mode === "continuous" ? "continuous" : "per_disc";
       const curThr = Number(s.match_warn_threshold);
       $("sMatchWarnThreshold").value = String([90, 95, 98, 100].includes(curThr) ? curThr : 95);
@@ -14856,6 +14960,7 @@
         default_language: lVal === "" ? "" : isValidNcmLanguage(lVal) ? lVal : "",
         default_title_format: $("sDefaultTitleFormat").value || "title_all",
         custom_uppercase_words: $("sCustomUpperWords").value.trim(),
+        disabled_builtin_uppercase_words: [...state.settingsDisabledBuiltinUpperDraft],
         track_number_mode: $("sTrackNumberMode").value === "continuous" ? "continuous" : "per_disc",
         match_warn_threshold: parseInt($("sMatchWarnThreshold").value, 10) || 95,
       });
@@ -15003,6 +15108,7 @@
       applyUpdateCheckResult(res, { manual, allowPopup });
     };
 
+    state.settingsDisabledBuiltinUpperDraft = [...normalizeDisabledBuiltinUpperWords(state.settings.disabled_builtin_uppercase_words)];
     renderBuiltinUpperWordsBox();
     refreshVersionBadge();
     setTimeout(() => {
@@ -15154,7 +15260,7 @@
       const cur = $("fTitle").value.replace(/[\r\n]+/g, " ").trim();
       if (!cur) return;
       if (state.origAlbumTitle === null) state.origAlbumTitle = cur;
-      $("fTitle").value = formatTrackTitle(state.origAlbumTitle, mode, state.settings.custom_uppercase_words);
+      $("fTitle").value = formatTrackTitle(state.origAlbumTitle, mode, buildUpperWordOpts(state.settings));
       autoResize($("fTitle"));
       $("btnRestoreOrigAlbumTitle").classList.remove("hidden");
     }
@@ -15618,7 +15724,7 @@
       const mode = $("trackTitleFormatSelect").value || "title_all";
       state.tracks.forEach((t) => {
         if (typeof t._orig_title !== "string") t._orig_title = t.title || "";
-        t.title = formatTrackTitle(t._orig_title, mode, state.settings.custom_uppercase_words);
+        t.title = formatTrackTitle(t._orig_title, mode, buildUpperWordOpts(state.settings));
       });
       $("btnRestoreOrigTitles").classList.remove("hidden");
       markBestMatchModified();
@@ -15827,6 +15933,11 @@
       if (!box) return;
       box.classList.toggle("hidden");
       updateBuiltinUpperToggleText();
+    });
+    $("btnResetBuiltinUpper").addEventListener("click", () => {
+      state.settingsDisabledBuiltinUpperDraft = [];
+      renderBuiltinUpperWordsBox();
+      renderArtistCacheList();
     });
     $("artistCacheSearch").addEventListener("input", renderArtistCacheList);
 
