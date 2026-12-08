@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.59
+// @version      2.0.60
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -602,7 +602,7 @@
     return merged;
   }
 
-  const SCRIPT_VERSION = "2.0.59";
+  const SCRIPT_VERSION = "2.0.60";
   const SCRIPT_UPDATE_URL =
     "https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js";
 
@@ -9049,64 +9049,313 @@
     return false;
   }
 
-  async function fillNcmArtistSelect(containerRoot, artists, logFn = () => {}, rootScope = document) {
+  function isLikelyRawNumericArtistTag(tagText, art) {
+    if (!art || !art.ncm_id || art.unlinked) return false;
+    const idStr = String(art.ncm_id || "").trim();
+    if (!idStr || !/^\d+$/.test(idStr)) return false;
+    const cleanTag = String(tagText || "").replace(/[×✕]\s*$/g, "").trim();
+    if (!cleanTag) return false;
+    const targetName = String(art.ncm_name || art.name || "").trim();
+    return cleanTag === idStr && targetName !== idStr;
+  }
+
+  function isArtistDropdownNoiseText(rawText) {
+    const t = String(rawText || "").replace(/\s+/g, " ").trim();
+    if (!t) return true;
+    if (/(?:点击直接添加|直接添加|新建艺人|创建艺人|添加新艺人)/.test(t)) return true;
+    if (/^(?:加载中|搜索中|正在搜索|暂无数据|无数据|暂无匹配|未找到)(?:[\s.。…!！]|$)/.test(t)) return true;
+    if (/^(?:no\s*data|loading)\b/i.test(t)) return true;
+    return false;
+  }
+
+  function pickBestNcmArtistOption(candidates, art, searchKeyword, existingTagTexts = []) {
+    if (!Array.isArray(candidates) || !candidates.length || !art) return null;
+    const idStr = String(art.ncm_id || "").trim();
+    const keyStr = String(searchKeyword || "").trim();
+    const isIdSearch = !!(idStr && keyStr === idStr);
+    const ncmNameLow = String(art.ncm_name || "").trim().toLowerCase();
+    const nameLow = String(art.name || "").trim().toLowerCase();
+    const targetNames = [ncmNameLow, nameLow].filter(Boolean);
+    const existingSet = new Set(
+      (existingTagTexts || []).map((t) => String(t || "").replace(/[×✕]\s*$/g, "").trim().toLowerCase()).filter(Boolean)
+    );
+
+    const valid = [];
+    for (const cand of candidates) {
+      if (!cand || cand.isLoadingOrEmpty || cand.isDirectAdd) continue;
+      const text = String(cand.text || "").replace(/\s+/g, " ").trim();
+      if (!text && !cand.hasImg) continue;
+      if (isArtistDropdownNoiseText(text)) continue;
+      // Never click Ant Design tags-mode raw numeric echo option (e.g. "332538" without avatar)
+      if (idStr && /^\d+$/.test(idStr) && text === idStr && !cand.hasImg && !targetNames.includes(idStr)) {
+        continue;
+      }
+      valid.push({ ...cand, text, lower: text.toLowerCase() });
+    }
+    if (!valid.length) return null;
+
+    const matchesTargetName = (low) => targetNames.some((tn) => tn && low.includes(tn));
+    const exactTargetName = (low) => targetNames.some((tn) => tn && low === tn);
+    const matchesId = (txt) => !!(idStr && new RegExp(`(?:^|\\D)${idStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\D|$)`).test(txt));
+
+    // Priority 1: Both ID and target name match
+    const p1 = valid.find((c) => matchesId(c.text) && matchesTargetName(c.lower));
+    if (p1) return p1;
+
+    // Priority 2: Target name matches
+    const nameHits = valid.filter((c) => matchesTargetName(c.lower));
+    if (nameHits.length) {
+      const exactHits = nameHits.filter((c) => exactTargetName(c.lower));
+      if (isIdSearch) {
+        return exactHits.find((c) => c.hasImg) || exactHits[0] || nameHits.find((c) => c.hasImg) || nameHits[0];
+      }
+      // On name fallback search, only pick if unambiguous (single matching candidate or single exact match)
+      if (exactHits.length === 1) return exactHits[0];
+      if (nameHits.length === 1) return nameHits[0];
+      return null;
+    }
+
+    if (isIdSearch) {
+      // Priority 3: Card containing exact ID with avatar (e.g. artist renamed since cached)
+      const p3 = valid.find((c) => c.hasImg && matchesId(c.text));
+      if (p3) return p3;
+
+      // Priority 4: Unique avatar card for an exact ID search whose text is not a stale already-selected artist tag
+      const nonStaleAvatar = valid.filter(
+        (c) => c.hasImg && c.text !== idStr && !existingSet.has(c.lower)
+      );
+      if (nonStaleAvatar.length === 1) return nonStaleAvatar[0];
+    }
+
+    return null;
+  }
+
+  function findDropdownForAntSelect(selBox, inp) {
+    try {
+      const ctrlId = inp && (inp.getAttribute("aria-controls") || inp.getAttribute("aria-owns"));
+      if (ctrlId) {
+        const ctrlEl = document.getElementById(ctrlId);
+        const ownedDd = ctrlEl && (ctrlEl.closest(".ant-select-dropdown") || ctrlEl);
+        if (ownedDd && !ownedDd.classList.contains("ant-select-dropdown-hidden") && isElVisible(ownedDd)) {
+          return ownedDd;
+        }
+      }
+    } catch (_) {}
+    const dds = Array.from(document.querySelectorAll(".ant-select-dropdown")).filter(
+      (d) =>
+        !d.classList.contains("ant-select-dropdown-hidden") &&
+        !d.classList.contains("ant-select-tree-dropdown") &&
+        isElVisible(d)
+    );
+    return dds[dds.length - 1] || null;
+  }
+
+  function getAntSelectTagItems(selBox) {
+    if (!selBox) return [];
+    const items = Array.from(selBox.querySelectorAll(".ant-select-selection-item, .ant-select-selection__choice"));
+    return items.map((el) => {
+      const contentEl = el.querySelector(".ant-select-selection-item-content, .ant-select-selection__choice__content");
+      const rawText = contentEl
+        ? String(contentEl.innerText || contentEl.textContent || "").trim()
+        : String(el.innerText || el.textContent || "").replace(/[×✕]\s*$/g, "").trim();
+      const rmBtn = el.querySelector(".ant-select-selection-item-remove, .ant-select-selection__choice__remove");
+      return { el, text: rawText, rmBtn };
+    });
+  }
+
+  function collectArtistDropdownCandidates(dd) {
+    if (!dd) return [];
+    const seen = new Set();
+    const out = [];
+    const pushEl = (el) => {
+      if (!el || seen.has(el) || !isElVisible(el)) return;
+      seen.add(el);
+      const text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+      const hasImg = !!el.querySelector("img");
+      const isLoadingOrEmpty = !!(el.querySelector(".ant-spin, .ant-empty") || el.classList.contains("ant-select-item-empty"));
+      const isDirectAdd = /(?:点击直接添加|直接添加|新建艺人|创建艺人|添加新艺人)/.test(text);
+      out.push({ el, text, hasImg, isLoadingOrEmpty, isDirectAdd });
+    };
+    const opts = Array.from(
+      dd.querySelectorAll('.ant-select-item-option, .ant-select-dropdown-menu-item, [role="option"]')
+    );
+    opts.forEach(pushEl);
+    if (!out.length) {
+      const imgs = Array.from(dd.querySelectorAll("img")).filter(isElVisible);
+      imgs.forEach((im) => {
+        const tile = im.closest('li, [class*="item"], [class*="card"], div') || im;
+        pushEl(tile);
+      });
+    }
+    return out;
+  }
+
+  async function fillNcmArtistSelect(containerRoot, artists, logFn = () => {}, rootScope = document, opts = {}) {
     if (!artists || !artists.length) return true;
     const selBox = containerRoot?.closest(".ant-select") || containerRoot;
     const trigger = selBox?.querySelector(".ant-select-selector, .ant-select-selection") || selBox;
     const inp = selBox?.querySelector("input");
     if (!trigger || !inp) return false;
 
+    const scopeLabel = String((opts && opts.scopeLabel) || "艺人").trim();
+    const failedCollector = opts && Array.isArray(opts.failedCollector) ? opts.failedCollector : null;
+    const idTimeoutMs = Number((opts && opts.idTimeoutMs) || 6000);
+    const nameFallbackTimeoutMs = Number((opts && opts.nameFallbackTimeoutMs) || 5000);
+    const pollIntervalMs = Number((opts && opts.pollIntervalMs) || 150);
+    const debounceWaitMs = Number((opts && opts.debounceWaitMs) || 300);
+
+    const clearInputQuietly = async () => {
+      try {
+        if (inp.value) {
+          setReactInputValue(inp, "");
+          await sleep(160);
+        }
+      } catch (_) {}
+    };
+
+    const removeDirtyNumericTags = async (art, startIdx = 0) => {
+      let removed = false;
+      const tags = getAntSelectTagItems(selBox);
+      for (let idx = tags.length - 1; idx >= startIdx; idx--) {
+        if (isLikelyRawNumericArtistTag(tags[idx].text, art) && tags[idx].rmBtn) {
+          tags[idx].rmBtn.click();
+          removed = true;
+          await sleep(200);
+        }
+      }
+      return removed;
+    };
+
     let anyOk = false;
     for (const art of artists) {
-      const keyword = art.ncm_id && !art.unlinked ? String(art.ncm_id).trim() : String(art.name || "").trim();
+      const isLinked = !!(art && art.ncm_id && !art.unlinked);
+      const idStr = isLinked ? String(art.ncm_id).trim() : "";
+      const displayName = String((art && (art.ncm_name || art.name)) || idStr || "").trim();
+      if (!idStr && !displayName) continue;
+
+      if (isLinked) {
+        const attempts = [
+          { keyword: idStr, timeoutMs: idTimeoutMs, kind: "ID" },
+          { keyword: idStr, timeoutMs: idTimeoutMs, kind: "ID重试" },
+        ];
+        if (displayName && displayName !== idStr) {
+          attempts.push({ keyword: displayName, timeoutMs: nameFallbackTimeoutMs, kind: "艺人名兜底" });
+        }
+
+        let selected = false;
+        for (let ai = 0; ai < attempts.length; ai++) {
+          const att = attempts[ai];
+          const beforeTags = getAntSelectTagItems(selBox);
+          const beforeTexts = beforeTags.map((t) => t.text);
+
+          trigger.scrollIntoView({ block: "center" });
+          await sleep(100);
+          await clearInputQuietly();
+          if (!selBox.classList.contains("ant-select-open")) {
+            clickAntTrigger(trigger);
+            await sleep(220);
+          }
+          setReactInputValue(inp, att.keyword);
+          await sleep(debounceWaitMs);
+
+          const matched = await waitForCondition(() => {
+            const dd = findDropdownForAntSelect(selBox, inp);
+            if (!dd) return false;
+            const cands = collectArtistDropdownCandidates(dd);
+            const hit = pickBestNcmArtistOption(cands, art, att.keyword, beforeTexts);
+            return hit || false;
+          }, att.timeoutMs, pollIntervalMs);
+
+          if (matched && matched.el) {
+            try {
+              if (typeof matched.el.scrollIntoView === "function") {
+                matched.el.scrollIntoView({ block: "nearest" });
+              }
+            } catch (_) {}
+            matched.el.click();
+
+            const targetLows = [art.ncm_name, art.name]
+              .map((s) => String(s || "").trim().toLowerCase())
+              .filter(Boolean);
+            const landed = await waitForCondition(() => {
+              const cur = getAntSelectTagItems(selBox);
+              if (cur.length > beforeTags.length) return cur;
+              if (
+                beforeTags.length > 0 &&
+                targetLows.length &&
+                cur.some((t) => targetLows.includes(t.text.toLowerCase())) &&
+                !inp.value
+              ) {
+                return cur;
+              }
+              return false;
+            }, 1800, 120);
+
+            const removedDirty = await removeDirtyNumericTags(art, beforeTags.length);
+            if (removedDirty) {
+              logFn(`  [提示] ${scopeLabel}「${displayName}」(${att.kind}) 误生成了纯数字标签 ${idStr}，已自动撤回并重试...`);
+              await clearInputQuietly();
+              await sleep(300);
+              continue;
+            }
+
+            if (landed) {
+              await clearInputQuietly();
+              await sleep(220);
+              selected = true;
+              anyOk = true;
+              break;
+            }
+          }
+
+          // Clear residual numeric keyword before retrying or moving on so blur never commits raw ID
+          await clearInputQuietly();
+          await removeDirtyNumericTags(art, beforeTags.length);
+          if (ai + 1 < attempts.length) {
+            logFn(`  [提示] ${scopeLabel}「${displayName}」(ID: ${idStr}) ${att.kind}等待超时，正在尝试${attempts[ai + 1].kind}...`);
+            await sleep(350);
+          }
+        }
+
+        if (!selected) {
+          await clearInputQuietly();
+          await removeDirtyNumericTags(art, 0);
+          logFn(`  [提示] ${scopeLabel}「${displayName}」(ID: ${idStr}) 未能加载出下拉卡片，已跳过以避免误填纯数字，请提交前手动补选`);
+          if (failedCollector) {
+            failedCollector.push({ scopeLabel, name: displayName, id: idStr });
+          }
+        }
+        continue;
+      }
+
+      // Unlinked artist: add directly by plain name (never executed for linked ncm_id artists!)
+      const keyword = String(art.name || "").trim();
       if (!keyword) continue;
 
       trigger.scrollIntoView({ block: "center" });
       await sleep(120);
+      await clearInputQuietly();
       if (!selBox.classList.contains("ant-select-open")) {
         clickAntTrigger(trigger);
-        await sleep(250);
+        await sleep(220);
       }
       setReactInputValue(inp, keyword);
-      await sleep(1200);
+      await sleep(debounceWaitMs);
 
-      const dds = Array.from(document.querySelectorAll(".ant-select-dropdown")).filter(
-        (d) => !d.classList.contains("ant-select-dropdown-hidden") && isElVisible(d)
-      );
-      const dd = dds[dds.length - 1];
-
-      if (art.ncm_id && !art.unlinked && dd) {
-        const opts = Array.from(
-          dd.querySelectorAll('.ant-select-item-option, .ant-select-dropdown-menu-item, [role="option"]')
-        ).filter(isElVisible);
-        const targetLower = String(art.ncm_name || art.name || "").toLowerCase();
-        if (opts.length) {
-          const hit = opts.find((o) => (o.innerText || "").toLowerCase().includes(targetLower)) || opts[0];
-          hit.click();
-          anyOk = true;
-          await sleep(400);
-          continue;
-        }
-        const imgs = Array.from(dd.querySelectorAll("img")).filter(isElVisible);
-        if (imgs.length) {
-          const tiles = imgs.map((im) => im.closest('li, [class*="item"], [class*="card"], div') || im);
-          const hit = tiles.find((t) => (t.innerText || "").toLowerCase().includes(targetLower)) || tiles[0];
-          hit.click();
-          anyOk = true;
-          await sleep(400);
-          continue;
-        }
-        logFn(`  [提示] 艺人「${keyword}」未找到下拉卡片`);
-      } else {
-        const directAdd = Array.from(document.querySelectorAll("a, button, span, div")).find(
+      const directAdd = await waitForCondition(() => {
+        const dd = findDropdownForAntSelect(selBox, inp);
+        const searchRoot = dd || document;
+        const hit = Array.from(searchRoot.querySelectorAll("a, button, span, div")).find(
           (x) => isElVisible(x) && x.children.length === 0 && (x.innerText || "").includes("点击直接添加")
         );
-        if (directAdd) {
-          directAdd.click();
-          anyOk = true;
-          await sleep(400);
-          continue;
-        }
+        return hit || false;
+      }, 1600, pollIntervalMs);
+
+      if (directAdd) {
+        directAdd.click();
+        anyOk = true;
+        await sleep(350);
+      } else {
         inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
         anyOk = true;
         await sleep(350);
@@ -9581,7 +9830,7 @@
     return { ok: false, how: "" };
   }
 
-  async function uploadDiscTracksNative(discIdx, tracks, logFn) {
+  async function uploadDiscTracksNative(discIdx, tracks, logFn, failedArtistCollector = null) {
     const findButtonsByText = (regex) => {
       const matches = Array.from(document.querySelectorAll("button, a, label, span, div")).filter((el) => {
         if (!isElVisible(el)) return false;
@@ -9692,7 +9941,7 @@
     }
 
     if (uploadedTracks.length) {
-      await renameUploadedTracksNative(discIdx, uploadedTracks, logFn);
+      await renameUploadedTracksNative(discIdx, uploadedTracks, logFn, failedArtistCollector);
     }
   }
 
@@ -9702,7 +9951,7 @@
     rmBtns.forEach((b) => b.click());
   }
 
-  async function renameUploadedTracksNative(discIdx, tracks, logFn) {
+  async function renameUploadedTracksNative(discIdx, tracks, logFn, failedArtistCollector = null) {
     await waitForCondition(() => getDiscRowCount(discIdx) >= tracks.length, 5000, 200);
     await sleep(300);
     const wrappers = Array.from(document.querySelectorAll("#songs .ant-table-wrapper"));
@@ -9776,7 +10025,11 @@
               const selBox = artField.closest(".ant-select") || artField;
               await clearAntSelectTagsAsync(selBox);
               await sleep(150);
-              await fillNcmArtistSelect(selBox, t.artists, logFn, modal);
+              const trackScopeLabel = `Disc ${String(discIdx).padStart(2, "0")} #${String(t.track_number || i + 1).padStart(2, "0")} ${targetTitle}`;
+              await fillNcmArtistSelect(selBox, t.artists, logFn, modal, {
+                scopeLabel: trackScopeLabel,
+                failedCollector: failedArtistCollector,
+              });
             }
           }
 
@@ -9895,11 +10148,15 @@
     const okType = await selectNcmDropdown("类型", normalizeNcmAlbumType(payload.album_type), ["type", "albumType", "subType"], log);
     log(`专辑类型: ${payload.album_type} (${okType ? "OK" : "需人工核对"})`, 20);
 
+    const failedArtists = [];
     const artTarget = findFormFieldByLabel("专辑艺人", ["artistIds", "artistRepVos"]);
     if (artTarget && payload.artists && payload.artists.length) {
       await clearAntSelectTagsAsync(artTarget.closest(".ant-select") || artTarget);
     }
-    const okArt = await fillNcmArtistSelect(artTarget, payload.artists, log);
+    const okArt = await fillNcmArtistSelect(artTarget, payload.artists, log, document, {
+      scopeLabel: "专辑艺人",
+      failedCollector: failedArtists,
+    });
     log(
       `专辑艺人: ${payload.artists.map((a) => `${a.name}(${a.ncm_id || "未关联"})`).join(", ")} (${okArt ? "OK" : "需人工核对"})`,
       30
@@ -9963,7 +10220,7 @@
           const dNum = discNums[i];
           const list = discMap.get(dNum);
           log(`正在处理 Disc ${String(dNum).padStart(2, "0")}（共 ${list.length} 首）...`, 70 + Math.round((20 * (i + 1)) / discNums.length));
-          await uploadDiscTracksNative(dNum, list, log);
+          await uploadDiscTracksNative(dNum, list, log, failedArtists);
         }
       } catch (e) {
         log(`歌曲上传环节遇到提示（将继续填资料来源）: ${e.message}`);
@@ -9981,6 +10238,12 @@
 
       const okAgree = await checkAgreementCheckboxNative();
       log(`自动勾选《网易云音乐内容发布需知》(${okAgree ? "OK" : "请手动勾选"})`, 98);
+      if (failedArtists.length) {
+        log(`⚠️ 以下 ${failedArtists.length} 处艺人因接口超时未能自动选上（已跳过，避免误填数字 ID），请在提交审核前手动补选：`, 99);
+        failedArtists.forEach((item) => {
+          log(`  - ${item.scopeLabel}：${item.name} (ID: ${item.id})`);
+        });
+      }
       log("✅ 自动填表全部完成！已停在【提交审核】之前，请核对封面、曲目与艺人无误后手动点击提交审核。", 100);
       playDoneBeep();
     } finally {
@@ -10924,7 +11187,7 @@
             <div class="brand">
               <span class="dot"></span>
               <h1>网易云音乐专辑上传助手</h1>
-              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.59</button>
+              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.60</button>
               <span class="author-contact">作者联系方式（B站/小红书/网易云）：我有麒麟腿</span>
             </div>
             <div class="topbar-actions">
