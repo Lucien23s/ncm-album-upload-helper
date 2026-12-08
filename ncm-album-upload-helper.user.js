@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.60
+// @version      2.0.61
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -602,7 +602,7 @@
     return merged;
   }
 
-  const SCRIPT_VERSION = "2.0.60";
+  const SCRIPT_VERSION = "2.0.61";
   const SCRIPT_UPDATE_URL =
     "https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js";
 
@@ -10640,7 +10640,7 @@
     }
     .disc-smart-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
     .tracks-split-tip { font-size: 12px; color: #64748b; }
-    .empty-cell { text-align: center; color: #667085; padding: 18px !important; }
+    .empty-cell, .data-table td.empty-cell { text-align: center !important; color: #667085; padding: 18px !important; }
 
     .genre-picker { position: relative; }
     .genre-display {
@@ -10955,9 +10955,13 @@
     .data-table tbody tr.drag-over-top td { box-shadow: inset 0 2px 0 #2563eb; }
     .data-table tbody tr.drag-over-bottom td { box-shadow: inset 0 -2px 0 #2563eb; }
 
-    .cover-layout { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; align-items: start; }
+    .cover-layout { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; align-items: stretch; }
     @media (max-width: 900px) { .cover-layout { grid-template-columns: 1fr; } }
-    .cover-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px; }
+    .cover-pool-col { display: flex; flex-direction: column; min-width: 0; }
+    .cover-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px; align-content: start; }
+    .cover-grid.is-empty { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 300px; }
+    .cover-grid > .empty-cell { grid-column: 1 / -1; width: 100%; text-align: center; }
+    @media (max-width: 900px) { .cover-grid.is-empty { min-height: 140px; } }
     .cover-item { border: 2px solid #c7d2fe; border-radius: 8px; overflow: hidden; background: #fff; cursor: pointer; }
     .cover-item.active { border-color: #e60026; box-shadow: 0 0 0 3px rgba(230, 0, 38, 0.14); }
     .cover-item.disallowed { border-color: #fecaca; background: #fef2f2; opacity: 0.78; cursor: not-allowed; }
@@ -11187,7 +11191,7 @@
             <div class="brand">
               <span class="dot"></span>
               <h1>网易云音乐专辑上传助手</h1>
-              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.60</button>
+              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.61</button>
               <span class="author-contact">作者联系方式（B站/小红书/网易云）：我有麒麟腿</span>
             </div>
             <div class="topbar-actions">
@@ -11302,7 +11306,7 @@
                     <label>* 发行公司</label>
                     <button id="btnSetNoLabel" type="button" class="btn btn-ghost btn-xs">对无厂牌发行一键填入 No Label</button>
                   </div>
-                  <input id="fCompany" type="text" placeholder="厂牌 / 发行公司（无厂牌可点击上方按钮）" />
+                  <input id="fCompany" type="text" placeholder="厂牌 / 发行公司（无厂牌可点击右上按钮）" />
                 </div>
                 <div class="field">
                   <div class="label-row" style="justify-content:flex-start;gap:6px;">
@@ -11477,10 +11481,10 @@
             <section class="card">
               <div class="card-header" style="margin-bottom:10px;"><h2>③ 封面挑选 & 规范化</h2></div>
               <div class="cover-layout">
-                <div>
-                  <div class="sub-hint" style="margin-top:0;margin-bottom:6px;">封面基准尺寸为 600×600，低于基准尺寸一半时不允许使用，略低于时自动拉伸到基准尺寸，高于时则保持原尺寸不变</div>
+                <div class="cover-pool-col">
+                  <div class="sub-hint" style="margin-top:0;margin-bottom:6px;">封面基准尺寸为 600×600，低于基准尺寸超过一半不允许使用，略低于时自动拉伸到基准尺寸，高于时则保持原尺寸不变</div>
                   <div id="coverPoolSourceHint" class="sub-hint hidden" style="margin-bottom:10px;">已汇聚各平台封面 + 本地文件夹图片 + 音频内嵌封面，可查看封面原图</div>
-                  <div id="coverGrid" class="cover-grid"><div class="empty-cell">暂无封面候选</div></div>
+                  <div id="coverGrid" class="cover-grid is-empty"><div class="empty-cell">暂无封面候选</div></div>
                 </div>
                 <div class="cover-preview-col">
                   <div class="sub-hint" style="margin-top:0;margin-bottom:6px;">1:1 上传成品预览</div>
@@ -14292,9 +14296,11 @@
       const all = getAllCovers();
       if (srcHint) srcHint.classList.toggle("hidden", !all.length);
       if (!all.length) {
+        grid.classList.add("is-empty");
         grid.innerHTML = `<div class="empty-cell">暂无封面候选</div>`;
         return;
       }
+      grid.classList.remove("is-empty");
       grid.innerHTML = "";
       all.forEach((c) => {
         const resEval = evaluateCoverResolution(c.width, c.height);
