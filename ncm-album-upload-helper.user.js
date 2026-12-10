@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云音乐专辑上传助手 (NCM Album Upload Helper)
 // @namespace    https://github.com/Lucien23s/ncm-album-upload-helper
-// @version      2.0.61
+// @version      2.0.62
 // @description  零依赖纯油猴版：多平台查首版资料(Discogs/Bandcamp/Spotify/YouTube Music/Apple Music/Deezer/MusicBrainz) + 本地无损文件夹匹配 + 1:1封面处理 + Discogs/RYM曲目规范化 + 全量分页艺人ID绑定 + 一键自动填表（停在提交审核前）
 // @author       Lucien23s
 // @match        https://music.163.com/wiki/add-album*
@@ -602,7 +602,7 @@
     return merged;
   }
 
-  const SCRIPT_VERSION = "2.0.61";
+  const SCRIPT_VERSION = "2.0.62";
   const SCRIPT_UPDATE_URL =
     "https://raw.githubusercontent.com/Lucien23s/ncm-album-upload-helper/main/ncm-album-upload-helper.user.js";
 
@@ -1094,44 +1094,456 @@
       .trim();
   }
 
+  function hasCjkChars(s) {
+    return /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(String(s || ""));
+  }
+
+  function splitNormTokens(s) {
+    const n = normSearchText(s);
+    return n ? n.split(" ").filter(Boolean) : [];
+  }
+
   function tokenizeSearchText(s) {
     return normSearchText(s)
       .split(" ")
-      .filter((t) => t.length >= 2 || /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(t));
+      .filter((t) => t.length >= 2 || hasCjkChars(t));
+  }
+
+  function hasWholeTokenSequence(hayTokens, needleTokens) {
+    if (!Array.isArray(hayTokens) || !Array.isArray(needleTokens) || !needleTokens.length) return false;
+    if (needleTokens.length > hayTokens.length) return false;
+    for (let i = 0; i <= hayTokens.length - needleTokens.length; i++) {
+      let ok = true;
+      for (let j = 0; j < needleTokens.length; j++) {
+        if (hayTokens[i + j] !== needleTokens[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return true;
+    }
+    return false;
+  }
+
+  const ROMAN_NUMERAL_TO_INT = {
+    i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9, x: 10,
+    xi: 11, xii: 12, xiii: 13, xiv: 14, xv: 15, xvi: 16, xvii: 17, xviii: 18, xix: 19, xx: 20,
+  };
+
+  function extractInstallmentTag(normTitle) {
+    const tokens = splitNormTokens(normTitle);
+    if (!tokens.length) return null;
+    const last = tokens[tokens.length - 1];
+    // Standalone or trailing Roman numeral (I..XX), e.g. "ii", "andres iii", "vol ii"
+    if (Object.prototype.hasOwnProperty.call(ROMAN_NUMERAL_TO_INT, last)) {
+      return ROMAN_NUMERAL_TO_INT[last];
+    }
+    // Explicit "vol 2", "volume 2", "part 2", "pt 2", "chapter 2", "no 2"
+    for (let i = tokens.length - 1; i >= 1; i--) {
+      const prev = tokens[i - 1];
+      const cur = tokens[i];
+      if (/^(?:vol|volume|part|pt|chapter|ch|book|act|disc|disk|no|ep)$/.test(prev)) {
+        if (Object.prototype.hasOwnProperty.call(ROMAN_NUMERAL_TO_INT, cur)) return ROMAN_NUMERAL_TO_INT[cur];
+        if (/^\d{1,2}$/.test(cur)) return parseInt(cur, 10);
+      }
+    }
+    // Trailing small standalone number (1..30, excluding 4-digit years like 1995/2020)
+    if (/^\d{1,2}$/.test(last)) {
+      const n = parseInt(last, 10);
+      if (n >= 1 && n <= 30) return n;
+    }
+    return null;
+  }
+
+  function hasConflictingInstallment(normA, normB) {
+    const ia = extractInstallmentTag(normA);
+    const ib = extractInstallmentTag(normB);
+    return ia !== null && ib !== null && ia !== ib;
+  }
+
+  function stripAlbumEditionSuffix(title) {
+    let s = String(title || "").trim();
+    if (!s) return "";
+    const patterns = [
+      /\s*[-–—]\s*(?:single|ep|mini[- ]?album|album|lp|deluxe(?:\s+edition|\s+version)?|expanded(?:\s+edition)?|remaster(?:ed)?(?:\s+edition)?)\s*$/i,
+      /\s*[(\[]\s*(?:(?:\d{4}\s+)?(?:remaster(?:ed)?|reissue|deluxe|super\s+deluxe|expanded|special|anniversary|collector'?s?|bonus\s+track(?:s)?|complete|standard|digital|explicit|clean|original|limited|japanese|uk|us|intl|international)(?:\s+(?:edition|version|mix|release|remaster(?:ed)?|tracks?))*|ep|single|lp|album|disc\s*\d+)\s*[)\]]\s*$/i,
+    ];
+    for (let pass = 0; pass < 3; pass++) {
+      let changed = false;
+      for (const re of patterns) {
+        const next = s.replace(re, "").trim();
+        if (next && next !== s) {
+          s = next;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    return s;
+  }
+
+  function stripLeadingThe(normStr) {
+    return String(normStr || "").replace(/^the\s+/, "").trim();
+  }
+
+  function isShortOrAmbiguousAlbumQuery(queryAlbum) {
+    const qa = normSearchText(stripAlbumEditionSuffix(queryAlbum) || queryAlbum);
+    if (!qa) return false;
+    if (hasCjkChars(qa)) return qa.replace(/\s+/g, "").length <= 1;
+    if (qa.length <= 3) return true;
+    if (Object.prototype.hasOwnProperty.call(ROMAN_NUMERAL_TO_INT, qa)) return true;
+    if (/^\d{1,3}$/.test(qa)) return true;
+    return false;
+  }
+
+  function splitArtistNameSegments(rawArtist) {
+    const cleaned = String(rawArtist || "")
+      .replace(/\s*\(\d+\)\s*/g, " ")
+      .replace(/\*+/g, "")
+      .trim();
+    if (!cleaned) return [];
+    const parts = cleaned
+      .split(/\s*(?:,|;|\/|、|，|\s+&\s+|\s+\+\s+|\s+x\s+|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+|\s+with\s+|\s+vs\.?\s+|\s+pres\.?\s+|\s+presents\s+)\s*/i)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    return parts.length ? parts : [cleaned];
+  }
+
+  function scoreArtistMatch(queryArtist, candidateArtist, candidateTitle = "") {
+    const qa = normSearchText(queryArtist);
+    if (!qa || /^(various|various artists|va)$/.test(qa)) {
+      return { ok: true, score: 100, tier: "va" };
+    }
+    const rawQaClean = String(queryArtist || "").trim().toLowerCase();
+    const cleanedCandArt = String(candidateArtist || "")
+      .replace(/\s*\(\d+\)\s*$/, "")
+      .replace(/\*+\s*$/, "")
+      .trim();
+    const ca = normSearchText(cleanedCandArt);
+    const qaNoThe = stripLeadingThe(qa);
+    const caNoThe = stripLeadingThe(ca);
+
+    // Tier 1: Exact whole artist match (+5 bonus if raw accents/script match identically)
+    if (ca && ca === qa) {
+      const accentBonus = cleanedCandArt.toLowerCase() === rawQaClean ? 5 : 0;
+      return { ok: true, score: 100 + accentBonus, tier: "exact" };
+    }
+    if (ca && qaNoThe && caNoThe && caNoThe === qaNoThe && qaNoThe.length >= 2) {
+      return { ok: true, score: 92, tier: "exact_no_the" };
+    }
+
+    // Tier 2: Exact match against one segment of a multi-artist collab (e.g. "Andrés, Moodymann")
+    const segs = splitArtistNameSegments(cleanedCandArt);
+    if (segs.length > 1) {
+      for (const seg of segs) {
+        const sn = normSearchText(seg);
+        if (!sn) continue;
+        if (sn === qa) {
+          const accentBonus = seg.toLowerCase() === rawQaClean ? 3 : 0;
+          return { ok: true, score: 88 + accentBonus, tier: "collab_exact" };
+        }
+        if (qaNoThe.length >= 2 && stripLeadingThe(sn) === qaNoThe) {
+          return { ok: true, score: 84, tier: "collab_exact" };
+        }
+      }
+    }
+
+    // Tier 3: Bandcamp / Split release title prefix "Artist - Album" (e.g. label band_name + "Andrés - II")
+    const rawTitle = String(candidateTitle || "").trim();
+    if (rawTitle) {
+      const mDash = rawTitle.match(/^(.+?)\s+[-–—:]\s+(.+)$/);
+      if (mDash) {
+        const prefixSegs = splitArtistNameSegments(mDash[1]);
+        for (const seg of prefixSegs) {
+          const sn = normSearchText(seg);
+          if (sn === qa || (qaNoThe.length >= 2 && stripLeadingThe(sn) === qaNoThe)) {
+            return { ok: true, score: 70, tier: "title_prefix_artist" };
+          }
+        }
+      }
+    }
+
+    if (!ca) return { ok: false, score: 0, tier: "none" };
+
+    const qTokens = splitNormTokens(qa);
+    const cTokens = splitNormTokens(ca);
+    const qCjk = hasCjkChars(qa);
+
+    // Tier 4: Near-exact spelling / multi-word overlap on candidateArtist
+    if (qTokens.length >= 2 && cTokens.length >= 2) {
+      const cSet = new Set(cTokens);
+      const hits = qTokens.filter((t) => cSet.has(t)).length;
+      const precision = hits / cTokens.length;
+      const recall = hits / qTokens.length;
+      if (recall >= 0.75 && precision >= 0.6) {
+        return { ok: true, score: Math.round(62 + ((precision + recall) / 2) * 20), tier: "multi_token" };
+      }
+    }
+    if (qa.length >= 5 && ca.length >= 5) {
+      const sim = levenshteinSimilarity(qa, ca);
+      if (sim >= 0.82) {
+        return { ok: true, score: Math.round(58 + (sim - 0.82) * 120), tier: "fuzzy_exact" };
+      }
+    }
+
+    // Tier 5: Partial / extra-word containment (e.g. "Thomas Andres", "Don Andres", "Andrés Digital", "DJ Shadow")
+    // Kept low-score so exact artists always win and short-album queries can reject homonymous artists cleanly!
+    if (qCjk) {
+      if (qa.length >= 2 && (ca.includes(qa) || (ca.length >= 2 && qa.includes(ca)))) {
+        const ratio = Math.min(qa.length, ca.length) / Math.max(qa.length, ca.length);
+        return { ok: ratio >= 0.4, score: Math.round(18 + ratio * 28), tier: "partial" };
+      }
+    } else if (hasWholeTokenSequence(cTokens, qTokens) || (cTokens.length >= 1 && cTokens.join("").length >= 4 && hasWholeTokenSequence(qTokens, cTokens))) {
+      const ratio = Math.min(qTokens.length, cTokens.length) / Math.max(qTokens.length, cTokens.length);
+      return { ok: true, score: Math.round(16 + ratio * 24), tier: "partial" };
+    }
+
+    return { ok: false, score: 0, tier: "none" };
+  }
+
+  function scoreAlbumMatch(queryAlbum, candidateTitle, queryArtist = "") {
+    const rawQa = normSearchText(queryAlbum);
+    const rawCt = normSearchText(candidateTitle);
+    if (!rawQa) return { ok: true, score: 100, tier: "empty", isShortQuery: false };
+    if (!rawCt) return { ok: false, score: 0, tier: "none", isShortQuery: isShortOrAmbiguousAlbumQuery(queryAlbum) };
+
+    const qaClean = normSearchText(stripAlbumEditionSuffix(queryAlbum)) || rawQa;
+    const ctClean = normSearchText(stripAlbumEditionSuffix(candidateTitle)) || rawCt;
+    const qaNoThe = stripLeadingThe(qaClean) || qaClean;
+    const ctNoThe = stripLeadingThe(ctClean) || ctClean;
+    const artNorm = normSearchText(queryArtist);
+    const isShort = isShortOrAmbiguousAlbumQuery(queryAlbum);
+
+    // Tier 1: Exact match (raw or after stripping edition suffixes like "- Single", "(Deluxe)")
+    if (rawCt === rawQa || ctClean === rawQa || ctClean === qaClean) {
+      return { ok: true, score: 100, tier: "exact", isShortQuery: isShort };
+    }
+    if (qaNoThe.length >= 2 && ctNoThe === qaNoThe) {
+      return { ok: true, score: 96, tier: "exact_no_the", isShortQuery: isShort };
+    }
+
+    // Tier 2: Artist-prefixed album symmetry (e.g. query "II" <-> candidate "ANDRES II" or "Andrés - II", and reverse!)
+    if (artNorm && !/^(various|various artists|va)$/.test(artNorm)) {
+      const artPrefixedQa = `${artNorm} ${qaClean}`;
+      const artPrefixedCt = `${artNorm} ${ctClean}`;
+      if (ctClean === artPrefixedQa || rawCt === `${artNorm} ${rawQa}`) {
+        return { ok: true, score: 94, tier: "artist_album_exact", isShortQuery: isShort };
+      }
+      if (qaClean === artPrefixedCt || rawQa === `${artNorm} ${rawCt}`) {
+        return { ok: true, score: 94, tier: "artist_album_exact", isShortQuery: isShort };
+      }
+    }
+
+    // Strip leading artist prefix from both sides when comparing sequels (prevents "Andres II" fuzzy-matching "Andres III"!)
+    const stripLeadArt = (s) => {
+      if (artNorm && s.startsWith(`${artNorm} `)) {
+        const rest = s.slice(artNorm.length + 1).trim();
+        if (rest) return rest;
+      }
+      return s;
+    };
+    const coreQa = stripLeadArt(qaClean);
+    const coreCt = stripLeadArt(ctClean);
+    if (coreQa === coreCt && coreQa) {
+      return { ok: true, score: 94, tier: "artist_album_exact", isShortQuery: isShort };
+    }
+
+    // Hard sequel/installment conflict guard: "II" vs "III", "Vol. 1" vs "Vol. 2", "Andres II" vs "Andres III"
+    if (hasConflictingInstallment(coreQa, coreCt) || hasConflictingInstallment(qaClean, ctClean)) {
+      return { ok: false, score: 0, tier: "installment_conflict", isShortQuery: isShort };
+    }
+
+    const qCjk = hasCjkChars(qaClean);
+    const qaTokens = splitNormTokens(qaClean);
+    const ctTokens = splitNormTokens(ctClean);
+
+    // Special strict handling for short / Roman / numeric titles (e.g. "I", "II", "X", "2", "OK")
+    if (isShort) {
+      if (qCjk) {
+        // Single-char CJK title: only allow exact or short annotated variant (e.g. "愛 (Deluxe)")
+        if (ctClean.startsWith(qaClean) && ctClean.length <= qaClean.length + 4) {
+          return { ok: true, score: 78, tier: "short_prefix", isShortQuery: true };
+        }
+        return { ok: false, score: 0, tier: "short_miss", isShortQuery: true };
+      }
+      // Must match as a WHOLE token sequence (so "ii" NEVER matches "iii", "wii", "hawaii")
+      if (!hasWholeTokenSequence(ctTokens, qaTokens)) {
+        return { ok: false, score: 0, tier: "short_miss", isShortQuery: true };
+      }
+      // Starts with query token(s) (e.g. "II (feat. X)", "II - Live") -> acceptable if concise
+      const startsWithQ = qaTokens.every((t, i) => ctTokens[i] === t);
+      const extraCount = ctTokens.length - qaTokens.length;
+      if (startsWithQ && extraCount <= 4) {
+        return { ok: true, score: Math.max(62, 84 - extraCount * 5), tier: "short_prefix", isShortQuery: true };
+      }
+      // Allow concise "Artist/Subtitle + II" (at most 1 extra word, e.g. "Andres II" when artist differed slightly)
+      if (extraCount <= 1) {
+        return { ok: true, score: 76, tier: "short_concise", isShortQuery: true };
+      }
+      // Long unrelated titles ending in "Vol. II" or "Durchschlafen II" -> reject for short query!
+      return { ok: false, score: 0, tier: "short_dilute", isShortQuery: true };
+    }
+
+    // Normal-length queries: CJK substring or whole-token containment
+    if (qCjk) {
+      if (ctClean.includes(qaClean)) {
+        const ratio = qaClean.length / Math.max(1, ctClean.length);
+        const starts = ctClean.startsWith(qaClean) ? 8 : 0;
+        return { ok: true, score: Math.min(92, Math.round(58 + ratio * 28 + starts)), tier: "cjk_contains", isShortQuery: false };
+      }
+      if (ctClean.length >= 2 && qaClean.includes(ctClean) && ctClean.length / qaClean.length >= 0.5) {
+        const ratio = ctClean.length / qaClean.length;
+        return { ok: true, score: Math.round(56 + ratio * 24), tier: "cjk_reverse", isShortQuery: false };
+      }
+    } else {
+      if (hasWholeTokenSequence(ctTokens, qaTokens)) {
+        const ratio = qaTokens.length / Math.max(1, ctTokens.length);
+        const starts = qaTokens.every((t, i) => ctTokens[i] === t) ? 10 : 0;
+        return { ok: true, score: Math.min(93, Math.round(55 + ratio * 30 + starts)), tier: "token_seq", isShortQuery: false };
+      }
+      if (ctClean.length >= 4 && ctTokens.length / Math.max(1, qaTokens.length) >= 0.5 && hasWholeTokenSequence(qaTokens, ctTokens)) {
+        const ratio = ctTokens.length / Math.max(1, qaTokens.length);
+        return { ok: true, score: Math.round(54 + ratio * 28), tier: "token_seq_rev", isShortQuery: false };
+      }
+    }
+
+    // Fuzzy token overlap / Levenshtein on core titles (never when core itself is <=3 chars!)
+    const coreQTokens = splitNormTokens(coreQa).filter((t) => t.length >= 2 || hasCjkChars(t));
+    const coreCTokens = splitNormTokens(coreCt).filter((t) => t.length >= 2 || hasCjkChars(t));
+    if (coreQTokens.length && coreCTokens.length && coreQa.length >= 4) {
+      const cSet = new Set(coreCTokens);
+      const hits = coreQTokens.filter((t) => cSet.has(t)).length;
+      const recall = hits / coreQTokens.length;
+      const precision = hits / coreCTokens.length;
+      if (recall >= 0.6 && (precision >= 0.4 || hits >= 3)) {
+        return { ok: true, score: Math.round(48 + ((recall * 0.65 + precision * 0.35) * 32)), tier: "token_overlap", isShortQuery: false };
+      }
+    }
+    if (coreQa.length >= 4 && coreCt.length >= 4) {
+      const sim = levenshteinSimilarity(coreQa, coreCt);
+      if (sim >= 0.72) {
+        return { ok: true, score: Math.round(48 + (sim - 0.72) * 130), tier: "fuzzy", isShortQuery: false };
+      }
+    }
+    return { ok: false, score: 0, tier: "none", isShortQuery: false };
   }
 
   function artistMatchesQuery(queryArtist, candidateArtist, candidateTitle = "") {
-    const qa = normSearchText(queryArtist);
-    if (!qa || /^(various|various artists|va)$/.test(qa)) return true;
-    const ca = normSearchText(candidateArtist);
-    const ct = normSearchText(candidateTitle);
-    if (!ca && !ct) return false;
-    if (ca && (ca === qa || ca.includes(qa) || qa.includes(ca))) return true;
-    if (ct && ct.includes(qa)) return true;
-
-    const qTokens = tokenizeSearchText(queryArtist);
-    const cTokens = new Set([...tokenizeSearchText(candidateArtist), ...tokenizeSearchText(candidateTitle)]);
-    if (!qTokens.length || !cTokens.size) return false;
-    const hits = qTokens.filter((t) => cTokens.has(t)).length;
-    if (qTokens.length === 1) {
-      return ca ? levenshteinSimilarity(qa, ca) >= 0.72 : false;
-    }
-    return hits / qTokens.length >= 0.6;
+    return scoreArtistMatch(queryArtist, candidateArtist, candidateTitle).ok;
   }
 
-  function albumMatchesQuery(queryAlbum, candidateTitle) {
-    const qa = normSearchText(queryAlbum);
-    const ct = normSearchText(candidateTitle);
-    if (!qa) return true;
-    if (!ct) return false;
-    if (ct === qa || ct.includes(qa) || qa.includes(ct)) return true;
+  function albumMatchesQuery(queryAlbum, candidateTitle, queryArtist = "") {
+    return scoreAlbumMatch(queryAlbum, candidateTitle, queryArtist).ok;
+  }
 
-    const qTokens = tokenizeSearchText(queryAlbum);
-    const cTokens = new Set(tokenizeSearchText(candidateTitle));
-    if (!qTokens.length) return levenshteinSimilarity(qa, ct) >= 0.6;
-    const hits = qTokens.filter((t) => cTokens.has(t)).length;
-    if (hits / qTokens.length >= 0.5) return true;
-    return levenshteinSimilarity(qa, ct) >= 0.62;
+  function extractYearInt(raw) {
+    const m = String(raw || "").match(/\b(19\d{2}|20\d{2})\b/);
+    return m ? parseInt(m[1], 10) : null;
+  }
+
+  function scoreSearchCandidate(queryAlbum, queryArtist, candInfo, localProfile = null) {
+    const hasArtist = !!(queryArtist && String(queryArtist).trim() && !/^(various|various artists|va)$/i.test(String(queryArtist).trim()));
+    const title = String((candInfo && candInfo.title) || "").trim();
+    const artistStr = String(
+      (candInfo && (candInfo.artist || (Array.isArray(candInfo.artists) ? candInfo.artists.join(", ") : ""))) || ""
+    ).trim();
+    const rawTitleForArt = String((candInfo && candInfo.rawTitle) || title).trim();
+
+    const albRes = scoreAlbumMatch(queryAlbum, title, queryArtist);
+    const artRes = hasArtist
+      ? scoreArtistMatch(queryArtist, artistStr, rawTitleForArt)
+      : { ok: true, score: 100, tier: "no_artist" };
+
+    let accepted = albRes.ok && artRes.ok;
+    if (accepted && hasArtist) {
+      // Short/Roman/numeric album titles (e.g. "II") MUST pair with a strong artist match to eliminate homonym collisions
+      if (albRes.isShortQuery && artRes.score < 60) {
+        accepted = false;
+      } else if (artRes.score < 50 && albRes.score < 80) {
+        // Never allow weak partial artist + weak partial album together
+        accepted = false;
+      }
+    }
+
+    let totalScore = artRes.score * 1.4 + albRes.score * 1.3;
+
+    if (localProfile) {
+      // Catalog number match (strongest signal when present on Discogs)
+      if (candInfo && candInfo.catno && localProfile.catnoCandidates && localProfile.catnoCandidates.length) {
+        const vCat = normCatno(candInfo.catno);
+        if (vCat && vCat.length >= 4) {
+          for (const lc of localProfile.catnoCandidates) {
+            const nc = normCatno(lc);
+            if (nc && nc.length >= 4 && (vCat === nc || (nc.length >= 5 && (vCat.includes(nc) || nc.includes(vCat))))) {
+              totalScore += 90;
+              break;
+            }
+          }
+        }
+      }
+      // Track count alignment
+      const cTracks = Number((candInfo && candInfo.trackCount) || 0);
+      const lTracks = Number(localProfile.trackCount || 0);
+      if (cTracks > 0 && lTracks > 0) {
+        if (cTracks === lTracks) totalScore += 60;
+        else if (Math.abs(cTracks - lTracks) <= 1) totalScore += 25;
+        else if (Math.abs(cTracks - lTracks) <= 3 && lTracks >= 8) totalScore += 8;
+        else if (lTracks >= 6 && cTracks <= 2) totalScore -= 35;
+        else if (cTracks >= lTracks * 2.5 || lTracks >= cTracks * 2.5) totalScore -= 20;
+      }
+      // Record type alignment when track count isn't known (e.g. YouTube Music search cards!)
+      const rType = String((candInfo && candInfo.recordType) || "").toLowerCase();
+      if (rType && lTracks > 0) {
+        if (lTracks >= 6 && rType === "single") totalScore -= 28;
+        else if (lTracks >= 6 && rType === "album") totalScore += 14;
+        else if (lTracks === 1 && rType === "single") totalScore += 14;
+        else if (lTracks >= 2 && lTracks <= 5 && rType === "ep") totalScore += 10;
+      }
+      // Disc count alignment
+      const cDiscs = Number((candInfo && candInfo.discCount) || 0);
+      const lDiscs = Number(localProfile.discCount || 0);
+      if (cDiscs > 0 && lDiscs > 1) {
+        if (cDiscs === lDiscs) totalScore += 20;
+        else if (cDiscs === 1) totalScore -= 8;
+      }
+      // Year alignment
+      const cYear = extractYearInt(candInfo && candInfo.year);
+      if (cYear && localProfile.year) {
+        const yDiff = Math.abs(cYear - localProfile.year);
+        if (yDiff === 0) totalScore += 30;
+        else if (yDiff === 1) totalScore += 12;
+        else if (yDiff >= 5) totalScore -= 10;
+      }
+      // Label alignment
+      if (candInfo && candInfo.label && localProfile.label) {
+        const nl = normSearchText(localProfile.label);
+        const cl = normSearchText(Array.isArray(candInfo.label) ? candInfo.label.join(" ") : candInfo.label);
+        if (nl && cl && (nl === cl || nl.includes(cl) || cl.includes(nl))) {
+          totalScore += 35;
+        }
+      }
+    }
+
+    if (candInfo && typeof candInfo.luceneScore === "number" && candInfo.luceneScore > 0) {
+      totalScore += Math.min(10, (candInfo.luceneScore / 100) * 10);
+    }
+
+    return {
+      accepted,
+      totalScore: Math.round(totalScore * 10) / 10,
+      artistScore: artRes.score,
+      artistTier: artRes.tier,
+      albumScore: albRes.score,
+      albumTier: albRes.tier,
+      isShortQuery: albRes.isShortQuery,
+    };
+  }
+
+  function pruneWeakArtistCandidates(scoredList) {
+    if (!Array.isArray(scoredList) || scoredList.length <= 1) return scoredList || [];
+    const hasStrongArtist = scoredList.some((x) => x && x.score && x.score.artistScore >= 65);
+    if (!hasStrongArtist) return scoredList;
+    return scoredList.filter((x) => x && x.score && x.score.artistScore >= 50);
   }
 
   function extractLabelFromCopyright(raw) {
@@ -2283,38 +2695,109 @@
     };
   }
 
-  function discoverDiscogsMasterIds(items, album, artist) {
+  function parseDiscogsSearchTitle(rawTitle) {
+    const s = String(rawTitle || "").trim();
+    if (!s) return { artist: "", album: "" };
+    const sep = s.indexOf(" - ");
+    if (sep > 0) {
+      return {
+        artist: cleanDiscogsArtist(s.slice(0, sep)),
+        album: s.slice(sep + 3).trim(),
+      };
+    }
+    return { artist: "", album: s };
+  }
+
+  function scoreDiscogsSearchItem(item, album, artist, localProfile = null) {
+    if (!item || typeof item !== "object") {
+      return { accepted: false, totalScore: 0, artistScore: 0, albumScore: 0, parsed: { artist: "", album: "" } };
+    }
+    const parsed = parseDiscogsSearchTitle(item.title || "");
+    const fmtStr = Array.isArray(item.format) ? item.format.join(" ") : String(item.format || "");
+    const sc = scoreSearchCandidate(
+      album,
+      artist,
+      {
+        title: parsed.album || item.title || "",
+        artist: parsed.artist || "",
+        rawTitle: item.title || "",
+        year: item.year,
+        label: item.label,
+        catno: item.catno,
+        discCount: parseDiscogsFormatDiscCount(fmtStr),
+        recordType: /\bsingle\b/i.test(fmtStr) ? "single" : /\bep\b/i.test(fmtStr) ? "ep" : /\balbum\b/i.test(fmtStr) ? "album" : "",
+      },
+      localProfile
+    );
+    return { ...sc, parsed };
+  }
+
+  function rankDiscogsMastersWithScores(items, album, artist, localProfile = null) {
     const list = items || [];
-    const out = [];
-    const seen = new Set();
-    const masters = list.filter((it) => it && it.type === "master" && Number(it.id) > 0);
-    for (const m of masters) {
-      const id = Number(m.id);
-      if (!seen.has(id)) {
-        seen.add(id);
-        out.push(id);
+    const hasQuery = !!(String(album || "").trim() || String(artist || "").trim());
+    const byMaster = new Map();
+
+    const ingest = (mid, item, isExplicitMaster) => {
+      if (!mid || mid <= 0) return;
+      const sc = hasQuery
+        ? scoreDiscogsSearchItem(item, album, artist, localProfile)
+        : { accepted: true, totalScore: 100, artistScore: 100, albumScore: 100 };
+      if (!sc.accepted) return;
+      const prev = byMaster.get(mid);
+      const effScore = sc.totalScore + (isExplicitMaster ? 6 : 0);
+      if (!prev) {
+        byMaster.set(mid, {
+          id: mid,
+          score: sc,
+          bestScore: effScore,
+          supportCount: 1,
+          hasExplicitMaster: isExplicitMaster,
+        });
+      } else {
+        prev.supportCount += 1;
+        if (isExplicitMaster) prev.hasExplicitMaster = true;
+        if (effScore > prev.bestScore) {
+          prev.bestScore = effScore;
+          prev.score = sc;
+        }
+      }
+    };
+
+    for (const it of list) {
+      if (!it) continue;
+      if (it.type === "master" && Number(it.id) > 0) {
+        ingest(Number(it.id), it, true);
+      } else if (it.type === "release" && Number(it.master_id) > 0 && !isDiscogsReleaseBlocked(it.id)) {
+        ingest(Number(it.master_id), it, false);
       }
     }
-    if (out.length) return out;
 
-    // Discogs /database/search with artist + release_title often returns type:"release" objects
-    // that carry a non-zero master_id even when no type:"master" row appears in the page!
-    const normAlb = normSearchText(album);
-    const normArt = normSearchText(artist);
-    const counts = new Map();
-    for (const r of list) {
-      if (!r || r.type !== "release") continue;
-      const mid = Number(r.master_id || 0);
-      if (!mid) continue;
-      const titleNorm = normSearchText(r.title || "");
-      let weight = 1;
-      if (normAlb && titleNorm.includes(normAlb)) weight += 2;
-      if (normArt && titleNorm.includes(normArt)) weight += 2;
-      counts.set(mid, (counts.get(mid) || 0) + weight);
+    let entries = Array.from(byMaster.values());
+    entries = pruneWeakArtistCandidates(entries);
+    entries.sort((a, b) => {
+      const sa = a.bestScore + Math.min(6, (a.supportCount - 1) * 2);
+      const sb = b.bestScore + Math.min(6, (b.supportCount - 1) * 2);
+      if (Math.abs(sb - sa) > 0.5) return sb - sa;
+      if (a.hasExplicitMaster !== b.hasExplicitMaster) return a.hasExplicitMaster ? -1 : 1;
+      return a.id - b.id;
+    });
+    return entries;
+  }
+
+  function discoverDiscogsMasterIds(items, album, artist, localProfile = null) {
+    return rankDiscogsMastersWithScores(items, album, artist, localProfile).map((e) => e.id);
+  }
+
+  function filterDiscogsSearchReleases(items, album, artist, localProfile = null) {
+    const raw = (items || []).filter((it) => it && it.type === "release" && Number(it.id) > 0 && !isDiscogsReleaseBlocked(it.id));
+    const hasQuery = !!(String(album || "").trim() || String(artist || "").trim());
+    if (!hasQuery) return raw.map((item) => ({ item, score: { accepted: true, totalScore: 100, artistScore: 100, albumScore: 100 } }));
+    const scored = [];
+    for (const item of raw) {
+      const sc = scoreDiscogsSearchItem(item, album, artist, localProfile);
+      if (sc.accepted) scored.push({ item, score: sc });
     }
-    return Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .map((e) => e[0]);
+    return pruneWeakArtistCandidates(scored);
   }
 
   function rankStandaloneDiscogsReleases(releases) {
@@ -2339,17 +2822,14 @@
 
   async function searchDiscogs(album, artist, token, maxResults = 3, localContext = null) {
     const hasToken = !!(token && token.trim());
-    const headers = { "User-Agent": "NCMAlbumUploadHelper/2.0.30" };
+    const headers = { "User-Agent": "NCMAlbumUploadHelper/2.0.62" };
     if (hasToken) {
       headers.Authorization = `Discogs token=${token.trim()}`;
     }
 
     const hasLocal = !!(localContext && localContext.files && localContext.files.length);
-    const qs = new URLSearchParams({ q: `${artist} ${album}`.trim(), per_page: hasLocal ? "15" : "8" });
-    if (artist) {
-      qs.set("artist", artist);
-      qs.set("release_title", album);
-    }
+    const localProfile = hasLocal ? localContext.profile || buildLocalAudioProfile(localContext.files) : null;
+    const perPage = hasLocal ? "25" : "20";
 
     const results = [];
     const seenIds = new Set();
@@ -2366,97 +2846,172 @@
       : null;
 
     try {
-      let resp = await discogsGet(`https://api.discogs.com/database/search?${qs.toString()}`, headers);
-      if (resp.status === 401) {
-        return [
-          [],
-          hasToken
-            ? "Discogs Token 无效或已失效，请在⚙️设置页检查（可点输入框右侧「👁」核对是否被浏览器密码自动填充覆盖）"
-            : "Discogs 官方已于 2026-12-01 停止匿名 API 访问，请先在⚙️设置页填写免费的 Personal Access Token",
-          probeStats,
-        ];
-      }
-      if (resp.status !== 200) return [[], `Discogs 搜索失败 (HTTP ${resp.status})`, probeStats];
+      let rateRemaining = null;
+      const runDiscogsQuery = async (paramsObj) => {
+        const qs = new URLSearchParams({ per_page: perPage, ...paramsObj });
+        const resp = await discogsGet(`https://api.discogs.com/database/search?${qs.toString()}`, headers);
+        const rem = parseDiscogsRateRemaining(resp && resp.headers);
+        if (rem !== null) rateRemaining = rem;
+        return resp;
+      };
 
-      let rateRemaining = parseDiscogsRateRemaining(resp.headers);
-      let items = (safeJsonParse(resp.text) || {}).results || [];
-      if (!items.length && artist) {
-        const qs2 = new URLSearchParams({ q: `${artist} ${album}`.trim(), per_page: hasLocal ? "15" : "8" });
-        const r2 = await discogsGet(`https://api.discogs.com/database/search?${qs2.toString()}`, headers);
-        if (r2.status === 200) {
-          const rem2 = parseDiscogsRateRemaining(r2.headers);
-          if (rem2 !== null) rateRemaining = rem2;
-          items = (safeJsonParse(r2.text) || {}).results || [];
+      const queryAttempts = [];
+      if (artist) {
+        queryAttempts.push({ artist, release_title: album });
+        // If album carries leading artist prefix (e.g. "ANDRES II" for artist "Andrés"), also prepare stripped core query ("II")
+        const normArt = normSearchText(artist);
+        const normAlb = normSearchText(album);
+        if (normArt && normAlb.startsWith(`${normArt} `) && normAlb.length > normArt.length + 1) {
+          const strippedCore = String(album || "").trim().slice(artist.trim().length).replace(/^[\s\-–—:]+/, "").trim();
+          if (strippedCore && strippedCore.toLowerCase() !== album.trim().toLowerCase()) {
+            queryAttempts.push({ artist, release_title: strippedCore });
+          }
         }
+        queryAttempts.push({ q: `${artist} ${album}`.trim() });
+      } else {
+        queryAttempts.push({ q: String(album || "").trim() });
       }
 
-      const masterIds = discoverDiscogsMasterIds(items, album, artist);
-      const releases = items.filter((it) => it && it.type === "release" && !isDiscogsReleaseBlocked(it.id));
+      let items = [];
+      let rankedMasters = [];
+      let scoredReleases = [];
+      for (let qi = 0; qi < queryAttempts.length; qi++) {
+        const resp = await runDiscogsQuery(queryAttempts[qi]);
+        if (qi === 0 && resp.status === 401) {
+          return [
+            [],
+            hasToken
+              ? "Discogs Token 无效或已失效，请在⚙️设置页检查（可点输入框右侧「👁」核对是否被浏览器密码自动填充覆盖）"
+              : "Discogs 官方已于 2026-12-01 停止匿名 API 访问，请先在⚙️设置页填写免费的 Personal Access Token",
+            probeStats,
+          ];
+        }
+        if (resp.status !== 200) {
+          if (qi === 0) return [[], `Discogs 搜索失败 (HTTP ${resp.status})`, probeStats];
+          continue;
+        }
+        const batch = (safeJsonParse(resp.text) || {}).results || [];
+        if (batch.length) {
+          const seenRaw = new Set(items.map((x) => `${x.type}:${x.id}`));
+          for (const it of batch) {
+            const k = `${it && it.type}:${it && it.id}`;
+            if (it && !seenRaw.has(k)) {
+              seenRaw.add(k);
+              items.push(it);
+            }
+          }
+        }
+        rankedMasters = rankDiscogsMastersWithScores(items, album, artist, localProfile);
+        scoredReleases = filterDiscogsSearchReleases(items, album, artist, localProfile);
+        const hasStrongHit =
+          rankedMasters.some((m) => m.score.artistScore >= 65 && m.score.albumScore >= 85) ||
+          scoredReleases.some((r) => r.score.artistScore >= 65 && r.score.albumScore >= 85);
+        if (hasStrongHit) break;
+        if (rateRemaining !== null && rateRemaining <= 6) break;
+      }
+
+      const masterIds = rankedMasters.map((m) => m.id);
+      const releases = scoredReleases.map((r) => r.item);
+      const releaseScoreMap = new Map(scoredReleases.map((r) => [Number(r.item.id), r.score]));
 
       if (!hasLocal) {
-        for (const mid of masterIds.slice(0, 2)) {
-          const { ranked } = await fetchDiscogsMasterOrderedVersions(mid, headers, false);
-          if (!ranked.length) continue;
-          for (let i = 0; i < ranked.length; i++) {
-            const entry = ranked[i];
-            const rid = entry.id;
-            if (!rid || seenIds.has(rid)) continue;
-            seenIds.add(rid);
+        const topMasterScore = rankedMasters.length ? rankedMasters[0].bestScore : -1;
+        const topRelScore = scoredReleases.length
+          ? scoredReleases.reduce((mx, r) => Math.max(mx, r.score.totalScore), -1)
+          : -1;
+        const preferStandaloneFirst = !rankedMasters.length || (topRelScore >= topMasterScore + 25);
+
+        const fetchStandaloneBatch = async () => {
+          const topTierFloor = topRelScore - 20;
+          const highRel = scoredReleases
+            .filter((r) => r.score.totalScore >= topTierFloor)
+            .map((r) => r.item);
+          const restRel = scoredReleases
+            .filter((r) => r.score.totalScore < topTierFloor)
+            .map((r) => r.item);
+          const orderedRel = [...rankStandaloneDiscogsReleases(highRel), ...rankStandaloneDiscogsReleases(restRel)];
+          for (const r of orderedRel) {
+            if (results.length >= maxResults) break;
+            if (!r.id || seenIds.has(r.id)) continue;
+            seenIds.add(r.id);
             const isFirst = results.length === 0;
-            const note = isFirst
-              ? entry.isMain
-                ? "首版 (Master主版)"
-                : "首版 (Master解析)"
-              : "其他版本";
-            const det = await fetchDiscogsReleaseDetail(rid, headers, isFirst, note);
+            const det = await fetchDiscogsReleaseDetail(r.id, headers, isFirst, isFirst ? "首版 (最早独立版)" : "独立版本");
             if (det) results.push(det);
+          }
+        };
+
+        const fetchMastersBatch = async () => {
+          for (const mid of masterIds.slice(0, 2)) {
+            const { ranked } = await fetchDiscogsMasterOrderedVersions(mid, headers, false);
+            if (!ranked.length) continue;
+            for (let i = 0; i < ranked.length; i++) {
+              const entry = ranked[i];
+              const rid = entry.id;
+              if (!rid || seenIds.has(rid)) continue;
+              seenIds.add(rid);
+              const isFirst = results.length === 0;
+              const note = isFirst
+                ? entry.isMain
+                  ? "首版 (Master主版)"
+                  : "首版 (Master解析)"
+                : "其他版本";
+              const det = await fetchDiscogsReleaseDetail(rid, headers, isFirst, note);
+              if (det) results.push(det);
+              if (results.length >= maxResults) break;
+            }
             if (results.length >= maxResults) break;
           }
-          if (results.length >= maxResults) break;
-        }
+        };
 
-        const orderedRel = rankStandaloneDiscogsReleases(releases);
-        for (const r of orderedRel) {
-          if (results.length >= maxResults) break;
-          if (!r.id || seenIds.has(r.id)) continue;
-          seenIds.add(r.id);
-          const isFirst = results.length === 0;
-          const det = await fetchDiscogsReleaseDetail(r.id, headers, isFirst, isFirst ? "首版 (最早独立版)" : "独立版本");
-          if (det) results.push(det);
+        if (preferStandaloneFirst) {
+          await fetchStandaloneBatch();
+          if (results.length < maxResults) await fetchMastersBatch();
+        } else {
+          await fetchMastersBatch();
+          if (results.length < maxResults) await fetchStandaloneBatch();
         }
         return [results, null, null];
       }
 
-      // === Anti-Rate-Limit Multi-Version Deep Scan Mode (when local audio folder is pre-imported) ===
+      // === Multi-Version Deep Scan Mode (when local audio folder is pre-imported) ===
       const maxProbes = probeStats.maxProbes;
       const paceMs = hasToken ? 200 : 350;
-      const localProfile = localContext.profile || buildLocalAudioProfile(localContext.files);
       const trackMode = localContext.trackNumberMode || "per_disc";
       const probed = [];
       let canonicalFirstObj = null;
 
       const probeQueue = [];
       const queueIds = new Set();
-      if (masterIds.length) {
-        const mRes = await fetchDiscogsMasterOrderedVersions(masterIds[0], headers, true);
+      const masterCap = masterIds.length > 1 || releases.length ? Math.max(4, Math.min(8, maxProbes - 2)) : maxProbes;
+      for (let mi = 0; mi < Math.min(2, masterIds.length); mi++) {
+        if (probeQueue.length >= maxProbes) break;
+        if (mi > 0 && rateRemaining !== null && rateRemaining <= 6) break;
+        const mid = masterIds[mi];
+        const mRes = await fetchDiscogsMasterOrderedVersions(mid, headers, true);
         if (mRes.rateRemaining !== null) rateRemaining = mRes.rateRemaining;
         probeStats.totalVersions += mRes.totalVersions;
         probeStats.indexedVersions += mRes.indexedVersions;
-        const selected = selectDiscogsVersionsForLocalMatch(mRes.masterDetail, mRes.versions, localProfile, maxProbes);
+        const slotBudget = mi === 0 ? masterCap : Math.max(2, maxProbes - probeQueue.length);
+        const selected = selectDiscogsVersionsForLocalMatch(mRes.masterDetail, mRes.versions, localProfile, slotBudget);
         for (const entry of selected) {
-          if (!entry.id || queueIds.has(entry.id)) continue;
+          if (!entry.id || queueIds.has(entry.id) || probeQueue.length >= maxProbes) continue;
           queueIds.add(entry.id);
-          probeQueue.push(entry);
+          probeQueue.push({
+            ...entry,
+            isCanonicalFirst: mi === 0 && !!entry.isCanonicalFirst,
+            sourceGroup: `master:${mid}`,
+          });
         }
       }
 
-      // Supplement with direct search releases if probe slots remain (e.g. standalone editions without a Master)
+      // Supplement with accepted direct search releases if probe slots remain (e.g. standalone editions without a Master)
       if (probeQueue.length < maxProbes && releases.length) {
         const remainingRel = releases.filter((r) => r && r.id && !queueIds.has(Number(r.id)));
-        // If no Master existed, guarantee slot #0 is the earliest chronological edition (NOT an undated File/reissue!)
         let earliestStandaloneId = null;
         if (probeQueue.length === 0 && remainingRel.length) {
-          const earliestSorted = rankStandaloneDiscogsReleases(remainingRel);
+          const topRelSc = remainingRel.reduce((mx, r) => Math.max(mx, (releaseScoreMap.get(Number(r.id)) || {}).totalScore || 0), 0);
+          const topTierRel = remainingRel.filter((r) => ((releaseScoreMap.get(Number(r.id)) || {}).totalScore || 0) >= topRelSc - 20);
+          const earliestSorted = rankStandaloneDiscogsReleases(topTierRel.length ? topTierRel : remainingRel);
           if (earliestSorted.length) {
             const firstRel = earliestSorted[0];
             earliestStandaloneId = Number(firstRel.id);
@@ -2466,17 +3021,19 @@
               isMain: false,
               isCanonicalFirst: true,
               canonicalIdx: 0,
-              metaScore: scoreDiscogsVersionMeta(
-                {
-                  title: firstRel.title,
-                  released: firstRel.year,
-                  country: firstRel.country,
-                  format: Array.isArray(firstRel.format) ? firstRel.format.join(", ") : firstRel.format,
-                  label: Array.isArray(firstRel.label) ? firstRel.label[0] : firstRel.label,
-                  catno: firstRel.catno,
-                },
-                localProfile
-              ),
+              sourceGroup: "standalone",
+              metaScore:
+                scoreDiscogsVersionMeta(
+                  {
+                    title: firstRel.title,
+                    released: firstRel.year,
+                    country: firstRel.country,
+                    format: Array.isArray(firstRel.format) ? firstRel.format.join(", ") : firstRel.format,
+                    label: Array.isArray(firstRel.label) ? firstRel.label[0] : firstRel.label,
+                    catno: firstRel.catno,
+                  },
+                  localProfile
+                ) + ((releaseScoreMap.get(earliestStandaloneId) || {}).totalScore || 0),
               isStandalone: true,
             });
             probeStats.totalVersions += 1;
@@ -2490,17 +3047,19 @@
             isMain: false,
             isCanonicalFirst: false,
             canonicalIdx: 100 + rIdx,
-            metaScore: scoreDiscogsVersionMeta(
-              {
-                title: r.title,
-                released: r.year,
-                country: r.country,
-                format: Array.isArray(r.format) ? r.format.join(", ") : r.format,
-                label: Array.isArray(r.label) ? r.label[0] : r.label,
-                catno: r.catno,
-              },
-              localProfile
-            ),
+            sourceGroup: "standalone",
+            metaScore:
+              scoreDiscogsVersionMeta(
+                {
+                  title: r.title,
+                  released: r.year,
+                  country: r.country,
+                  format: Array.isArray(r.format) ? r.format.join(", ") : r.format,
+                  label: Array.isArray(r.label) ? r.label[0] : r.label,
+                  catno: r.catno,
+                },
+                localProfile
+              ) + ((releaseScoreMap.get(Number(r.id)) || {}).totalScore || 0),
             isStandalone: true,
           }))
           .sort((a, b) => b.metaScore - a.metaScore);
@@ -2513,13 +3072,18 @@
         }
       }
 
+      const bailedMasterGroups = new Set();
+      const masterBestRate = new Map();
+      const masterProbeCounts = new Map();
+
       for (let i = 0; i < probeQueue.length; i++) {
         const entry = probeQueue[i];
         if (!entry.id || seenIds.has(entry.id)) continue;
+        if (entry.sourceGroup && bailedMasterGroups.has(entry.sourceGroup)) continue;
         if (i >= maxResults && typeof localContext.isStillActive === "function" && !localContext.isStillActive()) {
           break;
         }
-        // Hard anti-rate-limit guard: keep a safety margin of 4 requests before hitting 0
+        // Hard rate-limit guard: keep a safety margin of 4 requests before hitting 0
         if (i > 0 && rateRemaining !== null && rateRemaining <= 4) {
           probeStats.stoppedByRateLimit = true;
           break;
@@ -2549,9 +3113,24 @@
         const det = fetched.detail;
         probeStats.probedCount += 1;
         det._discogs_canonical_rank = isFirst ? 0 : (entry.canonicalIdx != null ? entry.canonicalIdx : 100 + i);
+        det._discogs_source_group = entry.sourceGroup || "";
         det._local_eval = evaluateCandidateAgainstLocal(det, localContext.files, trackMode);
         if (isFirst) canonicalFirstObj = det;
         probed.push(det);
+
+        // If a Master's probed edition has very low local match (<30%) and other Masters/standalone releases remain, bail out of this Master early!
+        if (entry.sourceGroup && entry.sourceGroup.startsWith("master:")) {
+          const curRate = det._local_eval && det._local_eval.valid ? det._local_eval.contentMatchRate : 0;
+          masterBestRate.set(entry.sourceGroup, Math.max(masterBestRate.get(entry.sourceGroup) || 0, curRate));
+          const cnt = (masterProbeCounts.get(entry.sourceGroup) || 0) + 1;
+          masterProbeCounts.set(entry.sourceGroup, cnt);
+          const hasOtherGroupsAhead = probeQueue
+            .slice(i + 1)
+            .some((q) => q && q.sourceGroup && q.sourceGroup !== entry.sourceGroup && !bailedMasterGroups.has(q.sourceGroup));
+          if (hasOtherGroupsAhead && cnt >= 1 && (masterBestRate.get(entry.sourceGroup) || 0) < 30) {
+            bailedMasterGroups.add(entry.sourceGroup);
+          }
+        }
 
         if (typeof localContext.onProgress === "function") {
           const bestSoFar = probed.reduce((m, x) => Math.max(m, (x._local_eval && x._local_eval.matchRate) || 0), 0);
@@ -2560,10 +3139,9 @@
           );
         }
 
-        // Early-stop as soon as we have canonical First Edition AND a near-perfect exact-count edition!
+        // Early-stop as soon as we have a near-perfect exact-count edition (and canonical first if it belongs to same album)
         const ev = det._local_eval;
         if (
-          (canonicalFirstObj || probeStats.probedCount >= 2) &&
           ev &&
           ev.valid &&
           ev.exactTrackCount &&
@@ -2574,6 +3152,34 @@
         ) {
           probeStats.earlyStopped = true;
           break;
+        }
+      }
+
+      const byMatch = probed.slice().sort((a, b) => {
+        const ea = (a._local_eval && a._local_eval.compositeScore) || -1;
+        const eb = (b._local_eval && b._local_eval.compositeScore) || -1;
+        if (Math.abs(eb - ea) > 0.35) return eb - ea;
+        const da = (a._local_eval && a._local_eval.avgDurationDiffSec) ?? 999;
+        const db = (b._local_eval && b._local_eval.avgDurationDiffSec) ?? 999;
+        if (da !== db) return da - db;
+        return (a._discogs_canonical_rank ?? 999) - (b._discogs_canonical_rank ?? 999);
+      });
+
+      const bestMatchRate =
+        byMatch.length && byMatch[0]._local_eval && byMatch[0]._local_eval.valid ? byMatch[0]._local_eval.contentMatchRate : 0;
+      const canonFirstRate =
+        canonicalFirstObj && canonicalFirstObj._local_eval && canonicalFirstObj._local_eval.valid
+          ? canonicalFirstObj._local_eval.contentMatchRate
+          : 0;
+
+      // If canonicalFirstObj clearly belongs to a WRONG album (<35% match) while another probed Discogs release matches >=65%,
+      // promote the matching album versions directly instead of locking 3 wrong editions at the top!
+      if (bestMatchRate >= 65 && canonicalFirstObj && canonFirstRate < 35) {
+        const goodVersions = byMatch.filter((p) => p._local_eval && p._local_eval.contentMatchRate >= 45);
+        const promoted = goodVersions.slice(0, maxResults);
+        if (promoted.length) {
+          promoted[0].is_first_release = true;
+          return [promoted, null, probeStats];
         }
       }
 
@@ -2596,15 +3202,6 @@
         keptIds.add(p.platform_id);
       }
 
-      const byMatch = probed.slice().sort((a, b) => {
-        const ea = (a._local_eval && a._local_eval.compositeScore) || -1;
-        const eb = (b._local_eval && b._local_eval.compositeScore) || -1;
-        if (Math.abs(eb - ea) > 0.35) return eb - ea;
-        const da = (a._local_eval && a._local_eval.avgDurationDiffSec) ?? 999;
-        const db = (b._local_eval && b._local_eval.avgDurationDiffSec) ?? 999;
-        if (da !== db) return da - db;
-        return (a._discogs_canonical_rank ?? 999) - (b._discogs_canonical_rank ?? 999);
-      });
       if (byMatch.length && !keptIds.has(byMatch[0].platform_id)) {
         const extraBest = byMatch[0];
         extraBest._discogs_extra_best = true;
@@ -2904,7 +3501,7 @@
     ];
   }
 
-  async function searchBandcamp(album, artist, maxResults = 2) {
+  async function searchBandcamp(album, artist, maxResults = 2, localProfile = null) {
     const queryPlan = [];
     const seenQ = new Set();
     const addQ = (s, strictArtist) => {
@@ -2922,8 +3519,8 @@
       addQ(hasArtist ? `${artist} ${shortAlb}` : shortAlb, hasArtist);
     }
     // Fallback queries omitting artist strictly require artist match on returned items so we never pull unrelated albums!
-    if (hasArtist && album) addQ(album, true);
-    if (hasArtist && shortAlb && shortAlb.length >= 3) addQ(shortAlb, true);
+    if (hasArtist && album && !isShortOrAmbiguousAlbumQuery(album)) addQ(album, true);
+    if (hasArtist && shortAlb && shortAlb.length >= 3 && !isShortOrAmbiguousAlbumQuery(shortAlb)) addQ(shortAlb, true);
 
     const results = [];
     const diags = [];
@@ -2978,8 +3575,13 @@
                 const href = cleanBandcampUrl(rawU);
                 const itemName = String(item.name || "").trim();
                 const itemBand = String(item.band_name || "").trim();
-                if (!albumMatchesQuery(album, itemName)) continue;
-                if (strictArtist && !artistMatchesQuery(artist, itemBand, itemName)) continue;
+                const sc = scoreSearchCandidate(
+                  album,
+                  strictArtist ? artist : "",
+                  { title: itemName, artist: itemBand, rawTitle: itemName },
+                  localProfile
+                );
+                if (!sc.accepted) continue;
 
                 const uniq = item.band_id && item.id ? `${item.type}:${item.band_id}:${item.id}` : href;
                 if (!uniq || seenKey.has(uniq)) continue;
@@ -2991,10 +3593,10 @@
                   name: itemName,
                   band_name: itemBand,
                   href,
+                  score: sc,
                 };
                 if (item.type === "a") matchedAlbums.push(entry);
                 else matchedTracks.push(entry);
-                if (matchedAlbums.length >= maxResults) break;
               }
               break;
             } else {
@@ -3005,11 +3607,17 @@
             diags.push(`${host}: ${e.message}`);
           }
         }
-        if (matchedAlbums.length >= maxResults) break;
+        // Stop running fallback queries as soon as we already have at least one strong exact-artist + exact-album hit!
+        const hasStrongHit = matchedAlbums.some((x) => x.score.artistScore >= 65 && x.score.albumScore >= 85);
+        if (hasStrongHit) break;
         if (!gotResponse && diags.length >= 4) break;
       }
 
-      const targets = matchedAlbums.length ? matchedAlbums : matchedTracks;
+      const rawTargets = matchedAlbums.length ? matchedAlbums : matchedTracks;
+      const targets = pruneWeakArtistCandidates(rawTargets)
+        .slice()
+        .sort((a, b) => (b.score.totalScore - a.score.totalScore));
+
       for (const item of targets.slice(0, maxResults)) {
         let parsed = null;
         let err = null;
@@ -3030,7 +3638,13 @@
         }
         if (parsed) {
           // Final sanity check against fetched artist/title
-          if (hasArtist && !artistMatchesQuery(artist, (parsed.artists || []).join(" "), parsed.title)) continue;
+          const finalSc = scoreSearchCandidate(
+            album,
+            hasArtist ? artist : "",
+            { title: parsed.title, artists: parsed.artists, rawTitle: parsed.title },
+            localProfile
+          );
+          if (!finalSc.accepted) continue;
           results.push(parsed);
         } else if (err) {
           diags.push(err);
@@ -3159,28 +3773,48 @@
   async function searchAppleMusic(album, artist, maxResults = 2, localProfile = null) {
     const hasArtist = !!(artist && artist.trim());
     const combinedQuery = `${artist || ""} ${album || ""}`;
-    const hasCJK = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(combinedQuery);
+    const hasCJK = hasCjkChars(combinedQuery);
     const primaryRegions = hasCJK ? ["CN", "JP", "US"] : ["US", "JP", "CN"];
     const fallbackRegions = hasCJK ? ["TW", "HK", "GB", "DE"] : ["GB", "DE", "TW"];
-    const terms = hasArtist ? [`${artist} ${album}`.trim(), album.trim()] : [album.trim()];
+    const fullTerm = hasArtist ? `${artist} ${album}`.trim() : album.trim();
+    const asciiFoldedFull = fullTerm.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
     const results = [];
 
     const queryStorefront = async (cc, term) => {
       try {
         const resp = await gmRequest(
-          `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=album&limit=10&country=${encodeURIComponent(cc)}`,
+          `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=album&limit=25&country=${encodeURIComponent(cc)}`,
           { anonymous: true, timeout: 12000 }
         );
         if (resp.status !== 200) return { cc, items: [], status: resp.status };
         const raw = ((safeJsonParse(resp.text) || {}).results) || [];
-        const filtered = raw.filter((x) => {
-          if (!x.collectionId || !x.collectionName) return false;
+        const scored = [];
+        for (const x of raw) {
+          if (!x.collectionId || !x.collectionName) continue;
           const cleanName = String(x.collectionName).replace(/\s*-\s*(?:EP|Single)$/i, "").trim();
-          if (!albumMatchesQuery(album, cleanName) && !albumMatchesQuery(album, x.collectionName)) return false;
-          if (hasArtist && !artistMatchesQuery(artist, x.artistName, x.collectionName)) return false;
-          return true;
-        });
-        return { cc, items: filtered, status: 200 };
+          const rawType = /\s*-\s*Single$/i.test(x.collectionName)
+            ? "single"
+            : /\s*-\s*EP$/i.test(x.collectionName)
+            ? "ep"
+            : Number(x.trackCount) === 1
+            ? "single"
+            : "album";
+          const sc = scoreSearchCandidate(
+            album,
+            hasArtist ? artist : "",
+            {
+              title: cleanName || x.collectionName,
+              artist: x.artistName,
+              rawTitle: x.collectionName,
+              year: x.releaseDate,
+              trackCount: x.trackCount,
+              recordType: rawType,
+            },
+            localProfile
+          );
+          if (sc.accepted) scored.push({ col: x, cc, score: sc });
+        }
+        return { cc, items: scored, status: 200 };
       } catch (_) {
         return { cc, items: [], status: 0 };
       }
@@ -3194,46 +3828,42 @@
         const wave = await Promise.all(regionList.map((cc) => queryStorefront(cc, term)));
         for (const w of wave) {
           if (w.status && w.status !== 200) lastStatus = w.status;
-          for (const col of w.items) {
+          for (const entry of w.items) {
             // Preserve first-seen (higher-priority storefront) copy when same collectionId exists across regions
-            if (!byColId.has(col.collectionId)) {
-              byColId.set(col.collectionId, { col, cc: w.cc });
+            const prev = byColId.get(entry.col.collectionId);
+            if (!prev || entry.score.totalScore > prev.score.totalScore) {
+              byColId.set(entry.col.collectionId, prev ? { ...prev, score: entry.score } : entry);
             }
           }
         }
       };
 
+      const hasStrongHit = () =>
+        Array.from(byColId.values()).some((x) => x.score.artistScore >= 65 && x.score.albumScore >= 75);
+
       // Wave 1: Primary storefronts concurrently (US + JP + CN) with full query
-      await runWave(primaryRegions, terms[0]);
-      // Wave 2: If empty, try remaining EU/Asian storefronts concurrently
-      if (!byColId.size) {
-        await runWave(fallbackRegions, terms[0]);
+      await runWave(primaryRegions, fullTerm);
+      // Wave 2: If no strong hit, try remaining EU/Asian storefronts concurrently
+      if (!hasStrongHit()) {
+        await runWave(fallbackRegions, fullTerm);
       }
-      // Wave 3: If still empty and we had artist+album, retry primary storefronts with album-only term (still strict artist filter!)
-      if (!byColId.size && terms.length > 1) {
-        await runWave(primaryRegions, terms[1]);
+      // Wave 2b: If diacritics were present and still no strong hit, retry primary storefronts with ASCII-folded term
+      if (!hasStrongHit() && asciiFoldedFull && asciiFoldedFull !== fullTerm) {
+        await runWave(primaryRegions, asciiFoldedFull);
+      }
+      // Wave 3: If still no strong hit and album is not too short/generic, retry primary storefronts with album-only term (still strict artist filter!)
+      if (!hasStrongHit() && hasArtist && !isShortOrAmbiguousAlbumQuery(album)) {
+        await runWave(primaryRegions, album.trim());
       }
 
       if (!byColId.size && lastStatus !== 200) {
         return [[], `Apple Music 搜索失败 (HTTP ${lastStatus})`];
       }
 
-      const ranked = Array.from(byColId.values());
-      const qn = normSearchText(album);
-      const qa = hasArtist ? normSearchText(artist) : "";
-      ranked.sort((a, b) => {
-        const na = normSearchText(String(a.col.collectionName).replace(/\s*-\s*(?:EP|Single)$/i, ""));
-        const nb = normSearchText(String(b.col.collectionName).replace(/\s*-\s*(?:EP|Single)$/i, ""));
-        let sa = (na === qn ? 2 : na.includes(qn) ? 1 : 0) + (qa && normSearchText(a.col.artistName) === qa ? 2 : 0);
-        let sb = (nb === qn ? 2 : nb.includes(qn) ? 1 : 0) + (qa && normSearchText(b.col.artistName) === qa ? 2 : 0);
-        if (localProfile && localProfile.trackCount) {
-          const tc = localProfile.trackCount;
-          if (Number(a.col.trackCount) === tc) sa += 3;
-          else if (Math.abs((Number(a.col.trackCount) || 0) - tc) <= 1) sa += 1;
-          if (Number(b.col.trackCount) === tc) sb += 3;
-          else if (Math.abs((Number(b.col.trackCount) || 0) - tc) <= 1) sb += 1;
+      const ranked = pruneWeakArtistCandidates(Array.from(byColId.values())).sort((a, b) => {
+        if (Math.abs(b.score.totalScore - a.score.totalScore) > 0.5) {
+          return b.score.totalScore - a.score.totalScore;
         }
-        if (sa !== sb) return sb - sa;
         return String(a.col.releaseDate || "9999").localeCompare(String(b.col.releaseDate || "9999"));
       });
 
@@ -3327,6 +3957,42 @@
     return ["专辑", raw || "Album"];
   }
 
+  function extractMbLinkedUrls(relations) {
+    const relUrls = (relations || [])
+      .map((r) => String((r && r.url && r.url.resource) || "").trim())
+      .filter(Boolean);
+    const out = {
+      spotify: null,
+      discogs: null,
+      bandcamp: null,
+      appleMusic: null,
+      deezer: null,
+      youtubeMusic: null,
+    };
+    for (const u of relUrls) {
+      if (!out.spotify && /open\.spotify\.com\/(?:intl-[a-z-]+\/)?album\/[A-Za-z0-9]+/i.test(u)) {
+        out.spotify = u;
+      } else if (/discogs\.com\/(?:[a-z]{2}\/)?(?:release|master)\/\d+/i.test(u)) {
+        // Prefer exact /release/ URL over /master/ if both exist
+        if (!out.discogs || (/\/release\/\d+/i.test(u) && !/\/release\/\d+/i.test(out.discogs))) {
+          out.discogs = u;
+        }
+      } else if (!out.bandcamp && /^https?:\/\/(?:[^/]+\.)?bandcamp\.com\/album\/[^/?#]+/i.test(u)) {
+        out.bandcamp = u;
+      } else if (!out.appleMusic && /(?:music|itunes)\.apple\.com\/(?:[a-z]{2}\/)?album\/(?:[^/?#]+\/)?(?:id)?\d+/i.test(u)) {
+        out.appleMusic = u;
+      } else if (!out.deezer && /deezer\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?album\/\d+/i.test(u)) {
+        out.deezer = u;
+      } else if (
+        !out.youtubeMusic &&
+        (/music\.youtube\.com\/browse\/MPREb_[A-Za-z0-9_-]+/i.test(u) || /[?&]list=OLAK5uy_[A-Za-z0-9_-]+/i.test(u))
+      ) {
+        out.youtubeMusic = u;
+      }
+    }
+    return out;
+  }
+
   async function fetchMbReleaseDetail(mbid) {
     const resp = await mbGet(
       `https://musicbrainz.org/ws/2/release/${mbid}?inc=recordings+artist-credits+labels+release-groups+url-rels&fmt=json`,
@@ -3375,10 +4041,8 @@
       });
     });
 
-    const relUrls = (detail.relations || [])
-      .map((r) => String((r.url && r.url.resource) || "").trim())
-      .filter(Boolean);
-    const linkedSpotifyUrl = relUrls.find((u) => /open\.spotify\.com\/(?:intl-[a-z-]+\/)?album\/[A-Za-z0-9]+/i.test(u)) || null;
+    const linkedUrls = extractMbLinkedUrls(detail.relations || []);
+    const linkedSpotifyUrl = linkedUrls.spotify || null;
 
     let coverUrl = null;
     try {
@@ -3414,15 +4078,17 @@
       tracks,
       cover_url: coverUrl,
       _linked_spotify_url: linkedSpotifyUrl,
+      _linked_urls: linkedUrls,
     };
   }
 
   async function searchMusicBrainz(album, artist, maxResults = 2, localProfile = null) {
     const cleanAlb = escapeLucene(album);
     const cleanArt = escapeLucene(artist);
+    const hasArtist = !!(artist && artist.trim());
     const exactParts = [`release:"${cleanAlb}"`];
     if (cleanArt) exactParts.push(`artist:"${cleanArt}"`);
-    const limit = localProfile && localProfile.trackCount ? 15 : 6;
+    const limit = 20;
     const results = [];
     try {
       let resp = await mbGet(
@@ -3437,7 +4103,47 @@
         ];
       }
       let rels = ((safeJsonParse(resp.text) || {}).releases || []).slice();
-      if (!rels.length) {
+
+      const scoreAndFilterMb = (rawList) => {
+        const scored = [];
+        for (const r of rawList || []) {
+          if (!r || !r.id) continue;
+          const acStr = (r["artist-credit"] || [])
+            .map((a) => String(a.name || (a.artist && a.artist.name) || "").trim())
+            .filter(Boolean)
+            .join(", ");
+          const lblNames = (r["label-info"] || [])
+            .map((li) => String((li && li.label && li.label.name) || "").trim())
+            .filter(Boolean);
+          const catnos = (r["label-info"] || [])
+            .map((li) => String((li && li["catalog-number"]) || "").trim())
+            .filter(Boolean);
+          const rg = r["release-group"] || {};
+          const rawType = String(rg["primary-type"] || "").toLowerCase();
+          const sc = scoreSearchCandidate(
+            album,
+            hasArtist ? artist : "",
+            {
+              title: r.title,
+              artist: acStr,
+              rawTitle: r.title,
+              year: r.date,
+              trackCount: Number(r["track-count"] || 0),
+              discCount: Array.isArray(r.media) ? r.media.length : 1,
+              label: lblNames.join(" "),
+              catno: catnos[0] || "",
+              recordType: rawType,
+              luceneScore: Number(r.score || 0),
+            },
+            localProfile
+          );
+          if (sc.accepted) scored.push({ rel: r, score: sc });
+        }
+        return pruneWeakArtistCandidates(scored);
+      };
+
+      let scoredRels = scoreAndFilterMb(rels);
+      if (!scoredRels.length) {
         const looseParts = [`release:(${cleanAlb})`];
         if (cleanArt) looseParts.push(`artist:(${cleanArt})`);
         const resp2 = await mbGet(
@@ -3445,27 +4151,18 @@
           3
         );
         if (resp2 && resp2.status === 200) {
-          rels = ((safeJsonParse(resp2.text) || {}).releases || []).slice();
+          const rels2 = ((safeJsonParse(resp2.text) || {}).releases || []).slice();
+          scoredRels = scoreAndFilterMb(rels2);
         }
       }
-      const scoreMbRel = (r) => {
-        if (!localProfile || !localProfile.trackCount) return 0;
-        let s = 0;
-        const tc = Number(r["track-count"] || 0);
-        if (tc === localProfile.trackCount) s += 10;
-        else if (tc && Math.abs(tc - localProfile.trackCount) <= 1) s += 3;
-        const dc = Array.isArray(r.media) ? r.media.length : 1;
-        if (dc === (localProfile.discCount || 1)) s += 4;
-        const ym = String(r.date || "").match(/^(\d{4})/);
-        if (ym && localProfile.year && parseInt(ym[1], 10) === localProfile.year) s += 3;
-        return s;
-      };
-      rels.sort((a, b) => {
-        const sb = scoreMbRel(b) - scoreMbRel(a);
-        if (sb !== 0) return sb;
-        return String(a.date || "9999-99-99").localeCompare(String(b.date || "9999-99-99"));
+
+      scoredRels.sort((a, b) => {
+        if (Math.abs(b.score.totalScore - a.score.totalScore) > 0.5) {
+          return b.score.totalScore - a.score.totalScore;
+        }
+        return String(a.rel.date || "9999-99-99").localeCompare(String(b.rel.date || "9999-99-99"));
       });
-      const topRels = rels.filter((r) => r && r.id).slice(0, maxResults);
+      const topRels = scoredRels.slice(0, maxResults).map((x) => x.rel);
       for (const rel of topRels) {
         const det = await fetchMbReleaseDetail(rel.id);
         if (det) results.push(det);
@@ -3615,25 +4312,57 @@
 
   async function searchSpotify(album, artist, cid, csec, maxResults = 2, localProfile = null) {
     if (!cid || !csec) return [[], null];
+    const hasArtist = !!(artist && artist.trim());
     const results = [];
     try {
       const token = await getSpotifyToken(cid, csec);
       if (!token) return [[], "Spotify Token 获取失败，请检查 Client ID / Secret"];
       const headers = { Authorization: `Bearer ${token}` };
-      const q = encodeURIComponent(`album:"${album}"` + (artist ? ` artist:"${artist}"` : ""));
-      const resp = await gmRequest(`https://api.spotify.com/v1/search?q=${q}&type=album&limit=${localProfile ? 10 : 5}`, { headers });
-      if (resp.status !== 200) return [[], `Spotify 搜索失败 (HTTP ${resp.status})`];
-      const items = ((((safeJsonParse(resp.text) || {}).albums || {}).items) || []).slice();
-      if (localProfile && localProfile.trackCount) {
-        const tc = localProfile.trackCount;
-        items.sort((a, b) => {
-          const sa = Number(a.total_tracks) === tc ? 2 : Math.abs((Number(a.total_tracks) || 0) - tc) <= 1 ? 1 : 0;
-          const sb = Number(b.total_tracks) === tc ? 2 : Math.abs((Number(b.total_tracks) || 0) - tc) <= 1 ? 1 : 0;
-          return sb - sa;
-        });
+
+      const querySpotify = async (rawQ) => {
+        const resp = await gmRequest(`https://api.spotify.com/v1/search?q=${encodeURIComponent(rawQ)}&type=album&limit=20`, { headers });
+        if (resp.status !== 200) return { items: [], status: resp.status };
+        const raw = ((((safeJsonParse(resp.text) || {}).albums || {}).items) || []).slice();
+        const scored = [];
+        for (const it of raw) {
+          if (!it || !it.id || !it.name) continue;
+          const artNames = (it.artists || []).map((a) => String(a.name || "").trim()).filter(Boolean);
+          const sc = scoreSearchCandidate(
+            album,
+            hasArtist ? artist : "",
+            {
+              title: it.name,
+              artists: artNames,
+              rawTitle: it.name,
+              year: it.release_date,
+              trackCount: Number(it.total_tracks || 0),
+              recordType: it.album_type,
+            },
+            localProfile
+          );
+          if (sc.accepted) scored.push({ item: it, score: sc });
+        }
+        return { items: pruneWeakArtistCandidates(scored), status: 200 };
+      };
+
+      const structuredQ = `album:"${album}"` + (hasArtist ? ` artist:"${artist}"` : "");
+      let res = await querySpotify(structuredQ);
+      if (res.status !== 200) return [[], `Spotify 搜索失败 (HTTP ${res.status})`];
+      let scoredItems = res.items;
+      if (!scoredItems.length) {
+        const plainQ = `${artist || ""} ${album || ""}`.trim();
+        const res2 = await querySpotify(plainQ);
+        if (res2.status === 200) scoredItems = res2.items;
       }
-      for (const it of items.slice(0, maxResults)) {
-        if (!it.id) continue;
+
+      scoredItems.sort((a, b) => {
+        if (Math.abs(b.score.totalScore - a.score.totalScore) > 0.5) {
+          return b.score.totalScore - a.score.totalScore;
+        }
+        return String(a.item.release_date || "9999").localeCompare(String(b.item.release_date || "9999"));
+      });
+
+      for (const { item: it } of scoredItems.slice(0, maxResults)) {
         const dr = await gmRequest(`https://api.spotify.com/v1/albums/${it.id}`, { headers });
         if (dr.status !== 200) continue;
         const d = safeJsonParse(dr.text);
@@ -3955,7 +4684,7 @@
     };
   }
 
-  async function searchYouTubeMusic(album, artist, maxResults = 2) {
+  async function searchYouTubeMusic(album, artist, maxResults = 2, localProfile = null) {
     const hasArtist = !!(artist && artist.trim());
     const q = `${artist || ""} ${album || ""}`.trim();
     const results = [];
@@ -3980,10 +4709,26 @@
             const tTitle = runsText(r.flexColumns && r.flexColumns[0] && r.flexColumns[0].musicResponsiveListItemFlexColumnRenderer && r.flexColumns[0].musicResponsiveListItemFlexColumnRenderer.text);
             const tSub = runsText(r.flexColumns && r.flexColumns[1] && r.flexColumns[1].musicResponsiveListItemFlexColumnRenderer && r.flexColumns[1].musicResponsiveListItemFlexColumnRenderer.text);
             const subParts = tSub.split(/\s*[•·]\s*/).map((s) => s.trim()).filter(Boolean);
-            const tArt = subParts.filter((p) => !/^(album|ep|single|\d{4})$/i.test(p)).join(" ");
-            if (tTitle && albumMatchesQuery(album, tTitle) && (!hasArtist || artistMatchesQuery(artist, tArt, tTitle))) {
-              seenBid.add(bid);
-              hits.push({ browseId: bid, title: tTitle, artist: tArt });
+            const tType = subParts.find((p) => /^(album|ep|single)$/i.test(p)) || "";
+            const tYear = subParts.find((p) => /^\d{4}$/.test(p)) || "";
+            const tArt = subParts.filter((p) => !/^(album|ep|single|\d{4})$/i.test(p)).join(", ");
+            if (tTitle) {
+              const sc = scoreSearchCandidate(
+                album,
+                hasArtist ? artist : "",
+                {
+                  title: tTitle,
+                  artist: tArt,
+                  rawTitle: tTitle,
+                  year: tYear,
+                  recordType: tType,
+                },
+                localProfile
+              );
+              if (sc.accepted) {
+                seenBid.add(bid);
+                hits.push({ browseId: bid, title: tTitle, artist: tArt, year: tYear, score: sc });
+              }
             }
           }
         }
@@ -3991,7 +4736,14 @@
       };
       walk(sj);
 
-      for (const h of hits.slice(0, maxResults)) {
+      const rankedHits = pruneWeakArtistCandidates(hits).sort((a, b) => {
+        if (Math.abs(b.score.totalScore - a.score.totalScore) > 0.5) {
+          return b.score.totalScore - a.score.totalScore;
+        }
+        return String(a.year || "9999").localeCompare(String(b.year || "9999"));
+      });
+
+      for (const h of rankedHits.slice(0, maxResults)) {
         const det = await fetchYouTubeMusicAlbumDetail(h.browseId);
         if (det) results.push(det);
       }
@@ -4142,36 +4894,66 @@
 
   async function searchDeezer(album, artist, maxResults = 2, localProfile = null) {
     const hasArtist = !!(artist && artist.trim());
-    const q = `${artist || ""} ${album || ""}`.trim();
-    const hasCJK = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(q);
+    const plainQ = `${artist || ""} ${album || ""}`.trim();
+    const hasCJK = hasCjkChars(plainQ);
     const preferEnglish = !hasCJK;
     const results = [];
     try {
-      const resp = await deezerGet(`/search/album?q=${encodeURIComponent(q)}&limit=10`, preferEnglish);
-      if (resp.status !== 200) return [[], formatDeezerHttpError(resp.status, resp.text)];
-      const sj = safeJsonParse(resp.text);
-      if (!sj || sj.error) return [[], sj && sj.error ? `Deezer 错误: ${sj.error.message || sj.error.code}` : null];
+      const queryDeezer = async (rawQ) => {
+        const resp = await deezerGet(`/search/album?q=${encodeURIComponent(rawQ)}&limit=25`, preferEnglish);
+        if (resp.status !== 200) return { hits: [], error: formatDeezerHttpError(resp.status, resp.text) };
+        const sj = safeJsonParse(resp.text);
+        if (!sj || sj.error) {
+          return { hits: [], error: sj && sj.error ? `Deezer 错误: ${sj.error.message || sj.error.code}` : null };
+        }
+        const scored = [];
+        const seenIds = new Set();
+        for (const item of sj.data || []) {
+          const aid = String(item.id || "");
+          if (!aid || seenIds.has(aid)) continue;
+          const tTitle = String(item.title || "").trim();
+          const tArt = String((item.artist && item.artist.name) || "").trim();
+          if (!tTitle) continue;
+          const sc = scoreSearchCandidate(
+            album,
+            hasArtist ? artist : "",
+            {
+              title: tTitle,
+              artist: tArt,
+              rawTitle: tTitle,
+              trackCount: Number(item.nb_tracks || 0),
+              recordType: item.record_type,
+            },
+            localProfile
+          );
+          if (!sc.accepted) continue;
+          seenIds.add(aid);
+          scored.push({ aid, nbTracks: Number(item.nb_tracks || 0), score: sc });
+        }
+        return { hits: pruneWeakArtistCandidates(scored), error: null };
+      };
 
-      const rawHits = [];
-      const seenIds = new Set();
-      for (const item of sj.data || []) {
-        const aid = String(item.id || "");
-        if (!aid || seenIds.has(aid)) continue;
-        const tTitle = String(item.title || "").trim();
-        const tArt = String((item.artist && item.artist.name) || "").trim();
-        if (!tTitle || !albumMatchesQuery(album, tTitle)) continue;
-        if (hasArtist && !artistMatchesQuery(artist, tArt, tTitle)) continue;
-        seenIds.add(aid);
-        rawHits.push({ aid, nbTracks: Number(item.nb_tracks || 0) });
+      const queries = hasArtist
+        ? [`artist:"${String(artist).replace(/"/g, " ").trim()}" album:"${String(album).replace(/"/g, " ").trim()}"`, plainQ]
+        : [plainQ];
+
+      let rawHits = [];
+      let lastErr = null;
+      for (let qi = 0; qi < queries.length; qi++) {
+        const res = await queryDeezer(queries[qi]);
+        if (res.error) {
+          lastErr = res.error;
+          if (qi === 0 && /HTTP 403/.test(res.error)) return [[], res.error];
+          continue;
+        }
+        if (res.hits.length) {
+          rawHits = res.hits;
+          break;
+        }
       }
-      if (localProfile && localProfile.trackCount) {
-        const tc = localProfile.trackCount;
-        rawHits.sort((a, b) => {
-          const sa = a.nbTracks === tc ? 2 : Math.abs(a.nbTracks - tc) <= 1 ? 1 : 0;
-          const sb = b.nbTracks === tc ? 2 : Math.abs(b.nbTracks - tc) <= 1 ? 1 : 0;
-          return sb - sa;
-        });
-      }
+      if (!rawHits.length && lastErr) return [[], lastErr];
+
+      rawHits.sort((a, b) => b.score.totalScore - a.score.totalScore);
       const hits = rawHits.slice(0, maxResults).map((x) => x.aid);
 
       const details = await Promise.all(hits.map((aid) => fetchDeezerAlbumDetail(aid, preferEnglish)));
@@ -4213,16 +4995,636 @@
     };
   }
 
-  async function retrySinglePlatform(platform, album, artist, settings, localContext = null) {
+  // --- 4.8 Layer 2: Cross-Platform Anchor Rescue, Distinctive Track Reverse-Search & Relevance Partitioning ---
+  const GENERIC_TRACK_TITLE_RE =
+    /^(?:intro|outro|interlude|skit|untitled|prelude|epilogue|reprise|overture|finale|bonus\s+track|hidden\s+track|intermission|silence|blank|credits|theme|track\s*\d+|untitled\s*\d+|part\s*[0-9ivx]+|pt\.?\s*[0-9ivx]+)$/i;
+
+  const COMMON_WEAK_TRACK_WORDS = new Set([
+    "the", "and", "for", "with", "from", "you", "your", "love", "song", "music", "live", "mix",
+    "remix", "dub", "edit", "version", "original", "radio", "extended", "instrumental", "demo",
+    "acoustic", "bonus", "track", "part", "pt", "vol", "feat", "ft", "time", "life", "night",
+    "day", "one", "two", "all", "out", "now", "way", "back", "down", "into", "over", "home",
+  ]);
+
+  function stripTrackMixParensForSearch(rawTitle) {
+    let s = String(rawTitle || "").trim();
+    if (!s) return "";
+    // Remove leading track numbering if raw filename slipped in
+    s = s.replace(/^\d{1,3}\s*[-._)]\s+/, "").trim();
+    // Remove trailing mix/feat/remaster parens to improve cross-platform song search recall
+    s = s
+      .replace(/\s*[(\[]\s*(?:feat\.?|ft\.?|featuring|original\s+mix|radio\s+edit|album\s+version|remaster(?:ed)?|bonus\s+track|explicit|clean)[^)\]]*[)\]]\s*$/gi, "")
+      .replace(/\s*-\s*(?:original\s+mix|radio\s+edit|album\s+version|remaster(?:ed)?)\s*$/i, "")
+      .trim();
+    return s;
+  }
+
+  function pickDistinctiveTrackQueries(trackSources, album = "", artist = "", maxCount = 2) {
+    const normAlb = normSearchText(album);
+    const normArt = normSearchText(artist);
+    const scored = [];
+    const seen = new Set();
+
+    for (const item of trackSources || []) {
+      if (!item) continue;
+      let raw = "";
+      if (typeof item === "string") {
+        raw = item;
+      } else if (item.title && !item.file_name) {
+        raw = String(item.title || "");
+      } else if (item.tag_title) {
+        raw = String(item.tag_title || "");
+      } else if (item.file_name) {
+        // Strip extension and leading track numbers / artist prefix from filename
+        raw = String(item.file_name || "")
+          .replace(/\.[^.]+$/, "")
+          .replace(/^\s*(?:cd\s*\d+\s*[-._ ]*)?(?:d\d+[-._ ])?\d{1,3}\s*[-._)\s]+\s*/i, "")
+          .replace(/_/g, " ")
+          .trim();
+        if (artist) {
+          const escArt = String(artist).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          raw = raw.replace(new RegExp(`^${escArt}\\s*[-–—]\\s*`, "i"), "").trim();
+        }
+      }
+      const cleaned = stripTrackMixParensForSearch(raw);
+      const norm = normSearchText(cleaned);
+      if (!norm || seen.has(norm)) continue;
+      if (GENERIC_TRACK_TITLE_RE.test(norm)) continue;
+      if (norm === normAlb || norm === normArt) continue;
+
+      const isCjk = hasCjkChars(norm);
+      if (isCjk) {
+        if (norm.replace(/\s+/g, "").length < 2) continue;
+      } else if (norm.length < 5) {
+        continue;
+      }
+
+      const tokens = splitNormTokens(norm);
+      let score = 0;
+      if (isCjk) {
+        const len = norm.replace(/\s+/g, "").length;
+        score += len >= 3 && len <= 12 ? 40 : 24;
+      } else {
+        if (tokens.length >= 2 && tokens.length <= 5) score += 38;
+        else if (tokens.length >= 6 && tokens.length <= 8) score += 22;
+        else if (tokens.length === 1 && norm.length >= 7) score += 20;
+        else score += 10;
+
+        const strongTokens = tokens.filter((t) => t.length >= 3 && !COMMON_WEAK_TRACK_WORDS.has(t) && !/^\d+$/.test(t));
+        score += Math.min(30, strongTokens.length * 10);
+        const avgLen = tokens.reduce((a, t) => a + t.length, 0) / Math.max(1, tokens.length);
+        if (avgLen >= 4.5) score += 12;
+        if (strongTokens.length === 0) score -= 25;
+      }
+      if (norm.length > 48) score -= 12;
+
+      seen.add(norm);
+      scored.push({ query: cleaned, norm, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.norm.length - b.norm.length);
+    return scored.filter((x) => x.score >= 20).slice(0, maxCount).map((x) => x.query);
+  }
+
+  function countSharedTrackTitles(tracksA, tracksB) {
+    const extractSet = (list) => {
+      const s = new Set();
+      for (const t of list || []) {
+        const raw = typeof t === "string" ? t : (t && (t.title || t.tag_title)) || "";
+        const n = normSearchText(stripTrackMixParensForSearch(raw));
+        if (!n) continue;
+        if (hasCjkChars(n) ? n.replace(/\s+/g, "").length >= 2 : n.length >= 3) {
+          s.add(n);
+        }
+      }
+      return s;
+    };
+    const setA = extractSet(tracksA);
+    const setB = extractSet(tracksB);
+    if (!setA.size || !setB.size) return 0;
+    let shared = 0;
+    for (const k of setA) {
+      if (setB.has(k)) shared += 1;
+    }
+    return shared;
+  }
+
+  function tagCandidateNotePrefix(cand, prefix) {
+    if (!cand || !prefix) return cand;
+    const cur = String(cand.edition_note || "").trim();
+    if (cur.startsWith(prefix)) return cand;
+    cand.edition_note = cur ? `${prefix} · ${cur}` : prefix;
+    return cand;
+  }
+
+  function scoreFetchedCandidateMeta(cand, album, artist, localProfile = null) {
+    if (!cand) return { accepted: false, totalScore: 0, artistScore: 0, albumScore: 0, isShortQuery: false };
+    return scoreSearchCandidate(
+      album,
+      artist,
+      {
+        title: cand.title,
+        artists: cand.artists,
+        rawTitle: cand.title,
+        year: cand.release_date,
+        trackCount: Array.isArray(cand.tracks) ? cand.tracks.length : 0,
+        label: cand.normalized_label || cand.label || "",
+        recordType: cand.raw_type || cand.release_type || "",
+      },
+      localProfile
+    );
+  }
+
+  function buildCrossPlatformConsensus(candidates, album, artist, localProfile = null) {
+    const list = candidates || [];
+    const hasLocalEval = list.some((c) => c && c._local_eval && c._local_eval.valid);
+    const anchors = [];
+
+    for (const c of list) {
+      if (!c) continue;
+      const sc = scoreFetchedCandidateMeta(c, album, artist, localProfile);
+      c._query_score = sc;
+      if (hasLocalEval) {
+        const ev = c._local_eval;
+        if (ev && ev.valid && (ev.contentMatchRate >= 65 || (ev.contentMatchRate >= 50 && sc.artistScore >= 80))) {
+          anchors.push({ cand: c, score: sc, rate: ev.contentMatchRate });
+        }
+      } else if (sc.accepted && sc.artistScore >= 85 && sc.albumScore >= 85) {
+        anchors.push({ cand: c, score: sc, rate: 100 });
+      }
+    }
+
+    anchors.sort((a, b) => (b.rate - a.rate) || (b.score.totalScore - a.score.totalScore));
+
+    const years = new Set();
+    const trackCounts = [];
+    const mbLinkedUrls = {
+      spotify: null,
+      discogs: null,
+      bandcamp: null,
+      appleMusic: null,
+      deezer: null,
+      youtubeMusic: null,
+    };
+    let anchorTracks = [];
+
+    for (const { cand } of anchors) {
+      const y = extractYearInt(cand.release_date);
+      if (y) years.add(y);
+      const tc = Array.isArray(cand.tracks) ? cand.tracks.length : 0;
+      if (tc > 0) trackCounts.push(tc);
+      if (tc > anchorTracks.length) anchorTracks = cand.tracks;
+      if (cand.platform === "MusicBrainz" && cand._linked_urls) {
+        for (const k of Object.keys(mbLinkedUrls)) {
+          if (!mbLinkedUrls[k] && cand._linked_urls[k]) mbLinkedUrls[k] = cand._linked_urls[k];
+        }
+      }
+    }
+
+    // Even if MB wasn't among local-eval anchors (e.g. slight track diff), still pick up MB linked URLs if MB passed strict query score
+    for (const c of list) {
+      if (c && c.platform === "MusicBrainz" && c._linked_urls && c._query_score && c._query_score.accepted && c._query_score.artistScore >= 65) {
+        for (const k of Object.keys(mbLinkedUrls)) {
+          if (!mbLinkedUrls[k] && c._linked_urls[k]) mbLinkedUrls[k] = c._linked_urls[k];
+        }
+      }
+    }
+
+    return {
+      hasConsensus: anchors.length > 0,
+      anchors: anchors.map((a) => a.cand),
+      years,
+      trackCounts,
+      anchorTracks,
+      mbLinkedUrls,
+    };
+  }
+
+  function verifyRescuedCandidate(cand, album, artist, localFiles = [], trackMode = "per_disc", consensus = null) {
+    if (!cand || !cand.title) return false;
+    const hasArtist = !!(artist && String(artist).trim() && !/^(various|various artists|va)$/i.test(String(artist).trim()));
+    const sc = scoreFetchedCandidateMeta(cand, album, artist, null);
+    cand._query_score = sc;
+
+    if (Array.isArray(localFiles) && localFiles.length) {
+      const ev = evaluateCandidateAgainstLocal(cand, localFiles, trackMode);
+      cand._local_eval = ev;
+      if (ev.valid && ev.contentMatchRate >= 45) return true;
+      if (ev.valid && ev.matchedCount >= 2 && ev.contentMatchRate >= 35 && (!hasArtist || sc.artistScore >= 65)) return true;
+      return false;
+    }
+
+    if (hasArtist && !cand.is_various_artists && sc.artistScore < 65) return false;
+    if (sc.accepted) return true;
+    if (consensus && Array.isArray(consensus.anchorTracks) && consensus.anchorTracks.length) {
+      const shared = countSharedTrackTitles(cand.tracks, consensus.anchorTracks);
+      if (shared >= 2) return true;
+      if (shared >= 1 && sc.albumScore >= 60) return true;
+    }
+    return false;
+  }
+
+  function trackTitleMatchesQuery(trackQuery, candTrackTitle) {
+    const q = normSearchText(stripTrackMixParensForSearch(trackQuery));
+    const c = normSearchText(stripTrackMixParensForSearch(candTrackTitle));
+    if (!q || !c) return false;
+    if (c === q || c.includes(q) || (c.length >= 5 && q.includes(c))) return true;
+    return levenshteinSimilarity(q, c) >= 0.78;
+  }
+
+  async function rescueAppleMusicByTrack(album, artist, trackQueries, localProfile = null) {
+    const hasArtist = !!(artist && artist.trim());
+    const hasCJK = hasCjkChars(`${artist || ""} ${album || ""}`);
+    const regions = hasCJK ? ["CN", "JP", "US"] : ["US", "GB"];
+    const picked = new Map();
+
+    for (const tq of (trackQueries || []).slice(0, 1)) {
+      const term = hasArtist ? `${artist} ${tq}`.trim() : tq;
+      for (const cc of regions) {
+        try {
+          const resp = await gmRequest(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=15&country=${encodeURIComponent(cc)}`,
+            { anonymous: true, timeout: 10000 }
+          );
+          if (resp.status !== 200) continue;
+          const items = ((safeJsonParse(resp.text) || {}).results) || [];
+          for (const it of items) {
+            if (!it.collectionId || !it.trackName) continue;
+            if (!trackTitleMatchesQuery(tq, it.trackName)) continue;
+            const artSc = hasArtist ? scoreArtistMatch(artist, it.artistName, it.collectionName) : { ok: true, score: 100 };
+            if (hasArtist && artSc.score < 65) continue;
+            const albSc = scoreAlbumMatch(album, it.collectionName || "", artist);
+            let s = artSc.score + albSc.score;
+            if (localProfile && localProfile.trackCount && Number(it.trackCount) === localProfile.trackCount) s += 60;
+            if (localProfile && localProfile.year && extractYearInt(it.releaseDate) === localProfile.year) s += 25;
+            const prev = picked.get(it.collectionId);
+            if (!prev || s > prev.s) picked.set(it.collectionId, { colId: it.collectionId, cc, s });
+          }
+          if (picked.size) break;
+        } catch (_) {}
+      }
+      if (picked.size) break;
+    }
+
+    const ordered = Array.from(picked.values()).sort((a, b) => b.s - a.s).slice(0, 2);
+    const out = [];
+    for (const item of ordered) {
+      const det = await fetchAppleMusicAlbumDetail(item.colId, item.cc);
+      if (det) out.push(tagCandidateNotePrefix(det, "曲目反查"));
+    }
+    return out;
+  }
+
+  async function rescueDeezerByTrack(album, artist, trackQueries, localProfile = null) {
+    const hasArtist = !!(artist && artist.trim());
+    const preferEnglish = !hasCjkChars(`${artist || ""} ${album || ""}`);
+    const picked = new Map();
+
+    for (const tq of (trackQueries || []).slice(0, 1)) {
+      const cleanT = String(tq).replace(/"/g, " ").trim();
+      const queries = hasArtist
+        ? [`artist:"${String(artist).replace(/"/g, " ").trim()}" track:"${cleanT}"`, `${artist} ${cleanT}`.trim()]
+        : [`track:"${cleanT}"`, cleanT];
+      for (const q of queries) {
+        try {
+          const resp = await deezerGet(`/search/track?q=${encodeURIComponent(q)}&limit=15`, preferEnglish);
+          if (resp.status !== 200) {
+            if (resp.status === 403) return [];
+            continue;
+          }
+          const sj = safeJsonParse(resp.text);
+          if (!sj || sj.error) continue;
+          for (const it of sj.data || []) {
+            const aid = String((it.album && it.album.id) || "");
+            if (!aid || !it.title) continue;
+            if (!trackTitleMatchesQuery(tq, it.title)) continue;
+            const artName = String((it.artist && it.artist.name) || "").trim();
+            const albName = String((it.album && it.album.title) || "").trim();
+            const artSc = hasArtist ? scoreArtistMatch(artist, artName, albName) : { ok: true, score: 100 };
+            if (hasArtist && artSc.score < 65) continue;
+            const albSc = scoreAlbumMatch(album, albName, artist);
+            const s = artSc.score + albSc.score;
+            const prev = picked.get(aid);
+            if (!prev || s > prev.s) picked.set(aid, { aid, s });
+          }
+          if (picked.size) break;
+        } catch (_) {}
+      }
+      if (picked.size) break;
+    }
+
+    const ordered = Array.from(picked.values()).sort((a, b) => b.s - a.s).slice(0, 2);
+    const out = [];
+    for (const item of ordered) {
+      const det = await fetchDeezerAlbumDetail(item.aid, preferEnglish, "曲目反查");
+      if (det) out.push(det);
+    }
+    return out;
+  }
+
+  async function rescueSpotifyByTrack(album, artist, trackQueries, cid, csec, localProfile = null) {
+    if (!cid || !csec) return [];
+    const hasArtist = !!(artist && artist.trim());
+    const token = await getSpotifyToken(cid, csec).catch(() => null);
+    if (!token) return [];
+    const headers = { Authorization: `Bearer ${token}` };
+    const picked = new Map();
+
+    for (const tq of (trackQueries || []).slice(0, 1)) {
+      const cleanT = String(tq).replace(/"/g, " ").trim();
+      const q = `track:"${cleanT}"` + (hasArtist ? ` artist:"${String(artist).replace(/"/g, " ").trim()}"` : "");
+      try {
+        const resp = await gmRequest(`https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=15`, { headers });
+        if (resp.status !== 200) continue;
+        const items = ((((safeJsonParse(resp.text) || {}).tracks || {}).items) || []).slice();
+        for (const it of items) {
+          const alb = it && it.album;
+          if (!alb || !alb.id || !it.name) continue;
+          if (!trackTitleMatchesQuery(tq, it.name)) continue;
+          const artStr = (it.artists || alb.artists || []).map((a) => a.name).filter(Boolean).join(", ");
+          const artSc = hasArtist ? scoreArtistMatch(artist, artStr, alb.name) : { ok: true, score: 100 };
+          if (hasArtist && artSc.score < 65) continue;
+          const albSc = scoreAlbumMatch(album, alb.name || "", artist);
+          let s = artSc.score + albSc.score;
+          if (localProfile && localProfile.trackCount && Number(alb.total_tracks) === localProfile.trackCount) s += 60;
+          const prev = picked.get(alb.id);
+          if (!prev || s > prev.s) picked.set(alb.id, { aid: alb.id, s });
+        }
+        if (picked.size) break;
+      } catch (_) {}
+    }
+
+    const ordered = Array.from(picked.values()).sort((a, b) => b.s - a.s).slice(0, 1);
+    const out = [];
+    for (const item of ordered) {
+      try {
+        const dr = await gmRequest(`https://api.spotify.com/v1/albums/${item.aid}`, { headers });
+        if (dr.status !== 200) continue;
+        const d = safeJsonParse(dr.text);
+        if (d) out.push(tagCandidateNotePrefix(parseSpotifyApiAlbum(d, item.aid), "曲目反查"));
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  async function rescueYouTubeMusicByTrack(album, artist, trackQueries, localProfile = null) {
+    const hasArtist = !!(artist && artist.trim());
+    const picked = new Map();
+    const runsText = (obj) => ((obj && obj.runs) || []).map((r) => r.text || "").join("").trim();
+
+    for (const tq of (trackQueries || []).slice(0, 1)) {
+      const q = hasArtist ? `${artist} ${tq}`.trim() : tq;
+      try {
+        const resp = await ytmPost(
+          "search",
+          {
+            query: q,
+            params: "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D", // Songs filter
+          },
+          10000
+        );
+        if (resp.status !== 200) continue;
+        const sj = safeJsonParse(resp.text);
+        if (!sj) continue;
+
+        const walk = (n) => {
+          if (!n || typeof n !== "object") return;
+          if (n.musicResponsiveListItemRenderer) {
+            const r = n.musicResponsiveListItemRenderer;
+            const tTitle = runsText(
+              r.flexColumns &&
+                r.flexColumns[0] &&
+                r.flexColumns[0].musicResponsiveListItemFlexColumnRenderer &&
+                r.flexColumns[0].musicResponsiveListItemFlexColumnRenderer.text
+            );
+            const tSub = runsText(
+              r.flexColumns &&
+                r.flexColumns[1] &&
+                r.flexColumns[1].musicResponsiveListItemFlexColumnRenderer &&
+                r.flexColumns[1].musicResponsiveListItemFlexColumnRenderer.text
+            );
+            if (tTitle && trackTitleMatchesQuery(tq, tTitle)) {
+              // Find linked album browseId (MPREb_...) in flexColumns runs
+              let albBid = null;
+              let albName = "";
+              for (const fc of r.flexColumns || []) {
+                const runs = (fc && fc.musicResponsiveListItemFlexColumnRenderer && fc.musicResponsiveListItemFlexColumnRenderer.text && fc.musicResponsiveListItemFlexColumnRenderer.text.runs) || [];
+                for (const run of runs) {
+                  const bid = run && run.navigationEndpoint && run.navigationEndpoint.browseEndpoint && run.navigationEndpoint.browseEndpoint.browseId;
+                  if (typeof bid === "string" && bid.startsWith("MPREb_")) {
+                    albBid = bid;
+                    albName = String(run.text || "").trim();
+                    break;
+                  }
+                }
+                if (albBid) break;
+              }
+              if (albBid) {
+                const subParts = tSub.split(/\s*[•·]\s*/).map((s) => s.trim()).filter(Boolean);
+                const tArt = subParts[0] || "";
+                const artSc = hasArtist ? scoreArtistMatch(artist, tArt, albName) : { ok: true, score: 100 };
+                if (!hasArtist || artSc.score >= 65) {
+                  const albSc = scoreAlbumMatch(album, albName, artist);
+                  const s = artSc.score + albSc.score;
+                  const prev = picked.get(albBid);
+                  if (!prev || s > prev.s) picked.set(albBid, { bid: albBid, s });
+                }
+              }
+            }
+          }
+          for (const v of Object.values(n)) walk(v);
+        };
+        walk(sj);
+        if (picked.size) break;
+      } catch (_) {}
+    }
+
+    const ordered = Array.from(picked.values()).sort((a, b) => b.s - a.s).slice(0, 1);
+    const out = [];
+    for (const item of ordered) {
+      const det = await fetchYouTubeMusicAlbumDetail(item.bid);
+      if (det) out.push(tagCandidateNotePrefix(det, "曲目反查"));
+    }
+    return out;
+  }
+
+  async function rescueDiscogsByTrack(album, artist, trackQueries, token, localProfile = null) {
+    if (!token || !token.trim()) return [];
+    const headers = {
+      "User-Agent": "NCMAlbumUploadHelper/2.0.62",
+      Authorization: `Discogs token=${token.trim()}`,
+    };
+    const picked = [];
+    const seen = new Set();
+
+    for (const tq of (trackQueries || []).slice(0, 1)) {
+      const qs = new URLSearchParams({ type: "release", track: tq, per_page: "10" });
+      if (artist) qs.set("artist", artist);
+      try {
+        const resp = await discogsGet(`https://api.discogs.com/database/search?${qs.toString()}`, headers, 1, true);
+        if (!resp || resp.status !== 200) continue;
+        const items = (safeJsonParse(resp.text) || {}).results || [];
+        for (const it of items) {
+          if (!it || !it.id || isDiscogsReleaseBlocked(it.id) || seen.has(Number(it.id))) continue;
+          const sc = scoreDiscogsSearchItem(it, album, artist, localProfile);
+          if (artist && sc.artistScore < 65) continue;
+          seen.add(Number(it.id));
+          picked.push({ id: Number(it.id), score: sc.totalScore + (sc.accepted ? 40 : 0) });
+        }
+        if (picked.length) break;
+      } catch (_) {}
+    }
+
+    picked.sort((a, b) => b.score - a.score);
+    const out = [];
+    for (const item of picked.slice(0, 2)) {
+      const det = await fetchDiscogsReleaseDetail(item.id, headers, out.length === 0, "曲目反查");
+      if (det) out.push(det);
+    }
+    return out;
+  }
+
+  function partitionCandidatesByRelevance(candidates, album, artist, localFiles = [], consensus = null) {
+    const list = Array.isArray(candidates) ? candidates : [];
+    if (!list.length) return { primary: [], filtered: [] };
+    const hasArtist = !!(artist && String(artist).trim() && !/^(various|various artists|va)$/i.test(String(artist).trim()));
+    const hasLocal = Array.isArray(localFiles) && localFiles.length > 0;
+
+    // Ensure every candidate has a fresh query score
+    const scored = list.map((c) => {
+      const sc = scoreFetchedCandidateMeta(c, album, artist, null);
+      c._query_score = sc;
+      return { cand: c, sc };
+    });
+
+    const primary = [];
+    const filtered = [];
+
+    if (hasLocal) {
+      let bestRate = 0;
+      for (const { cand } of scored) {
+        const r = cand._local_eval && cand._local_eval.valid ? Number(cand._local_eval.contentMatchRate || 0) : 0;
+        if (r > bestRate) bestRate = r;
+      }
+      if (bestRate >= 65) {
+        for (const { cand, sc } of scored) {
+          if (cand._manual_restored) {
+            delete cand._filter_reason;
+            primary.push(cand);
+            continue;
+          }
+          const ev = cand._local_eval;
+          const rate = ev && ev.valid ? Number(ev.contentMatchRate || 0) : 0;
+          if (ev && ev.valid && rate < 25) {
+            cand._filter_reason = `本地曲目匹配度过低 (${rate}%)`;
+            filtered.push(cand);
+          } else if (ev && ev.valid && rate < 45 && hasArtist && sc.artistScore < 50) {
+            cand._filter_reason = `艺人不一致且匹配偏低 (${rate}%)`;
+            filtered.push(cand);
+          } else {
+            delete cand._filter_reason;
+            primary.push(cand);
+          }
+        }
+      } else {
+        for (const { cand } of scored) {
+          delete cand._filter_reason;
+          primary.push(cand);
+        }
+      }
+    } else {
+      const strongAnchors = scored.filter(({ sc }) => sc.artistScore >= 85 && sc.albumScore >= 85);
+      if (strongAnchors.length > 0) {
+        const allAnchorsMultiTrack =
+          strongAnchors.every(({ cand }) => Array.isArray(cand.tracks) && cand.tracks.length >= 5);
+        for (const { cand, sc } of scored) {
+          if (cand._manual_restored) {
+            delete cand._filter_reason;
+            primary.push(cand);
+            continue;
+          }
+          const tc = Array.isArray(cand.tracks) ? cand.tracks.length : 0;
+          if (hasArtist && !cand.is_various_artists && sc.artistScore < 50) {
+            cand._filter_reason = "艺人名称不一致";
+            filtered.push(cand);
+          } else if (sc.albumScore < 55) {
+            cand._filter_reason = "专辑名称相关度偏低";
+            filtered.push(cand);
+          } else if (allAnchorsMultiTrack && tc > 0 && tc <= 1 && sc.albumScore < 90) {
+            cand._filter_reason = "疑似无关单曲条目";
+            filtered.push(cand);
+          } else {
+            delete cand._filter_reason;
+            primary.push(cand);
+          }
+        }
+      } else {
+        for (const { cand } of scored) {
+          delete cand._filter_reason;
+          primary.push(cand);
+        }
+      }
+    }
+
+    // Safety net: never hide every single candidate
+    if (!primary.length) {
+      return {
+        primary: list.map((c) => {
+          delete c._filter_reason;
+          return c;
+        }),
+        filtered: [],
+      };
+    }
+    return { primary, filtered };
+  }
+
+  async function retrySinglePlatform(platform, album, artist, settings, localContext = null, rescueHints = null) {
     const localProfile = localContext && localContext.profile ? localContext.profile : null;
-    if (platform === "Discogs") return searchDiscogs(album, artist, settings.discogs_token, 3, localContext);
-    if (platform === "Bandcamp") return searchBandcamp(album, artist, 2);
-    if (platform === "Spotify") return searchSpotify(album, artist, settings.spotify_client_id, settings.spotify_client_secret, 2, localProfile);
-    if (platform === "YouTube Music") return searchYouTubeMusic(album, artist, 2);
-    if (platform === "Apple Music") return searchAppleMusic(album, artist, 2, localProfile);
-    if (platform === "Deezer") return searchDeezer(album, artist, 2, localProfile);
-    if (platform === "MusicBrainz") return searchMusicBrainz(album, artist, 2, localProfile);
-    return [[], `未知平台 ${platform}`];
+    const hasLocal = !!(localContext && localContext.files && localContext.files.length);
+    const trackMode = (localContext && localContext.trackNumberMode) || (settings && settings.track_number_mode) || "per_disc";
+    let res;
+    if (platform === "Discogs") res = await searchDiscogs(album, artist, settings.discogs_token, 3, localContext);
+    else if (platform === "Bandcamp") res = await searchBandcamp(album, artist, 2, localProfile);
+    else if (platform === "Spotify") res = await searchSpotify(album, artist, settings.spotify_client_id, settings.spotify_client_secret, 2, localProfile);
+    else if (platform === "YouTube Music") res = await searchYouTubeMusic(album, artist, 2, localProfile);
+    else if (platform === "Apple Music") res = await searchAppleMusic(album, artist, 2, localProfile);
+    else if (platform === "Deezer") res = await searchDeezer(album, artist, 2, localProfile);
+    else if (platform === "MusicBrainz") res = await searchMusicBrainz(album, artist, 2, localProfile);
+    else return [[], `未知平台 ${platform}`];
+
+    const items = Array.isArray(res[0]) ? res[0] : [];
+    const err = res[1] || null;
+    const extraStats = res[2] || null;
+    const fatalErr = err && /HTTP 401|HTTP 403|Token/i.test(String(err));
+    if (!items.length && !fatalErr) {
+      const anchorTracks = (rescueHints && Array.isArray(rescueHints.anchorTracks) ? rescueHints.anchorTracks : []);
+      const trackQueries = hasLocal
+        ? pickDistinctiveTrackQueries(localContext.files, album, artist, 2)
+        : anchorTracks.length
+        ? pickDistinctiveTrackQueries(anchorTracks, album, artist, 2)
+        : [];
+      if (trackQueries.length) {
+        let rescued = [];
+        try {
+          if (platform === "Apple Music") rescued = await rescueAppleMusicByTrack(album, artist, trackQueries, localProfile);
+          else if (platform === "Deezer") rescued = await rescueDeezerByTrack(album, artist, trackQueries, localProfile);
+          else if (platform === "YouTube Music") rescued = await rescueYouTubeMusicByTrack(album, artist, trackQueries, localProfile);
+          else if (platform === "Spotify") {
+            rescued = await rescueSpotifyByTrack(album, artist, trackQueries, settings.spotify_client_id, settings.spotify_client_secret, localProfile);
+          } else if (platform === "Discogs") {
+            rescued = await rescueDiscogsByTrack(album, artist, trackQueries, settings.discogs_token, localProfile);
+          }
+        } catch (_) {}
+        const verified = rescued.filter((c) =>
+          verifyRescuedCandidate(c, album, artist, hasLocal ? localContext.files : [], trackMode, { anchorTracks })
+        );
+        if (verified.length) {
+          return extraStats !== null ? [verified, null, extraStats] : [verified, null];
+        }
+      }
+    }
+    return res;
   }
 
   async function aggregateMetadata(album, artist, settings, localContext = null) {
@@ -4236,110 +5638,193 @@
     const hasDiscogsToken = !!(settings.discogs_token && settings.discogs_token.trim());
     const hasLocal = !!(localContext && localContext.files && localContext.files.length);
     const localProfile = hasLocal ? localContext.profile || buildLocalAudioProfile(localContext.files) : null;
+    const trackMode = (localContext && localContext.trackNumberMode) || settings.track_number_mode || "per_disc";
 
+    // === Stage 1: Concurrent 7-platform search ===
     const [discogsRes, bcRes, spRes, ytmRes, amRes, dzRes, mbRes] = await Promise.all([
       hasDiscogsToken
         ? searchDiscogs(album, artist, settings.discogs_token, 3, hasLocal ? { ...localContext, profile: localProfile } : null)
         : Promise.resolve([[], null, null]),
-      searchBandcamp(album, artist, 2),
+      searchBandcamp(album, artist, 2, localProfile),
       hasSpotifyKey
         ? searchSpotify(album, artist, settings.spotify_client_id, settings.spotify_client_secret, 2, localProfile)
         : Promise.resolve([[], null]),
-      searchYouTubeMusic(album, artist, 2),
+      searchYouTubeMusic(album, artist, 2, localProfile),
       searchAppleMusic(album, artist, 2, localProfile),
       searchDeezer(album, artist, 2, localProfile),
       searchMusicBrainz(album, artist, 2, localProfile),
     ]);
     const discogsProbeStats = Array.isArray(discogsRes) ? discogsRes[2] || null : null;
 
-    let finalSpItems = spRes[0] || [];
-    let finalSpErr = spRes[1] || null;
-    let spLinkedViaMb = false;
+    const platformItems = {
+      Discogs: Array.isArray(discogsRes[0]) ? discogsRes[0].slice() : [],
+      Bandcamp: Array.isArray(bcRes[0]) ? bcRes[0].slice() : [],
+      Spotify: Array.isArray(spRes[0]) ? spRes[0].slice() : [],
+      "YouTube Music": Array.isArray(ytmRes[0]) ? ytmRes[0].slice() : [],
+      "Apple Music": Array.isArray(amRes[0]) ? amRes[0].slice() : [],
+      Deezer: Array.isArray(dzRes[0]) ? dzRes[0].slice() : [],
+      MusicBrainz: Array.isArray(mbRes[0]) ? mbRes[0].slice() : [],
+    };
+    const platformErrs = {
+      Discogs: discogsRes[1] || null,
+      Bandcamp: bcRes[1] || null,
+      Spotify: spRes[1] || null,
+      "YouTube Music": ytmRes[1] || null,
+      "Apple Music": amRes[1] || null,
+      Deezer: dzRes[1] || null,
+      MusicBrainz: mbRes[1] || null,
+    };
 
-    // Bonus: if Spotify API isn't configured, auto-follow any Spotify album URL linked in MusicBrainz url-rels!
-    if (!hasSpotifyKey && !finalSpItems.length && Array.isArray(mbRes[0])) {
-      const mbWithSp = mbRes[0].find((c) => c && c._linked_spotify_url);
-      if (mbWithSp) {
-        const [spCand] = await fetchSpotifyByUrl(mbWithSp._linked_spotify_url, "", "", "MB关联");
-        if (spCand) {
-          finalSpItems = [spCand];
-          spLinkedViaMb = true;
+    // Evaluate Stage 1 candidates against local files (if present) so consensus & rescue know which platforms truly hit!
+    const allStage1 = Object.values(platformItems).flat();
+    if (hasLocal) {
+      for (const c of allStage1) {
+        if (c && !c._local_eval) {
+          c._local_eval = evaluateCandidateAgainstLocal(c, localContext.files, trackMode);
+        }
+      }
+    }
+
+    const consensus = buildCrossPlatformConsensus(allStage1, album, artist, localProfile);
+    const hasTrustedHit = (plat) => {
+      const arr = platformItems[plat] || [];
+      if (!arr.length) return false;
+      if (hasLocal) {
+        return arr.some((c) => c && c._local_eval && c._local_eval.valid && c._local_eval.contentMatchRate >= 45);
+      }
+      return arr.some((c) => {
+        const sc = c && (c._query_score || scoreFetchedCandidateMeta(c, album, artist, localProfile));
+        return sc && sc.accepted && sc.artistScore >= 65;
+      });
+    };
+
+    // === Stage 2A: Cross-platform MusicBrainz url-rels direct link rescue ===
+    let spLinkedViaMb = false;
+    const mbUrlJobs = [];
+    const linked = consensus.mbLinkedUrls || {};
+    const queueMbLink = (plat, url, fetcher) => {
+      if (!url || hasTrustedHit(plat)) return;
+      mbUrlJobs.push(
+        (async () => {
+          try {
+            const fetched = await fetcher(url);
+            const cand = Array.isArray(fetched) ? fetched[0] : fetched;
+            if (!cand) return;
+            tagCandidateNotePrefix(cand, "MB关联");
+            if (verifyRescuedCandidate(cand, album, artist, hasLocal ? localContext.files : [], trackMode, consensus)) {
+              const dup = platformItems[plat].some((x) => x && x.platform_id === cand.platform_id);
+              if (!dup) {
+                platformItems[plat].unshift(cand);
+                if (plat === "Spotify") spLinkedViaMb = true;
+              }
+            }
+          } catch (_) {}
+        })()
+      );
+    };
+
+    if (linked.spotify && (!hasSpotifyKey || !hasTrustedHit("Spotify"))) {
+      queueMbLink("Spotify", linked.spotify, (u) =>
+        fetchSpotifyByUrl(u, hasSpotifyKey ? settings.spotify_client_id : "", hasSpotifyKey ? settings.spotify_client_secret : "", "MB关联")
+      );
+    }
+    if (linked.discogs && hasDiscogsToken) {
+      queueMbLink("Discogs", linked.discogs, (u) => fetchDiscogsByUrl(u, settings.discogs_token));
+    }
+    if (linked.bandcamp) {
+      queueMbLink("Bandcamp", linked.bandcamp, (u) => fetchBandcampByUrl(u));
+    }
+    if (linked.appleMusic) {
+      queueMbLink("Apple Music", linked.appleMusic, (u) => fetchAppleMusicByUrl(u));
+    }
+    if (linked.deezer && !/HTTP 403/.test(String(platformErrs.Deezer || ""))) {
+      queueMbLink("Deezer", linked.deezer, (u) => fetchDeezerByUrl(u));
+    }
+    if (linked.youtubeMusic) {
+      queueMbLink("YouTube Music", linked.youtubeMusic, (u) => fetchYouTubeMusicByUrl(u));
+    }
+    if (mbUrlJobs.length) await Promise.all(mbUrlJobs);
+
+    // === Stage 2B: Distinctive Track-Title Reverse Lookup for still-missed platforms ===
+    const trackQueries = hasLocal
+      ? pickDistinctiveTrackQueries(localContext.files, album, artist, 2)
+      : consensus.anchorTracks.length
+      ? pickDistinctiveTrackQueries(consensus.anchorTracks, album, artist, 2)
+      : [];
+
+    if (trackQueries.length) {
+      const stillActive = !(localContext && typeof localContext.isStillActive === "function" && !localContext.isStillActive());
+      if (stillActive) {
+        const trackJobs = [];
+        const queueTrackRescue = (plat, fn) => {
+          if (hasTrustedHit(plat)) return;
+          trackJobs.push(
+            (async () => {
+              try {
+                const rescuedList = await fn();
+                for (const cand of rescuedList || []) {
+                  if (!cand) continue;
+                  if (verifyRescuedCandidate(cand, album, artist, hasLocal ? localContext.files : [], trackMode, consensus)) {
+                    const dup = platformItems[plat].some((x) => x && x.platform_id === cand.platform_id);
+                    if (!dup) platformItems[plat].unshift(cand);
+                  }
+                }
+              } catch (_) {}
+            })()
+          );
+        };
+
+        if (hasDiscogsToken) {
+          queueTrackRescue("Discogs", () => rescueDiscogsByTrack(album, artist, trackQueries, settings.discogs_token, localProfile));
+        }
+        queueTrackRescue("Apple Music", () => rescueAppleMusicByTrack(album, artist, trackQueries, localProfile));
+        if (!/HTTP 403/.test(String(platformErrs.Deezer || ""))) {
+          queueTrackRescue("Deezer", () => rescueDeezerByTrack(album, artist, trackQueries, localProfile));
+        }
+        queueTrackRescue("YouTube Music", () => rescueYouTubeMusicByTrack(album, artist, trackQueries, localProfile));
+        if (hasSpotifyKey) {
+          queueTrackRescue("Spotify", () =>
+            rescueSpotifyByTrack(album, artist, trackQueries, settings.spotify_client_id, settings.spotify_client_secret, localProfile)
+          );
+        }
+        if (trackJobs.length) {
+          if (localContext && typeof localContext.onProgress === "function") {
+            localContext.onProgress(`正在对未命中平台执行曲目反查补搜（参考曲目「${trackQueries[0]}」）...`);
+          }
+          await Promise.all(trackJobs);
         }
       }
     }
 
     const priorityOrder = normalizeSourcePriority(settings.source_priority);
-    const runByPlatform = {
-      Discogs: {
-        platform: "Discogs",
-        res: discogsRes,
-        unconfigured: !hasDiscogsToken,
-        unconfiguredMsg: "需填免费 Token（点击配置）",
-      },
-      Bandcamp: { platform: "Bandcamp", res: bcRes },
-      Spotify: {
-        platform: "Spotify",
-        res: [finalSpItems, finalSpErr],
-        unconfigured: !hasSpotifyKey && !spLinkedViaMb,
-        unconfiguredMsg: "未配 API（支持直链）",
-      },
-      "YouTube Music": { platform: "YouTube Music", res: ytmRes },
-      "Apple Music": { platform: "Apple Music", res: amRes },
-      Deezer: { platform: "Deezer", res: dzRes },
-      MusicBrainz: { platform: "MusicBrainz", res: mbRes },
-    };
-    const platformRuns = priorityOrder.map((p) => runByPlatform[p]).filter(Boolean);
-
-    const candidates = [];
+    const rawCandidates = [];
     const errors = [];
-    const platformStatuses = [];
-
-    for (const run of platformRuns) {
-      const items = Array.isArray(run.res[0]) ? run.res[0] : [];
-      const err = run.res[1] || null;
-      candidates.push(...items);
-      if (err) errors.push(err);
-      if (run.unconfigured) {
-        platformStatuses.push({
-          platform: run.platform,
-          state: "unconfigured",
-          count: 0,
-          message: run.unconfiguredMsg || "未配置",
-        });
-      } else if (err && !items.length) {
-        platformStatuses.push({
-          platform: run.platform,
-          state: "error",
-          count: 0,
-          message: err,
-        });
-      } else if (items.length) {
-        platformStatuses.push({
-          platform: run.platform,
-          state: "ok",
-          count: items.length,
-          message: `${items.length} 条`,
-        });
-      } else {
-        platformStatuses.push({
-          platform: run.platform,
-          state: "empty",
-          count: 0,
-          message: "0 条",
-        });
-      }
+    for (const p of priorityOrder) {
+      const items = platformItems[p] || [];
+      rawCandidates.push(...items);
+      if (platformErrs[p]) errors.push(platformErrs[p]);
     }
 
-    sortCandidatesByPriority(candidates, priorityOrder);
+    sortCandidatesByPriority(rawCandidates, priorityOrder);
+
+    // Evaluate all candidates against local files before relevance partitioning
+    if (hasLocal && rawCandidates.length) {
+      pickBestCandidateForLocal(rawCandidates, localContext.files, priorityOrder, trackMode);
+    }
+
+    // === Stage 2C: Partition high-relevance primary candidates vs collapsed low-relevance outliers ===
+    const finalConsensus = buildCrossPlatformConsensus(rawCandidates, album, artist, localProfile);
+    const { primary: candidates, filtered: filteredCandidates } = partitionCandidatesByRelevance(
+      rawCandidates,
+      album,
+      artist,
+      hasLocal ? localContext.files : [],
+      finalConsensus
+    );
 
     let bestLocalMatch = null;
     if (hasLocal && candidates.length) {
-      bestLocalMatch = pickBestCandidateForLocal(
-        candidates,
-        localContext.files,
-        priorityOrder,
-        localContext.trackNumberMode || settings.track_number_mode || "per_disc"
-      );
+      bestLocalMatch = pickBestCandidateForLocal(candidates, localContext.files, priorityOrder, trackMode);
       // Only keep an extra 4th+ Discogs row at the bottom of the table when it actually won overall best match!
       for (let i = candidates.length - 1; i >= 0; i--) {
         if (candidates[i]._discogs_extra_best && !candidates[i]._is_best_local_match) {
@@ -4351,7 +5836,48 @@
       }
     }
 
-    const anchorCand = candidates[0] || null;
+    // Build platform statuses strictly from primary (clean) candidates so garbage hits don't fake "ok"
+    const primaryCountByPlat = {};
+    for (const c of candidates) {
+      primaryCountByPlat[c.platform] = (primaryCountByPlat[c.platform] || 0) + 1;
+    }
+    const filteredCountByPlat = {};
+    for (const c of filteredCandidates) {
+      filteredCountByPlat[c.platform] = (filteredCountByPlat[c.platform] || 0) + 1;
+    }
+
+    const platformStatuses = priorityOrder.map((p) => {
+      const cnt = primaryCountByPlat[p] || 0;
+      const fCnt = filteredCountByPlat[p] || 0;
+      const err = platformErrs[p] || null;
+      const isUnconfigured =
+        (p === "Discogs" && !hasDiscogsToken) || (p === "Spotify" && !hasSpotifyKey && !spLinkedViaMb && cnt === 0);
+      if (isUnconfigured) {
+        return {
+          platform: p,
+          state: "unconfigured",
+          count: 0,
+          message: p === "Discogs" ? "需填免费 Token（点击配置）" : "未配 API（支持直链）",
+        };
+      }
+      if (err && !cnt) {
+        return { platform: p, state: "error", count: 0, message: err };
+      }
+      if (cnt > 0) {
+        return { platform: p, state: "ok", count: cnt, message: `${cnt} 条` };
+      }
+      return {
+        platform: p,
+        state: "empty",
+        count: 0,
+        message: fCnt > 0 ? "0 条 (已过滤)" : "0 条",
+      };
+    });
+
+    const anchorCand =
+      (bestLocalMatch && bestLocalMatch.bestCandidate && !bestLocalMatch.bestEval.isLowConfidence
+        ? candidates.find((c) => c._local_eval && c._local_eval.valid && !c._local_eval.isLowConfidence) || bestLocalMatch.bestCandidate
+        : candidates[0]) || null;
     const dateRes = anchorCand ? resolveReleaseDate(anchorCand, candidates, priorityOrder) : null;
     const recSources = chooseRecommendedSources(candidates, priorityOrder);
     const covers = [];
@@ -4365,11 +5891,14 @@
 
     return {
       query,
+      query_album: album,
+      query_artist: artist,
       rym_search_url: rymUrl,
       bc_search_url: bcUrl,
       ytm_search_url: ytmUrl,
       am_search_url: amUrl,
       candidates,
+      filtered_candidates: filteredCandidates,
       date_resolution: dateRes,
       recommended_sources: recSources,
       covers,
@@ -7285,6 +8814,91 @@
     return { matchedTracks, missing, unmatchedCount };
   }
 
+  function buildTracksFromUnmatchedLocalFiles(existingTracks, audioFiles, opts = {}) {
+    const baseTracks = Array.isArray(existingTracks) ? existingTracks.slice() : [];
+    const allFiles = Array.isArray(audioFiles) ? audioFiles : [];
+    const supportedLossless = allFiles.filter((f) => f.is_lossless && isAudioFormatSupported(f.ext || f.file_name));
+    const supportedAny = allFiles.filter((f) => isAudioFormatSupported(f.ext || f.file_name));
+    const pool = supportedLossless.length ? supportedLossless : supportedAny.length ? supportedAny : allFiles;
+    const boundIds = new Set(baseTracks.map((t) => t && t.file_id).filter(Boolean));
+
+    const unmatched = pool
+      .filter((f) => f && f.id && !boundIds.has(f.id))
+      .slice()
+      .sort((a, b) => {
+        const da = parseInt(a.disc || 1, 10) || 1;
+        const db = parseInt(b.disc || 1, 10) || 1;
+        if (da !== db) return da - db;
+        const ta = parseInt(a.track_num || 9999, 10) || 9999;
+        const tb = parseInt(b.track_num || 9999, 10) || 9999;
+        if (ta !== tb) return ta - tb;
+        return String(a.file_name || "").localeCompare(String(b.file_name || ""));
+      });
+    if (!unmatched.length) return { tracks: baseTracks, appendedCount: 0 };
+
+    const isVA = !!opts.isVA;
+    const albumArtists = Array.isArray(opts.albumArtists) ? opts.albumArtists : [];
+    const normAlbArt = normSearchText(albumArtists.join(" "));
+    const albumTitle = String(opts.albumTitle || "").trim();
+    const releaseGroup = String(opts.releaseGroup || "").trim();
+    const formatMode = opts.formatMode || "title_all";
+    const customUpperWords = opts.customUpperWords || "";
+    const trackNumberMode = opts.trackNumberMode || "per_disc";
+    const lastDisc = baseTracks.length ? Math.max(1, parseInt(baseTracks[baseTracks.length - 1].disc || 1, 10) || 1) : 1;
+
+    const appended = unmatched.map((f, idx) => {
+      const fDisc = Math.max(1, parseInt(f.disc || 1, 10) || 1);
+      const disc = fDisc > lastDisc ? fDisc : lastDisc;
+      const tArt = String(f.tag_artist || "").trim();
+      const includeArt = !!(tArt && (isVA || (normAlbArt && normSearchText(tArt) !== normAlbArt)));
+      const cleanTitle =
+        formatLocalFilenameAsTitle(f, {
+          albumArtists,
+          albumTitle,
+          releaseGroup,
+          formatMode,
+          customUpperWords,
+          trackArtists: tArt ? [tArt] : [],
+        }) ||
+        String(f.tag_title || "").trim() ||
+        String(f.file_name || "").replace(/\.[^.]+$/, "").trim();
+      const fSize = f.file_size || (f.file && f.file.size) || 0;
+      const oversized = !!f.is_oversized || isAudioOversized(fSize);
+      const unsupported = f.is_ncm_supported === false || !isAudioFormatSupported(f.ext || f.file_name);
+      const issues = [];
+      if (unsupported) issues.push(`网易云不支持该格式（${f.ext || getExt(f.file_name)}），仅支持 FLAC / WAV / APE / MP3 / M4A`);
+      if (!f.is_lossless) issues.push(`非无损音频（${f.ext || getExt(f.file_name)}）`);
+      if (oversized) issues.push(`单音频超过网易云 500MB 上限（${fmtFileSizeMB(fSize)}），请先剪切音频`);
+      const conf = unsupported ? 0.35 : oversized ? 0.5 : f.is_lossless ? 1.0 : 0.6;
+
+      return {
+        disc,
+        track_number: baseTracks.length + idx + 1,
+        title: cleanTitle,
+        _orig_title: cleanTitle,
+        _ref_title: cleanTitle,
+        duration_sec: f.duration_sec || null,
+        artists: includeArt ? [{ name: tArt, ncm_id: null, ncm_name: null, unlinked: true }] : [],
+        inherit_album_artists: !isVA,
+        language: null,
+        genres: null,
+        file_id: f.id,
+        file_path: f.file_path,
+        file_name: f.file_name,
+        file_size: fSize,
+        is_oversized: oversized,
+        file_duration_sec: f.duration_sec || null,
+        _file: f.file,
+        is_lossless: f.is_lossless,
+        match_confidence: conf,
+        match_issues: issues,
+      };
+    });
+
+    const merged = normalizeContiguousDiscs([...baseTracks, ...appended], trackNumberMode);
+    return { tracks: merged, appendedCount: appended.length };
+  }
+
   const FOLDER_CATNO_NOISE = new Set([
     "FLAC", "MP3", "WAV", "APE", "ALAC", "AAC", "OGG", "M4A", "WEB", "EAC", "RIP", "CUE", "LOG",
     "CD1", "CD2", "CD3", "CD4", "2CD", "3CD", "4CD", "LP2", "2LP", "3LP", "SACD", "SHM", "UHQCD",
@@ -8006,20 +9620,39 @@
     currentLocalRev = 0
   ) {
     const rawList = Array.isArray(data && data.candidates) ? data.candidates.slice() : [];
+    const rawFiltered = Array.isArray(data && data.filtered_candidates) ? data.filtered_candidates.slice() : [];
     const hasCurrentLocal = Array.isArray(currentLocalFiles) && currentLocalFiles.length > 0;
+    const qAlb = String((data && data.query_album) || "").trim();
+    const qArt = String((data && data.query_artist) || "").trim();
+
     if (!hasCurrentLocal) {
-      const cleaned = rawList.filter((c) => !(c && c._discogs_extra_best));
-      cleaned.forEach((c) => {
+      const cleanedPrimary = rawList.filter((c) => !(c && c._discogs_extra_best));
+      const cleanedFiltered = rawFiltered.filter((c) => !(c && c._discogs_extra_best));
+      [...cleanedPrimary, ...cleanedFiltered].forEach((c) => {
         if (!c) return;
         delete c._local_eval;
         delete c._is_best_local_match;
       });
+      if (qAlb && cleanedFiltered.length) {
+        const combined = [...cleanedPrimary, ...cleanedFiltered];
+        sortCandidatesByPriority(combined, priorityOrder);
+        const part = partitionCandidatesByRelevance(combined, qAlb, qArt, []);
+        return {
+          candidates: part.primary,
+          filteredCandidates: part.filtered,
+          bestLocal: null,
+          discogsProbeStats: null,
+          hasActiveLocal: false,
+          droppedExtraBest: part.primary.length !== rawList.length,
+        };
+      }
       return {
-        candidates: cleaned,
+        candidates: cleanedPrimary,
+        filteredCandidates: cleanedFiltered,
         bestLocal: null,
         discogsProbeStats: null,
         hasActiveLocal: false,
-        droppedExtraBest: cleaned.length !== rawList.length,
+        droppedExtraBest: cleanedPrimary.length !== rawList.length,
       };
     }
 
@@ -8027,6 +9660,7 @@
     if (sameRevision && data && data.best_local_match && data.best_local_match.bestIdx >= 0) {
       return {
         candidates: rawList,
+        filteredCandidates: rawFiltered,
         bestLocal: data.best_local_match,
         discogsProbeStats: data.discogs_probe_stats || null,
         hasActiveLocal: true,
@@ -8034,16 +9668,26 @@
       };
     }
 
-    const baseList = sameRevision ? rawList : rawList.filter((c) => !(c && c._discogs_extra_best));
-    const bestLocal = baseList.length
-      ? pickBestCandidateForLocal(baseList, currentLocalFiles, priorityOrder, trackNumberMode)
+    const combined = sameRevision
+      ? [...rawList, ...rawFiltered]
+      : [...rawList, ...rawFiltered].filter((c) => !(c && c._discogs_extra_best));
+    sortCandidatesByPriority(combined, priorityOrder);
+    if (combined.length) {
+      pickBestCandidateForLocal(combined, currentLocalFiles, priorityOrder, trackNumberMode);
+    }
+    const part = qAlb
+      ? partitionCandidatesByRelevance(combined, qAlb, qArt, currentLocalFiles)
+      : { primary: combined, filtered: [] };
+    const bestLocal = part.primary.length
+      ? pickBestCandidateForLocal(part.primary, currentLocalFiles, priorityOrder, trackNumberMode)
       : null;
     return {
-      candidates: baseList,
+      candidates: part.primary,
+      filteredCandidates: part.filtered,
       bestLocal,
       discogsProbeStats: sameRevision ? (data && data.discogs_probe_stats) || null : null,
       hasActiveLocal: true,
-      droppedExtraBest: baseList.length !== rawList.length,
+      droppedExtraBest: part.primary.length !== rawList.length,
     };
   }
 
@@ -10536,6 +12180,33 @@
       background: #fff7ed; border-color: #fb923c; color: #9a3412;
     }
     .best-match-banner.low-warn .bm-sub { color: #b45309; font-weight: 600; }
+    .filtered-cands-wrap {
+      margin-top: 8px; border: 1px dashed #cbd5e1; border-radius: 8px; background: #f8fafc; overflow: hidden;
+    }
+    .filtered-cands-toggle {
+      width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 12px; border: none; background: transparent; color: #475569;
+      font-size: 12px; font-weight: 600; cursor: pointer; text-align: left;
+    }
+    .filtered-cands-toggle:hover { background: #f1f5f9; color: #1e293b; }
+    .filtered-cands-body {
+      border-top: 1px solid #e2e8f0; background: #fff; overflow-x: auto;
+    }
+    .filtered-cands-table {
+      width: 100%; border-collapse: collapse; font-size: 12px; color: #475569;
+    }
+    .filtered-cands-table th {
+      background: #f8fafc; color: #64748b; font-weight: 600; padding: 6px 8px;
+      border-bottom: 1px solid #e2e8f0; text-align: left; white-space: nowrap;
+    }
+    .filtered-cands-table td {
+      padding: 6px 8px; border-bottom: 1px solid #f1f5f9; vertical-align: middle;
+    }
+    .filtered-cands-table tr:last-child td { border-bottom: none; }
+    .filtered-reason-pill {
+      display: inline-block; margin-top: 3px; padding: 1px 6px; border-radius: 999px;
+      background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; font-size: 11px; font-weight: 600;
+    }
     .pre-import-bar {
       margin-top: 0; margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; border: 1px dashed #cbd5e1;
       background: #f8fafc; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -11191,7 +12862,7 @@
             <div class="brand">
               <span class="dot"></span>
               <h1>网易云音乐专辑上传助手</h1>
-              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.61</button>
+              <button id="wbVersionBadge" type="button" class="version-badge" title="点击检查脚本更新">版本号：2.0.62</button>
               <span class="author-contact">作者联系方式（B站/小红书/网易云）：我有麒麟腿</span>
             </div>
             <div class="topbar-actions">
@@ -11266,6 +12937,7 @@
                   <tbody id="candidatesBody"></tbody>
                 </table>
               </div>
+              <div id="filteredCandidatesWrap" class="filtered-cands-wrap hidden"></div>
               <div id="bestMatchBanner" class="best-match-banner hidden"></div>
 
               <div class="divider"></div>
@@ -11488,7 +13160,7 @@
                 </div>
                 <div class="cover-preview-col">
                   <div class="sub-hint" style="margin-top:0;margin-bottom:6px;">1:1 上传成品预览</div>
-                  <div class="cover-preview-tip">最终提交时需要规范为 1:1，系统根据原封面尺寸比例自动推荐规范策略（可在设置中调整阈值），也可自行挑选策略</div>
+                  <div class="cover-preview-tip">最终提交时需要规范为 1:1，当原封面尺寸比例不为 1:1 时系统根据比值自动推荐规范策略（可在设置中调整阈值），也可自行挑选策略</div>
                   <div id="processedCoverBox" class="processed-box"><span class="empty-cell">请在左侧点选一张封面</span></div>
                   <div id="coverModeBtns" class="mode-btns hidden">
                     <button data-mode="auto" type="button" class="btn btn-sm btn-secondary">✨ 自动推荐</button>
@@ -11810,6 +13482,8 @@
       settings: loadSettings(),
       artistCache: loadArtistCache(),
       candidates: [],
+      filteredCandidates: [],
+      showFilteredCandidates: false,
       hasSearchedMetadata: false,
       platformStatuses: [],
       lastSearchQuery: { album: "", artist: "" },
@@ -12748,23 +14422,96 @@
       syncBestMatchBannerFromState();
     }
 
+    function rebuildWebCoversFromCandidates() {
+      const existingByUrl = new Map(state.webCovers.map((wc) => [wc.url, wc]));
+      const rebuilt = [];
+      const seenCov = new Set();
+      state.candidates.forEach((c, i) => {
+        if (!c || !c.cover_url || seenCov.has(c.cover_url)) return;
+        seenCov.add(c.cover_url);
+        const kept = existingByUrl.get(c.cover_url) || buildCoverItemFromCandidate(c, i);
+        if (kept) rebuilt.push(kept);
+      });
+      state.webCovers = rebuilt;
+    }
+
+    function syncPlatformStatusCountsFromCandidates() {
+      if (!Array.isArray(state.platformStatuses) || !state.platformStatuses.length) return;
+      const primaryCnt = {};
+      const filteredCnt = {};
+      for (const c of state.candidates || []) {
+        if (c && c.platform) primaryCnt[c.platform] = (primaryCnt[c.platform] || 0) + 1;
+      }
+      for (const c of state.filteredCandidates || []) {
+        if (c && c.platform) filteredCnt[c.platform] = (filteredCnt[c.platform] || 0) + 1;
+      }
+      for (const st of state.platformStatuses) {
+        if (!st || st.state === "loading" || st.state === "unconfigured" || st.state === "error") continue;
+        const cnt = primaryCnt[st.platform] || 0;
+        const fCnt = filteredCnt[st.platform] || 0;
+        if (cnt > 0) {
+          st.state = "ok";
+          st.count = cnt;
+          st.message = `${cnt} 条`;
+        } else {
+          st.state = "empty";
+          st.count = 0;
+          st.message = fCnt > 0 ? "0 条 (已过滤)" : "0 条";
+        }
+      }
+    }
+
     function refreshLocalCandidateMatching(autoSelectBest = false) {
-      if (!state.localFiles.length || !state.candidates.length) {
-        state.candidates.forEach((c) => {
+      const qAlb = String((state.lastSearchQuery && state.lastSearchQuery.album) || "").trim();
+      const qArt = String((state.lastSearchQuery && state.lastSearchQuery.artist) || "").trim();
+      const combined = [...state.candidates, ...state.filteredCandidates];
+
+      if (!state.localFiles.length || !combined.length) {
+        combined.forEach((c) => {
+          if (!c) return;
           delete c._local_eval;
           delete c._is_best_local_match;
         });
+        if (qAlb && state.filteredCandidates.length) {
+          sortCandidatesByPriority(combined, state.settings.source_priority);
+          const part = partitionCandidatesByRelevance(combined, qAlb, qArt, []);
+          state.candidates = part.primary;
+          state.filteredCandidates = part.filtered;
+          syncPlatformStatusCountsFromCandidates();
+          renderPlatformStatuses();
+          rebuildWebCoversFromCandidates();
+          renderCoverPool();
+        }
         renderBestMatchBanner(null, null);
         renderCandidates();
         return null;
       }
-      const bestRes = pickBestCandidateForLocal(
-        state.candidates,
-        state.localFiles,
-        state.settings.source_priority,
-        state.settings.track_number_mode || "per_disc"
-      );
-      if (autoSelectBest && bestRes.bestIdx >= 0) {
+
+      const prevSel = state.candidates[state.selectedCandidateIdx] || null;
+      const trackMode = state.settings.track_number_mode || "per_disc";
+      sortCandidatesByPriority(combined, state.settings.source_priority);
+      pickBestCandidateForLocal(combined, state.localFiles, state.settings.source_priority, trackMode);
+      if (qAlb) {
+        const part = partitionCandidatesByRelevance(combined, qAlb, qArt, state.localFiles);
+        state.candidates = part.primary;
+        state.filteredCandidates = part.filtered;
+      } else {
+        state.candidates = combined;
+        state.filteredCandidates = [];
+      }
+      const bestRes = state.candidates.length
+        ? pickBestCandidateForLocal(state.candidates, state.localFiles, state.settings.source_priority, trackMode)
+        : null;
+      if (prevSel) {
+        const nextIdx = state.candidates.findIndex((c) => c.url === prevSel.url && c.platform === prevSel.platform);
+        state.selectedCandidateIdx = nextIdx;
+      }
+      syncPlatformStatusCountsFromCandidates();
+      renderPlatformStatuses();
+      rebuildWebCoversFromCandidates();
+      renderCoverPool();
+      probeWebCovers();
+      if (autoSelectBest && bestRes && bestRes.bestIdx >= 0) {
         applyCandidate(bestRes.bestIdx);
       } else {
         renderCandidates();
@@ -12786,7 +14533,9 @@
         const localCtx = buildCurrentLocalContext((msg) => {
           $("searchStatus").textContent = msg;
         });
-        const retryRes = await retrySinglePlatform(platform, album, artist, state.settings, localCtx);
+        const anchorCand = state.candidates.find((c) => c && Array.isArray(c.tracks) && c.tracks.length >= 2) || null;
+        const rescueHints = anchorCand ? { anchorTracks: anchorCand.tracks } : null;
+        const retryRes = await retrySinglePlatform(platform, album, artist, state.settings, localCtx, rescueHints);
         const [items, err, extraStats] = retryRes;
         const stillSameLocal = state.localFiles.length > 0 && state.localAudioRev === startedLocalRev;
         if (platform === "Discogs") {
@@ -12813,6 +14562,7 @@
           // Merge into candidates, keeping existing user selection intact
           const prevSel = state.candidates[state.selectedCandidateIdx] || null;
           state.candidates = state.candidates.filter((c) => c.platform !== platform);
+          state.filteredCandidates = state.filteredCandidates.filter((c) => c.platform !== platform);
           state.candidates.push(...list);
 
           // If MusicBrainz returned a linked Spotify URL and Spotify isn't present yet, follow it automatically
@@ -12911,6 +14661,7 @@
       $("platformStatusBar").classList.add("hidden");
       $("searchErrors").classList.add("hidden");
       $("bestMatchBanner").classList.add("hidden");
+      if ($("filteredCandidatesWrap")) $("filteredCandidatesWrap").classList.add("hidden");
       try {
         const data = await aggregateMetadata(album, artist, state.settings, localCtx);
         if (state.searchSeq !== searchSeq) return;
@@ -12923,20 +14674,15 @@
           state.localAudioRev
         );
         state.candidates = reconciled.candidates;
+        state.filteredCandidates = reconciled.filteredCandidates || [];
+        state.showFilteredCandidates = false;
         state.hasSearchedMetadata = true;
         state.discogsProbeStats = reconciled.discogsProbeStats;
         state.expandedCandTracks.clear();
         state.platformStatuses = data.platform_statuses || [];
+        syncPlatformStatusCountsFromCandidates();
         if (reconciled.droppedExtraBest) {
-          const rebuiltCovers = [];
-          const seenCov = new Set();
-          state.candidates.forEach((c, i) => {
-            if (!c.cover_url || seenCov.has(c.cover_url)) return;
-            seenCov.add(c.cover_url);
-            const item = buildCoverItemFromCandidate(c, i);
-            if (item) rebuiltCovers.push(item);
-          });
-          state.webCovers = rebuiltCovers;
+          rebuildWebCoversFromCandidates();
         } else {
           state.webCovers = data.covers;
         }
@@ -12954,6 +14700,7 @@
           : data.recommended_sources;
         if (recSources.length) $("fSources").value = recSources.join("\n");
 
+        const filteredNote = state.filteredCandidates.length ? `（已自动折叠 ${state.filteredCandidates.length} 条低相关结果）` : "";
         if (state.candidates.length) {
           const bestLocal = reconciled.bestLocal;
           if (reconciled.hasActiveLocal && bestLocal && bestLocal.bestIdx >= 0) {
@@ -12965,12 +14712,12 @@
             renderBestMatchBanner(bestLocal, state.discogsProbeStats);
             renderPreImportBar();
             $("searchStatus").textContent = bestLocal.bestEval.isLowConfidence
-              ? `共找到 ${state.candidates.length} 个候选版本，但所有版本与本地音频匹配度均过低（最高仅 ${bestLocal.bestEval.contentMatchRate}%），请谨慎核对后再手动选用。`
-              : `共找到 ${state.candidates.length} 个候选版本，已在列表中标注最佳匹配：${bestCand.platform}（曲目内容匹配 ${bestLocal.bestEval.contentMatchRate}%），请按需点「全选用」或单字段「选」。`;
+              ? `共找到 ${state.candidates.length} 个候选版本${filteredNote}，但所有版本与本地音频匹配度均过低（最高仅 ${bestLocal.bestEval.contentMatchRate}%），请谨慎核对后再手动选用。`
+              : `共找到 ${state.candidates.length} 个候选版本${filteredNote}，已在列表中标注最佳匹配：${bestCand.platform}（曲目内容匹配 ${bestLocal.bestEval.contentMatchRate}%），请按需点「全选用」或单字段「选」。`;
           } else {
             applyCandidate(0, data.date_resolution?.final_date);
             renderBestMatchBanner(null, null);
-            $("searchStatus").textContent = `共找到 ${state.candidates.length} 个候选版本，已默认采用最优首版。`;
+            $("searchStatus").textContent = `共找到 ${state.candidates.length} 个候选版本${filteredNote}，已默认采用最优首版。`;
           }
         } else {
           renderBestMatchBanner(null, null);
@@ -13235,10 +14982,101 @@
           : `已单独选用 ${c.platform} 的「${fieldNames[field] || field}」。`;
     }
 
+    function renderFilteredCandidates() {
+      const wrap = $("filteredCandidatesWrap");
+      if (!wrap) return;
+      const list = Array.isArray(state.filteredCandidates) ? state.filteredCandidates : [];
+      if (!list.length) {
+        wrap.classList.add("hidden");
+        wrap.innerHTML = "";
+        return;
+      }
+      wrap.classList.remove("hidden");
+      const open = !!state.showFilteredCandidates;
+      const rowsHtml = open
+        ? list
+            .map((c, fi) => {
+              const tc = Array.isArray(c.tracks) ? c.tracks.length : 0;
+              const reason = c._filter_reason || "低相关候选";
+              const linkHtml = c.url
+                ? `<a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">查看</a>`
+                : `<span style="color:#94a3b8;">-</span>`;
+              return `<tr>
+                <td><strong>${escapeHtml(c.platform)}</strong><div style="font-size:11px;color:#64748b;">${escapeHtml(c.edition_note || "")}</div><span class="filtered-reason-pill">${escapeHtml(reason)}</span></td>
+                <td>${escapeHtml(c.title || "-")}</td>
+                <td>${escapeHtml((c.artists || []).join(", ") || "-")}</td>
+                <td class="cand-nowrap">${escapeHtml(c.release_date || "-")}</td>
+                <td class="cand-nowrap">${tc} 首</td>
+                <td class="cand-nowrap">${linkHtml}</td>
+                <td class="cand-nowrap"><button type="button" class="btn btn-secondary btn-xs" data-restore-filtered="${fi}">移回主列表</button></td>
+              </tr>`;
+            })
+            .join("")
+        : "";
+      wrap.innerHTML = `
+        <button type="button" class="filtered-cands-toggle" id="btnToggleFilteredCands">
+          <span>🔍 已自动折叠 ${list.length} 条低相关结果（不会混入封面池与日期补全）</span>
+          <span>${open ? "收起 ▴" : "展开查看 ▾"}</span>
+        </button>
+        ${
+          open
+            ? `<div class="filtered-cands-body">
+                <table class="filtered-cands-table">
+                  <thead>
+                    <tr>
+                      <th>平台 / 折叠原因</th><th>专辑名</th><th>艺人</th><th>发行日期</th><th>曲数</th><th>链接</th><th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>${rowsHtml}</tbody>
+                </table>
+              </div>`
+            : ""
+        }`;
+      const toggleBtn = wrap.querySelector("#btnToggleFilteredCands");
+      if (toggleBtn) {
+        toggleBtn.addEventListener("click", () => {
+          state.showFilteredCandidates = !state.showFilteredCandidates;
+          renderFilteredCandidates();
+        });
+      }
+      wrap.querySelectorAll("button[data-restore-filtered]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const fi = parseInt(btn.dataset.restoreFiltered, 10);
+          const restored = state.filteredCandidates[fi];
+          if (!restored) return;
+          state.filteredCandidates.splice(fi, 1);
+          restored._manual_restored = true;
+          delete restored._filter_reason;
+          state.candidates.push(restored);
+          sortCandidatesByPriority(state.candidates, state.settings.source_priority);
+          syncPlatformStatusCountsFromCandidates();
+          renderPlatformStatuses();
+          rebuildWebCoversFromCandidates();
+          renderAlbumDescMenu();
+          if (state.localFiles.length) {
+            const bestRes = pickBestCandidateForLocal(
+              state.candidates,
+              state.localFiles,
+              state.settings.source_priority,
+              state.settings.track_number_mode || "per_disc"
+            );
+            renderCandidates();
+            renderBestMatchBanner(bestRes, state.discogsProbeStats);
+          } else {
+            renderCandidates();
+          }
+          renderCoverPool();
+          probeWebCovers();
+          $("searchStatus").textContent = `已将 ${restored.platform}（${restored.title || "未命名"}）移回主候选列表。`;
+        });
+      });
+    }
+
     function renderCandidates() {
       const body = $("candidatesBody");
       if (!state.candidates.length) {
         $("candidatesWrap").classList.add("hidden");
+        renderFilteredCandidates();
         return;
       }
       $("candidatesWrap").classList.remove("hidden");
@@ -13354,6 +15192,7 @@
         }
       });
       bindFloatingTips(body);
+      renderFilteredCandidates();
     }
 
     function applyCandidate(idx, overrideDate = null) {
@@ -13789,19 +15628,26 @@
     function renderAudioWarnings() {
       const box = $("audioWarnings");
       if (!box) return;
-      const items = [...(state.localFolderWarnings || [])];
+      const items = (state.localFolderWarnings || []).map((w) => ({
+        text: String(w || "").replace(/^\s*⚠️\s*/, ""),
+        kind: "plain",
+      }));
+      let unmatchedCount = 0;
       if (state.hasReferenceTracklist && state.hasScannedAudio && state.tracks.length && state.localFiles.length) {
         const supportedLossless = state.localFiles.filter((f) => f.is_lossless && isAudioFormatSupported(f.ext || f.file_name));
         const supportedAny = state.localFiles.filter((f) => isAudioFormatSupported(f.ext || f.file_name));
         const pool = supportedLossless.length ? supportedLossless : supportedAny.length ? supportedAny : state.localFiles;
         const missing = state.tracks.filter((t) => !t._file).length;
         const boundIds = new Set(state.tracks.map((t) => t.file_id).filter(Boolean));
-        const unmatchedCount = pool.filter((f) => !boundIds.has(f.id)).length;
+        unmatchedCount = pool.filter((f) => !boundIds.has(f.id)).length;
         if (missing > 0) {
-          items.push(`有 ${missing} 首官方曲目未匹配到本地音频文件，请手动检查或指定。`);
+          items.push({ text: `有 ${missing} 首官方曲目未匹配到本地音频文件，请手动检查或指定。`, kind: "plain" });
         }
         if (unmatchedCount > 0) {
-          items.push(`有 ${unmatchedCount} 个本地音频未被匹配到官方曲目表（可能是 Bonus Track）。`);
+          items.push({
+            text: `有 ${unmatchedCount} 个本地音频未被匹配到官方曲目表（可能是 Bonus Track）。`,
+            kind: "unmatched_local",
+          });
         }
       }
       if (!items.length) {
@@ -13810,8 +15656,44 @@
         return;
       }
       box.innerHTML = items
-        .map((w) => `<div>⚠️ ${escapeHtml(String(w || "").replace(/^\s*⚠️\s*/, ""))}</div>`)
+        .map((w) => {
+          if (w.kind === "unmatched_local") {
+            return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"><span>⚠️ ${escapeHtml(w.text)}</span><button type="button" id="btnAppendUnmatchedLocal" class="btn btn-secondary btn-xs">+ 一键追加这 ${unmatchedCount} 首未匹配音频</button></div>`;
+          }
+          return `<div>⚠️ ${escapeHtml(w.text)}</div>`;
+        })
         .join("");
+      const appendBtn = box.querySelector("#btnAppendUnmatchedLocal");
+      if (appendBtn) {
+        appendBtn.addEventListener("click", () => {
+          const fmtSelect = $("trackTitleFormatSelect");
+          const formatMode = (fmtSelect && fmtSelect.value) || state.settings.default_title_format || "title_all";
+          const res = buildTracksFromUnmatchedLocalFiles(state.tracks, state.localFiles, {
+            isVA: $("fIsVA").checked,
+            albumArtists: state.albumArtists.map((a) => a.name).filter(Boolean),
+            albumTitle: $("fTitle").value.trim(),
+            releaseGroup: (state.localProfile && state.localProfile.releaseGroup) || "",
+            formatMode,
+            customUpperWords: buildUpperWordOpts(state.settings),
+            trackNumberMode: state.settings.track_number_mode || "per_disc",
+          });
+          if (!res.appendedCount) return;
+          // Bind any newly appended track artists from local artist cache
+          const startIdx = state.tracks.length;
+          for (let i = startIdx; i < res.tracks.length; i++) {
+            const trk = res.tracks[i];
+            if (trk && Array.isArray(trk.artists) && trk.artists.length) {
+              trk.artists = trk.artists.map((a) => bindArtistFromCache(a.name));
+            }
+          }
+          state.tracks = res.tracks;
+          state.appliedSwapRecords = [];
+          if (state.discSmartInfo) state.discSmartInfo.manualAdjusted = true;
+          markBestMatchModified();
+          scheduleUnlinkedArtistsPrefetch();
+          renderTracks();
+        });
+      }
       box.classList.remove("hidden");
     }
 
